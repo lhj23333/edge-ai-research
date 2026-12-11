@@ -12,10 +12,11 @@ from pydantic import Field, TypeAdapter, ValidationError
 from .. import db, station
 from ..industry import selection
 from ..providers import ResearchError
-from ..config import MODEL_STEPS, STEP_LABELS, settings
+from ..config import STEP_LABELS, settings
+from ..service import STATES as TASK_STATES
 from ..web_ids import OptionalRecordId, RecordId, parse_record_id
 from . import benchmark, jobs
-from .cluster import correct_assignment, update_event
+from .cluster import correct_assignment, queue_event_index, update_event
 from .collectors import SOURCE_HAS_HISTORY, FeedConfig, change_source_lifecycle, ensure_catalog, save_source, source_config
 from .funnel import ITEM_ERRORS
 from .gate import BODY_GATE_LABELS, fetch_error, preview
@@ -23,7 +24,8 @@ from .gate import BODY_GATE_LABELS, fetch_error, preview
 STATES = {"pending_date": "等待可靠日期", "gated_archive": "闸门归档", "discovered": "等待评估", "prefiltered_out": "预筛淘汰",
           "scored_out": "得分不足", "selected": "等待聚簇", "clustered": "已归入事件", "duplicate": "重复链接"}
 REASONS = {"missing_date": "缺少可靠发布日期", "future_date": "发布日期晚于检查时间", "published_after": "早于或等于监控起点",
-           "expired": "首次发现时已超过时效窗口", "initial_backfill": "首次导入存量", "before_backfill_window": "超出首次导入范围",
+           "expired": "首次发现时已超过时效窗口", "history_track": "历史追踪轨（入厂商与版本档案，不冒充今日突发）",
+           "initial_backfill": "首次导入存量", "before_backfill_window": "超出首次导入范围",
            "known_url": "已发现此链接", "same_document": "转向已保存的同一文档", "historical_document": "已归档的历史文档", **BODY_GATE_LABELS}
 SCORE_VALUE = TypeAdapter(Annotated[float, Field(ge=0, le=100, allow_inf_nan=False)])
 SELECTION_RETRY_NOTICE = "当前仍未公开展示为入选事件，请点击下方「继续处理」以重新进入入选和聚簇流程。"
@@ -158,6 +160,7 @@ def register(app, page, form_data, redirect, required, text):
                                "LEFT JOIN usage u ON u.evaluation_id=e.id WHERE e.item_id=? GROUP BY e.id ORDER BY e.id", (item_id,)) if item else []
         decisions = db.query("SELECT r.*,e.title FROM event_cluster_decisions r JOIN events e ON e.id=r.final_event_id WHERE r.item_id=? ORDER BY r.id DESC", (item_id,)) if item else []
         reviews = db.query("SELECT * FROM feed_manual_reviews WHERE item_id=? ORDER BY id DESC", (item_id,)) if item else []
+        index_task = db.one("SELECT id,status,error FROM tasks WHERE kind='event_index' ORDER BY id DESC LIMIT 1")
         for row in decisions:
             row["candidates"] = station.decode(row["candidates_json"])
         policy = selection()
@@ -167,7 +170,7 @@ def register(app, page, form_data, redirect, required, text):
                     states=STATES, reasons=REASONS, sources=saved_sources(), q=q, state=state, source_id=source_id,
                     threshold=policy.threshold(item["tier"], item["category"]) if item else None,
                     selection_retry=bool(item and jobs.needs_selection_retry(item, policy)), selection_retry_notice=SELECTION_RETRY_NOTICE,
-                    can_release=bool(item and jobs.can_release(item)))
+                    can_release=bool(item and jobs.can_release(item)), index_task=index_task, task_states=TASK_STATES)
 
     @router.post("/admin/funnel/{item_id}/score")
     def correct_score(item_id: RecordId, form=Depends(form_data)):
@@ -176,6 +179,7 @@ def register(app, page, form_data, redirect, required, text):
             score = SCORE_VALUE.validate_python(form.get("score"))
             reason = text(form, "reason", 500)
             policy = selection()
+            now = datetime.now(timezone.utc)
             with db.transaction() as connection:
                 item = connection.execute("SELECT * FROM feed_items WHERE id=? AND state!='duplicate'", (item_id,)).fetchone()
                 if not item:
@@ -186,11 +190,12 @@ def register(app, page, form_data, redirect, required, text):
                 connection.execute("UPDATE feed_items SET manual_score=?,manual_reason=?,state=?,updated_at=? WHERE id=?", (score, reason, state, db.now(), item_id))
                 jobs.record_review(connection, item_id, "score", reason, score=score)
                 if item["event_id"]:
-                    update_event(connection, item["event_id"], datetime.now(timezone.utc), policy)
+                    update_event(connection, item["event_id"], now, policy)
+                    queue_event_index(connection)
                 selection_retry = jobs.needs_selection_retry({**item, "state": state, "manual_score": score}, policy)
-            return redirect(path, "人工评分已保存，" + SELECTION_RETRY_NOTICE if selection_retry else "人工评分已保存")
         except ValueError as error:
             return redirect(path, error=message(error))
+        return redirect(path, "人工评分已保存，" + SELECTION_RETRY_NOTICE if selection_retry else "人工评分已保存")
 
     @router.post("/admin/funnel/{item_id}/assign")
     def assign_item(item_id: RecordId, form=Depends(form_data)):
@@ -213,7 +218,8 @@ def register(app, page, form_data, redirect, required, text):
     @router.get("/admin/eval")
     def evaluate(request: Request):
         config = settings()
-        context = {"splits": benchmark.SPLITS, "variants": benchmark.VARIANTS, "step_labels": STEP_LABELS, "gate_labels": REASONS,
+        context = {"splits": benchmark.SPLITS, "variants": benchmark.VARIANTS,
+                   "step_labels": {step: STEP_LABELS[step] for step in benchmark.STEPS}, "gate_labels": REASONS,
                    "config": config}
         try:
             gold = benchmark.samples()
@@ -237,7 +243,7 @@ def register(app, page, form_data, redirect, required, text):
     def run_evaluation(form=Depends(form_data)):
         try:
             names = form.getlist("variant") if "compare" in form else ["custom"]
-            overrides = {step: str(form.get(step, "")) for step in MODEL_STEPS}
+            overrides = {step: str(form.get(step, "")) for step in benchmark.STEPS}
             return redirect(f"/tasks/{benchmark.enqueue(str(form.get('split')), names, overrides)}")
         except (ValueError, OSError) as error:
             return redirect("/admin/eval", error=message(error))

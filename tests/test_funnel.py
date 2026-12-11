@@ -1,5 +1,6 @@
 import asyncio
 import os
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -19,7 +20,7 @@ from researcher.research_engine import ResearchRun
 from researcher.research_models import Gap
 from researcher.scheduler import tick
 from researcher.service import task_documents
-from researcher.worker import claim_task
+from researcher.worker import claim_task, run_task
 
 HAILO_TITLE = "Hailo-10H Edge AI Accelerator"
 HAILO_URL = "https://hailo.ai/products/ai-accelerators/hailo-10h-ai-accelerator/"
@@ -195,7 +196,7 @@ def test_independent_votes_and_prompt_version():
     second = Score(score=66, reason="厂商资料需要补充独立的测试条件。")
     single = average_score(first, second)
     assert single == 69 and policy.threshold("T1", "厂商公告") <= single
-    assert policy.threshold("T1", "开发者更新") > single
+    assert policy.threshold("T1", "开发者更新") <= single
     assert policy.threshold("T2", "垂直媒体") > single
     one = model_request("score_1", {"title": HAILO_TITLE}, Score)
     two = model_request("score_2", {"title": HAILO_TITLE}, Score)
@@ -414,6 +415,74 @@ def test_identical_text_reuses_persisted_embedding(cached_bge_m3):
     assert knowledge.embedding_model.cache_info().misses == 0
 
 
+def test_manual_assignment_and_score_retry_refresh_event_vectors(client, csrf, cached_bge_m3):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    earlier = now - timedelta(hours=1)
+    policy = selection()
+    hailo = save_source(FeedConfig(key="hailo", name="Hailo", kind="external", tier="T1", publisher="hailo", enabled=True))
+    raspberry = save_source(FeedConfig(key="raspberry-pi", name="Raspberry Pi", kind="external", tier="T1", publisher="raspberry-pi", enabled=True))
+    media = save_source(FeedConfig(key="zhiding", name="至顶网", kind="external", tier="T2", publisher="zhiding", enabled=True))
+    hailo_report = Writeup(title=HAILO_TITLE, summary=HAILO_SUMMARY, importance_reason="公布边缘生成式推理能力", event_type="产品发布")
+    raspberry_report = Writeup(title=RASPBERRY_TITLE, summary=RASPBERRY_SUMMARY, importance_reason="环境监测实践", event_type="其他")
+    official = selected_report(hailo, "hailo", "T1", HAILO_URL, hailo_report, earlier)
+    other = selected_report(raspberry, "raspberry-pi", "T1", "https://www.raspberrypi.com/news/citizen-science-with-raspberry-pi/", raspberry_report, earlier)
+    followup = selected_report(media, "zhiding", "T2", "https://ai.zhiding.cn/2025/0723/3169328.shtml", hailo_report, now)
+    separate = Decision(relation="new_event", confidence="high", event_id=None, reason="首次记录公开资料")
+    original = commit(official, hailo_report, separate, [], False, earlier, policy)
+    former = commit(other, raspberry_report, separate, [], False, earlier, policy)
+
+    def indexed_activity():
+        with closing(knowledge.index_connection()) as index:
+            return dict(index.execute("SELECT event_id,active_at FROM event_vectors").fetchall())
+
+    correct_assignment(followup["id"], former, "人工指定目标，等待核对原文")
+    assigned = db.one("SELECT * FROM feed_items WHERE id=?", (followup["id"],))
+    assert asyncio.run(assign(assigned, hailo_report, None, policy)) == former
+    assert indexed_activity() == {original: int(earlier.timestamp()), former: int(now.timestamp())}
+
+    correct_assignment(followup["id"], original, "核对原文后归入 Hailo 发布事件")
+    assert indexed_activity() == {original: int(earlier.timestamp()), former: int(now.timestamp())}
+
+    def refresh_index():
+        task = claim_task(False)
+        assert task["kind"] == "event_index"
+        asyncio.run(run_task(task))
+        return db.one("SELECT status,result_text,error FROM tasks WHERE id=?", (task["id"],))
+
+    assert refresh_index()["status"] == "success"
+    assert indexed_activity() == {original: int(now.timestamp()), former: int(earlier.timestamp())}
+
+    path = f"/admin/funnel/{other['id']}"
+
+    def score_report(score):
+        response = client.post(f"{path}/score", data={"csrf": csrf, "score": score, "reason": "核对项目资料的行业相关性"})
+        assert response.context["notice"] and not response.context["error"] and "向量索引" in response.text
+
+    lock = DATA / "index.lock"
+    lock.unlink()
+    lock.mkdir()
+    try:
+        score_report(50)
+        assert indexed_activity() == {original: int(now.timestamp()), former: int(earlier.timestamp())}
+        failed = refresh_index()
+        assert failed["status"] == "failed" and "向量索引" in failed["error"]
+    finally:
+        lock.rmdir()
+    assert db.one("SELECT manual_score,state FROM feed_items WHERE id=?", (other["id"],)) == {"manual_score": 50, "state": "scored_out"}
+    assert "执行失败" in client.get(f"/admin/funnel?item_id={other['id']}").text
+    score_report(85)
+    assert refresh_index()["status"] == "success"
+    assert indexed_activity() == {original: int(now.timestamp())}
+    response = client.post(f"{path}/retry", data={"csrf": csrf}, follow_redirects=False)
+    assert response.headers["location"].startswith("/tasks/")
+    assert indexed_activity() == {original: int(now.timestamp())}
+    task = claim_task(False)
+    assert response.headers["location"] == f"/tasks/{task['id']}"
+    asyncio.run(run_task(task))
+    assert refresh_index()["status"] == "success"
+    assert indexed_activity() == {original: int(now.timestamp()), former: int(earlier.timestamp())}
+
+
 def test_cross_version_cluster_routes_use_local_recall_and_review_only_uncertain(cached_bge_m3):
     now = datetime.now(timezone.utc).replace(microsecond=0)
     policy = selection()
@@ -458,6 +527,64 @@ def test_cross_version_cluster_routes_use_local_recall_and_review_only_uncertain
     assert not db.query("SELECT id FROM item_evaluations WHERE item_id=?", (item["id"],))
     decision = db.one("SELECT relation,similarity,reviewed FROM event_cluster_decisions WHERE item_id=?", (item["id"],))
     assert decision["relation"] == "new_event" and decision["similarity"] < 0.62 and decision["reviewed"] == 0
+
+
+def test_uncertain_cluster_uses_verified_deep_write_for_independent_review(cached_bge_m3, local_gateway):
+    base_url, endpoints, received = local_gateway
+    first_model = Profile(id="qwen", name="通义千问", provider="qwen", model="qwen-plus", base_url=base_url + "/api/v1",
+                          tier="economy", chat_verified=db.now())
+    review_model = Profile(id="deepseek", name="DeepSeek", provider="deepseek", model="deepseek-chat", base_url=base_url + "/v1",
+                           tier="primary", chat_verified=db.now())
+    for profile in (first_model, review_model):
+        save_profile(profile, os.urandom(24).hex())
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    policy = selection()
+    source = save_source(FeedConfig(key="hailo", name="Hailo", kind="external", tier="T1", publisher="hailo", enabled=True))
+    initial = Writeup(title=HAILO_TITLE, summary=HAILO_SUMMARY, importance_reason="公布边缘生成式推理能力", event_type="产品发布", version="1.0")
+    original = selected_report(source, "hailo", "T1", HAILO_URL, initial, now)
+    event = commit(original, initial, Decision(relation="new_event", confidence="high", event_id=None, reason="首次记录"), [], False, now, policy)
+    update = initial.model_copy(update={"version": "2.0"})
+    item = selected_report(source, "hailo", "T1", HAILO_URL + "?version=2.0", update, now)
+    task_id = jobs.enqueue(poll=False)
+    assert claim_task(False)["id"] == task_id
+
+    first = Decision(relation="follow_up", confidence="uncertain", event_id=event, reason="需要核对版本关系")
+    final = Decision(relation="follow_up", confidence="high", event_id=event, reason="候选资料为同一产品的较早版本")
+    first_path = "/api/v1/services/aigc/text-generation/generation"
+    review_path = "/v1/chat/completions"
+
+    def first_pass(request):
+        assert request["model"] == first_model.model
+        data = station.decode(request["input"]["messages"][1]["content"])["data"]
+        assert "review_mode" not in data and "first_decision" not in data
+        assert data["item"]["version"] == "2.0" and data["candidates"][0]["product_version"] == "1.0"
+        return 200, {"output": {"choices": [{"message": {"content": first.model_dump_json()}}]}}
+
+    def review_pass(request):
+        assert request["model"] == review_model.model
+        assert "first_decision" in request["messages"][0]["content"]
+        data = station.decode(request["messages"][1]["content"])["data"]
+        assert data["review_mode"] is True and data["first_decision"] == first.model_dump()
+        assert data["item"]["version"] == "2.0" and data["candidates"][0]["product_version"] == "1.0"
+        return 200, {"choices": [{"message": {"content": final.model_dump_json()}}]}
+
+    endpoints.update({first_path: first_pass, review_path: review_pass})
+
+    async def exercise():
+        semaphore = asyncio.Semaphore(1)
+
+        async def call(stage, payload, result_model):
+            return await evaluate(task_id, item["id"], stage, payload, result_model, semaphore)
+
+        return await assign(item, update, call, policy)
+
+    assert asyncio.run(exercise()) == event
+    assert received == [first_path, review_path]
+    assert db.query("SELECT stage,route,status FROM item_evaluations WHERE item_id=? ORDER BY id", (item["id"],)) == [
+        {"stage": "cluster", "route": "cluster", "status": "success"},
+        {"stage": "cluster_review", "route": "deep_write", "status": "success"},
+    ]
+    assert db.one("SELECT relation,reviewed FROM event_cluster_decisions WHERE item_id=?", (item["id"],)) == {"relation": "follow_up", "reviewed": 1}
 
 
 def test_scheduler_polls_enabled_sources_and_compiles_daily_briefing(raspberry_feed):

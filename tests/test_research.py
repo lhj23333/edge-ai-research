@@ -9,13 +9,14 @@ from lxml import html
 
 from researcher import continuity, db, knowledge, research, station
 from researcher.config import COST_PROFILES, Profile, ResearchSettings, save_profile, settings, write_json
+from researcher.ingest.collectors import FeedConfig, save_source
 from researcher.knowledge import public_url
-from researcher.providers import BudgetExceeded, ResearchError, Source
+from researcher.providers import BudgetExceeded, Gateway, ResearchError, Source
 from researcher.research_engine import ResearchRun, perform, route_review
-from researcher.research_models import Draft, Finding, FindingReview, Gap, LEGACY_PROMPT_VERSION, Point, PointReview, Review
+from researcher.research_models import Draft, Finding, FindingReview, Gap, Point, PointReview, Review, UpdateReview
 from researcher.research_review import partial_review
 from researcher.scheduler import release_expired, schedule_directed_research, tick
-from researcher.worker import claim_task
+from researcher.worker import claim_task, loop, run_task
 
 
 def test_research_entry_and_csrf(client, csrf):
@@ -71,15 +72,16 @@ def test_research_routes_accept_requests_with_a_tight_safety_limit(client, csrf)
     assert db.one("SELECT count(*) AS n FROM tasks WHERE status='queued'")["n"] == 3
 
 
-def cost_profile_for_research(name="balanced", limit=None):
+def cost_profile_for_research(name="balanced", limit=None, *, search_verified=False):
     profile = Profile(id="glm", name="智谱", provider="zhipu", model="GLM-5.2", base_url="https://open.bigmodel.cn/api/paas/v4",
-                      chat_verified=db.now(), input_price=8, output_price=28)
+                      chat_verified=db.now(), search_verified=db.now() if search_verified else None, input_price=8, output_price=28)
     save_profile(profile, secrets.token_urlsafe())
     config = settings()
     config.update(cost_profile=name)
     config["research"]["device"] = "cpu"
     config["limits"]["daily_cost"] = limit
     write_json("config.json", config)
+    return profile
 
 
 def archived_hailo():
@@ -117,6 +119,12 @@ def hailo_review_state(chunk):
     return {"draft": draft.model_dump(), "review": review.model_dump(), "chunks": [chunk], "finish": {}, "errors": [], "round": 1}
 
 
+def commit_partial_research(run, recalled, reason):
+    draft = Draft(complete=False, completion_notes=reason)
+    reviewed = partial_review(draft, reason)
+    return asyncio.run(run.commit({**recalled, "draft": draft.model_dump(), "review": reviewed.model_dump()}))["outcome"]
+
+
 def assert_research_restarts_at_planning(task, expected_reason="cost_safety_limit"):
     config = settings()
     config["research"]["device"] = "cpu"
@@ -148,9 +156,98 @@ def test_redline_keeps_latest_draft_and_unverified_claims_stay_out_of_knowledge(
     result = asyncio.run(run.commit(state))["outcome"]
     assert result["degraded_reason"] == "cost_safety_limit"
     assert result["draft"] == draft.model_dump() and source.content in result["answer"]
-    assert db.one("SELECT status FROM tasks WHERE id=?", (task_id,))["status"] == "success"
+    assert db.one("SELECT status FROM tasks WHERE id=?", (task_id,))["status"] == "partial"
     assert not db.query("SELECT id FROM knowledge_items")
     assert not db.query("SELECT id FROM model_call_ledger")
+
+
+def test_research_keeps_evidence_labels_and_limits_knowledge_updates_to_facts(client, topic, targeted_hailo):
+    cost_profile_for_research()
+    source, _, _, chunk, existing_claim, enqueue = targeted_hailo
+    enqueue("event")
+    run = ResearchRun(claim_task(True))
+    chunk_id = chunk["chunk_id"]
+    analysis = "标准 M.2 外形可能影响端侧设备的部署选型。"
+    pending = "现有产品资料尚未明确持续运行的散热条件。"
+    reason = "已对照产品资料检查原文、推断及未披露的条件。"
+    product = {"kind": "产品", "name": "Hailo-10H"}
+    draft = Draft.model_validate({
+        "findings": [
+            Finding(ref="fact", statement=source.content, label="公开披露", chunk_ids=[chunk_id]),
+            Finding(ref="analysis", statement=analysis, label="分析判断", chunk_ids=[chunk_id]),
+            Finding(ref="pending", statement=pending, label="待核实", chunk_ids=[chunk_id]),
+        ],
+        "points": [
+            Point(category="来源陈述", text=source.content, finding_refs=["fact"]),
+            Point(category="分析判断", text=analysis, finding_refs=["analysis"]),
+            Point(category="适用边界", text=pending, finding_refs=["pending"]),
+            Point(category="分析判断", text=f"{source.content} {analysis}", finding_refs=["fact", "analysis"]),
+        ],
+        "events": [{"identity_key": "hailo-cooling-test", "event_type": "产品发布", "title": "Hailo-10H 散热条件公开",
+                    "what_happened": pending, "why_important": "持续运行时的散热条件影响设备部署。", "claim_refs": ["pending"], "entities": [product]}],
+        "judgments": [{"topic_id": topic["id"], "purpose": "部署决策", "conclusion": analysis, "status": "初步判断",
+                       "reason": reason, "supporting_refs": ["fact"], "opposing_refs": ["analysis"]}],
+        "fields": [{"entity": product, "field_name": "测试条件", "value": pending, "finding_ref": "pending"}],
+        "relations": [{"source": product, "target": {"kind": "应用场景", "name": "端侧部署"}, "relation_type": "面向场景",
+                       "explanation": analysis, "finding_ref": "analysis"}],
+        "proposals": [{"kind": "topic", "name": "端侧散热条件", "reason": pending, "finding_ref": "pending"}],
+        "complete": True, "completion_notes": reason,
+    })
+    review = Review(findings=[FindingReview(ref=item.ref, verdict="supported", reason=reason) for item in draft.findings],
+                    points=[PointReview(index=index, verdict="supported", reason=reason) for index in range(len(draft.points))],
+                    updates=[UpdateReview(category=category, index=0, verdict="supported", reason=reason)
+                             for category in ("events", "judgments", "fields", "relations", "proposals")],
+                    completion_satisfied=True)
+    result = asyncio.run(run.commit({**hailo_review_state(chunk), "draft": draft.model_dump(), "review": review.model_dump()}))["outcome"]
+
+    claims = db.query("SELECT c.id,c.label,c.statement FROM claims c JOIN claim_evidence e ON e.claim_id=c.id WHERE e.task_id=? AND e.verdict='supported'", (run.task["id"],))
+    assert {claim["label"]: claim["statement"] for claim in claims} == {"公开披露": source.content, "分析判断": analysis, "待核实": pending}
+    for claim in claims:
+        evidence = client.get("/evidence", params={"label": claim["label"]})
+        assert claim["statement"] in evidence.text
+    assert [point["text"] for point in result["points"]] == [point.text for point in draft.points]
+    assert "（分析判断引用）" in result["answer"] and "（待核实引用）" in result["answer"]
+    assert db.query("SELECT body FROM knowledge_items") == [{"body": source.content}]
+    factual_claim = next(claim["id"] for claim in claims if claim["label"] == "公开披露")
+    assert db.query("SELECT claim_id FROM knowledge_evidence") == [{"claim_id": factual_claim}]
+    assert result["event_ids"] == [run.event_id]
+    assert db.query("SELECT claim_id FROM event_claims WHERE event_id=? ORDER BY claim_id", (run.event_id,)) == [
+        {"claim_id": existing_claim}, {"claim_id": factual_claim}]
+    assert not db.one("SELECT id FROM events WHERE identity_key='hailo-cooling-test'")
+    for table in ("judgments", "entity_fields", "relations", "watchlist_proposals"):
+        assert not db.query(f"SELECT id FROM {table}")
+    rejected = result["answer"].split("## 未采纳的知识更新", 1)[1]
+    for update in ("行业事件", "专题判断", "实体属性", "关系", "关注提议"):
+        assert any(update in line and "事实依据仅限公开披露或厂商宣称" in line for line in rejected.splitlines())
+    assert "analysis（分析判断）" in rejected and "pending（待核实）" in rejected
+
+
+def test_partial_finding_only_publishes_supporting_chunks():
+    cost_profile_for_research()
+    source, _, version, first = archived_hailo()
+    unrelated = "a standard M.2 form factor."
+    with db.transaction() as connection:
+        station.save_document_chunk(connection, version, 1, source.content.index(unrelated), None, source.title, unrelated)
+    other_id = db.one("SELECT id FROM document_chunks WHERE version_id=? AND position=1", (version,))["id"]
+    other = {**knowledge.chunk_row(other_id), "chunk_id": other_id}
+    research.enqueue("interactive", {"main_question": "核查产品支持的端侧应用与部署条件"})
+    run = ResearchRun(claim_task(True))
+    statement = "Hailo-10H supports edge generative AI applications."
+    reason = "端侧应用描述得到第一段原文支持，第二段仅说明外形。"
+    finding = Finding(ref="hailo", statement="Hailo-10H supports all edge generative AI applications.", label="厂商宣称",
+                      chunk_ids=[first["chunk_id"], other_id])
+    draft = Draft(findings=[finding], points=[Point(category="来源陈述", text=finding.statement, finding_refs=[finding.ref])],
+                  complete=False, completion_notes=reason)
+    review = Review(findings=[FindingReview(ref=finding.ref, verdict="partial", reason=reason,
+                                           supported_statement=statement, supported_chunk_ids=[first["chunk_id"]])],
+                    points=[PointReview(index=0, verdict="partial", reason=reason)], completion_satisfied=False)
+    result = asyncio.run(run.commit({**hailo_review_state(first), "chunks": [first, other],
+                                    "draft": draft.model_dump(), "review": review.model_dump()}))["outcome"]
+    assert db.query("SELECT c.statement,e.chunk_id,e.verdict FROM claims c JOIN claim_evidence e ON e.claim_id=c.id") == [
+        {"statement": statement, "chunk_id": first["chunk_id"], "verdict": "supported"}]
+    assert result["points"][0]["text"] == statement
+    assert result["chunk_ids"] == [first["chunk_id"]]
+    assert f"#chunk-{first['chunk_id']}" in result["answer"] and f"#chunk-{other_id}" not in result["answer"]
 
 
 def test_redline_before_planning_finishes_the_graph_without_model_calls():
@@ -158,7 +255,7 @@ def test_redline_before_planning_finishes_the_graph_without_model_calls():
     task_id = research.enqueue("interactive", {"main_question": "核查 Hailo-10H 的部署形态"})
     asyncio.run(perform(claim_task(True)))
     task = db.one("SELECT status,result_json FROM tasks WHERE id=?", (task_id,))
-    assert task["status"] == "success"
+    assert task["status"] == "partial"
     assert station.decode(task["result_json"])["degraded_reason"] == "cost_safety_limit"
     assert not db.query("SELECT id FROM model_call_ledger")
 
@@ -187,8 +284,9 @@ def test_review_round_limit_commits_the_current_draft(name):
 def test_unchanged_evidence_reuses_research_and_new_source_version_invalidates_it(targeted_hailo, target_kind):
     cost_profile_for_research()
     source, _, version, chunk, _, enqueue = targeted_hailo
-    first = enqueue(target_kind)
-    run = ResearchRun(claim_task(True))
+    automatic = target_kind == "event"
+    first = enqueue(target_kind, automatic=automatic)
+    run = ResearchRun(claim_task(not automatic))
     assert run.unchanged_evidence() is None
     hash_before = run.evidence_hash
     draft = Draft(complete=False, completion_notes="当前只保存已归档的资料")
@@ -196,15 +294,17 @@ def test_unchanged_evidence_reuses_research_and_new_source_version_invalidates_i
              "chunks": [chunk], "finish": {}, "errors": [], "round": 0}
     assert asyncio.run(run.commit(state))["outcome"]["evidence_hash"] == hash_before
 
-    automatic = target_kind == "event"
-    second = enqueue(target_kind, automatic=automatic)
+    if automatic:
+        second = research.enqueue_event(run.event_id, automatic=True, schedule_key=f"{run.task['schedule_key']}:repeat")
+    else:
+        second = enqueue(target_kind)
     asyncio.run(perform(claim_task(not automatic)))
     result = station.decode(db.one("SELECT result_json FROM tasks WHERE id=?", (second,))["result_json"])
     assert result["evidence_hash"] == hash_before
     assert result["reused_task_id"] == first and result["skipped_reason"] == "evidence_unchanged"
     assert not db.query("SELECT id FROM model_call_ledger")
     if automatic:
-        assert enqueue(target_kind, automatic=True) == second
+        assert enqueue(target_kind, automatic=True) == first
 
     updated = Source(source.title, source.url, source.content + "\nHailo-10H supports vision language models.", source.extent)
     assert station.save_document(updated, None)[1] != version
@@ -212,6 +312,80 @@ def test_unchanged_evidence_reuses_research_and_new_source_version_invalidates_i
     current = ResearchRun(claim_task(not automatic))
     assert current.task["id"] == third and current.unchanged_evidence() is None
     assert current.evidence_hash != hash_before
+
+
+def test_manual_event_research_does_not_reuse_automatic_offline_result(client, csrf, targeted_hailo):
+    cost_profile_for_research(search_verified=True)
+    _, _, _, _, _, enqueue = targeted_hailo
+    automatic_id = enqueue("event", automatic=True)
+    offline = ResearchRun(claim_task(False))
+    assert offline.task["id"] == automatic_id and offline.unchanged_evidence() is None
+    assert not offline.can_read and not offline.can_search
+    recalled = asyncio.run(offline.recall({}))
+    for tool in ("search_web", "read_source"):
+        with pytest.raises(ResearchError, match="联网搜索|已归档资料"):
+            asyncio.run(offline.execute_tool({"function": {"name": tool}}, recalled))
+    result = commit_partial_research(offline, recalled, "已有归档只核实了产品形态。")
+    assert not result["complete"]
+    assert db.one("SELECT task_id FROM research_evidence_versions") == {"task_id": automatic_id}
+    assert not db.query("SELECT id FROM usage WHERE task_id=?", (automatic_id,))
+
+    response = client.post(f"/events/{offline.event_id}/research", data={"csrf": csrf}, follow_redirects=False)
+    manual = ResearchRun(claim_task(True))
+    assert response.status_code == 303 and response.headers["location"] == f"/research/{manual.task['session_id']}"
+    assert manual.job == offline.job and manual.task["automatic"] == 0
+    assert manual.can_read and manual.can_search
+    assert manual.tool_allowed("read_source") and manual.tool_allowed("search_web")
+    assert manual.unchanged_evidence() is None and manual.evidence_hash == offline.evidence_hash
+
+
+def test_event_cache_tracks_unlinked_documents_archived_during_research(targeted_hailo):
+    cost_profile_for_research()
+    _, _, _, chunk, _, enqueue = targeted_hailo
+    original_id = enqueue("event")
+    original = ResearchRun(claim_task(True))
+    assert original.unchanged_evidence() is None
+    original_state = asyncio.run(original.recall({}))
+
+    related, version = station.save_document(Source(
+        "Hailo-10H 的 M.2 模块规格", "https://hailo.ai/products/ai-accelerators/hailo-10h-m-2-module/",
+        "The Hailo-10H edge AI accelerator is available as an M.2 module for edge generative AI applications.", "文本原文",
+    ), None)
+    assert not db.one("SELECT id FROM claims WHERE document_id=?", (related,))
+    assert version in {item["version_id"] for item in knowledge.search(original.goal)}
+    assert version not in {item["version_id"] for item in asyncio.run(original.recall({}))["chunks"]}
+    asyncio.run(original.commit({**original_state, **hailo_review_state(chunk)}))
+    assert db.one("SELECT task_id,evidence_hash FROM research_evidence_versions") == {
+        "task_id": original_id, "evidence_hash": original.evidence_hash,
+    }
+
+    assert enqueue("event") != original_id
+    current = ResearchRun(claim_task(True))
+    assert current.unchanged_evidence() is None and current.evidence_hash != original.evidence_hash
+    recalled = asyncio.run(current.recall({}))
+    assert recalled["archive_evidence_hash"] == current.evidence_hash
+    assert recalled["chunks"][0]["chunk_id"] == chunk["chunk_id"]
+    assert (related, version) in {(item["document_id"], item["version_id"]) for item in recalled["chunks"]}
+
+
+def test_force_refresh_bypasses_event_evidence_cache(targeted_hailo):
+    cost_profile_for_research()
+    _, _, _, chunk, _, enqueue = targeted_hailo
+    first = enqueue("event")
+    original = ResearchRun(claim_task(True))
+    assert original.unchanged_evidence() is None
+    asyncio.run(original.commit(hailo_review_state(chunk)))
+
+    enqueue("event")
+    control = ResearchRun(claim_task(True))
+    assert control.unchanged_evidence()["reused_task_id"] == first
+    asyncio.run(perform(control.task))
+
+    forced_id = research.enqueue("event_research", {**original.job, "force_refresh": True})
+    forced = ResearchRun(claim_task(True))
+    assert forced.task["id"] == forced_id
+    assert forced.evidence_request() == original.evidence_request()
+    assert forced.unchanged_evidence() is None
 
 
 def test_topic_cache_tracks_recalled_unlinked_archive_versions(topic, targeted_hailo):
@@ -538,48 +712,238 @@ def test_tick_enqueues_only_authorized_open_due_gaps_and_respects_daily_quota(cl
     assert all(gaps[identifier]["task_id"] is None for identifier in (paused, excess, unauthorized, future))
 
 
-@pytest.mark.parametrize("schema", [6, 7])
-def test_upgrade_reuses_research_snapshot_with_old_ingest_settings(schema):
-    profile = Profile(id="glm", name="智谱", provider="zhipu", model="GLM-5.2", base_url="https://open.bigmodel.cn/api/paas/v4", chat_verified=db.now())
-    save_profile(profile, secrets.token_urlsafe())
-    goal = "核验 Hailo-10H 的产品资料对生成式 AI 用途的说明"
-    task_id = research.enqueue("interactive", {"main_question": goal})
-    task = db.one("SELECT * FROM tasks WHERE id=?", (task_id,))
-    job = station.decode(task["job_json"])
-    if schema == 6:
-        del job["routes_fingerprint"], job["prompt_version"]
-        db.execute("UPDATE tasks SET job_json=? WHERE id=?", (station.encode(job), task_id))
-        task["job_json"] = station.encode(job)
-    run = ResearchRun(task)
-    key = f"planner:{run.prompt_version}:0"
+def save_followup_gap(*, target_kind="domain", target_id=None):
+    return research.save_gap(Gap(question="核验 Hailo-10H 的功耗测量条件", priority=3,
+                                 reason="产品页未说明测量条件。", completion="找到公开资料说明工作负载和测量条件。",
+                                 target_kind=target_kind, target_id=target_id), {"id": None}, [])
 
-    async def build():
-        return {"messages": [{"role": "user", "content": goal}], "tools": []}
 
-    prepared = asyncio.run(run.prepare_request(key, build))
-    current_config = settings()
-    research_values = ResearchSettings(**current_config["research"]).model_dump()
-    if schema == 6:
-        del research_values["ingest_requests"], research_values["automatic_event_research"]
-        research_values["scan_requests"] = 21
-        assert run.prompt_version == LEGACY_PROMPT_VERSION
-        current_config["model_routes"]["deep_plan"] = {"reasoning_effort": "disabled", "output_tokens": 1024}
+def archive_clustered_hailo_item(event_id, document_id, version_id):
+    source_id = save_source(FeedConfig(key="hailo-release", name="Hailo 产品发布", kind="external", tier="T1", publisher="hailo"))
+    document = db.one("SELECT url,title FROM documents WHERE id=?", (document_id,))
+    timestamp = db.now()
+    return db.execute("INSERT INTO feed_items(source_id,canonical_url,original_url,title,published_at,discovered_at,tier,publisher_key,"
+                      "document_id,version_id,event_id,score,state,updated_at,event_visible_at) "
+                      "VALUES(?,?,?,?,?,?,'T1','hailo',?,?,?,95,'clustered',?,?)",
+                      (source_id, document["url"], document["url"], document["title"], timestamp, timestamp,
+                       document_id, version_id, event_id, timestamp, timestamp))
+
+
+def test_gap_automation_form_authorizes_pauses_and_resumes(client, csrf):
+    cost_profile_for_research(search_verified=True)
+    gap_id = save_followup_gap()
+    path = f"/research/gaps/{gap_id}/automation"
+    db.execute("UPDATE station_settings SET auto_enabled=1,watchlist_confirmed=1,sources_confirmed=1 WHERE id=1")
+    tick()
+    assert not db.query("SELECT id FROM tasks")
+    assert db.one("SELECT automatic_allowed FROM research_gaps WHERE id=?", (gap_id,)) == {"automatic_allowed": 0}
+    assert client.post(path, data={"action": "enable"}).status_code == 403
+    assert client.post(path, data={"csrf": csrf, "action": "enable"}, headers={"Origin": "https://hailo.ai"}).status_code == 403
+
+    def submit(label, status, action):
+        page = client.get("/research")
+        form, = html.fromstring(page.content).xpath("//form[@action=$path]", path=path)
+        assert status in form.getparent().getparent().text_content()
+        button, = form.xpath("./button[@name='action']")
+        assert button.text_content() == label and button.get("value") == action
+        token, = form.xpath("./input[@name='csrf']/@value")
+        response = client.post(form.get("action"), data={"csrf": token, "action": button.get("value")}, follow_redirects=False)
+        assert response.status_code == 303 and "error=" not in response.headers["location"]
+
+    submit("允许自动跟进", "未开启自动跟进", "enable")
+    tick()
+    queued = db.one("SELECT id,session_id,automatic FROM tasks WHERE status='queued' AND kind='followup'")
+    assert queued["automatic"] == 1
+    submit("暂停自动跟进", "已授权自动跟进", "pause")
+    assert db.one("SELECT status FROM tasks WHERE id=?", (queued["id"],)) == {"status": "cancelled"}
+    assert db.one("SELECT status FROM research_sessions WHERE id=?", (queued["session_id"],)) == {"status": "cancelled"}
+    db.execute("UPDATE research_gaps SET next_check_at='2999-01-01T00:00:00+00:00' WHERE id=?", (gap_id,))
+    submit("恢复自动跟进", "未开启自动跟进", "enable")
+    gap = db.one("SELECT status,automatic_allowed,next_check_at,updated_at FROM research_gaps WHERE id=?", (gap_id,))
+    assert gap["status"] == "open" and gap["automatic_allowed"] == 1
+    now = db.now(timespec="microseconds")
+    assert gap["next_check_at"] <= now and gap["updated_at"] <= now
+    assert gap["next_check_at"] <= db.now()
+
+    tick()
+    running = claim_task(False)
+    assert running["id"] != queued["id"] and running["automatic"] == 1
+    submit("暂停自动跟进", "已授权自动跟进", "pause")
+    assert db.one("SELECT status,cancel_requested FROM tasks WHERE id=?", (running["id"],)) == {"status": "running", "cancel_requested": 1}
+    submit("恢复自动跟进", "未开启自动跟进", "enable")
+    asyncio.run(run_task(running))
+    assert db.one("SELECT status FROM tasks WHERE id=?", (running["id"],)) == {"status": "cancelled"}
+    assert db.one("SELECT status,automatic_allowed FROM research_gaps WHERE id=?", (gap_id,)) == {"status": "open", "automatic_allowed": 1}
+
+
+@pytest.mark.parametrize(("target_kind", "trigger"), [
+    ("domain", "due"), ("topic", "event"), ("entity", "event"), ("topic", "visible"), ("entity", "visible"), ("topic", "version"),
+])
+def test_tick_rechecks_authorized_deferred_gaps(client, csrf, topic, target_kind, trigger):
+    cost_profile_for_research(search_verified=True)
+    target_id = None
+    if target_kind == "topic":
+        target_id = topic["id"]
+        assert client.post("/watchlist/add", data={"csrf": csrf, "kind": "专题", "name": topic["title"],
+                                                 "question": topic["question"]}, follow_redirects=False).status_code == 303
+    elif target_kind == "entity":
+        client.post("/watchlist/add", data={"csrf": csrf, "kind": "厂商", "name": "Hailo"})
+        target_id = db.one("SELECT id FROM entities WHERE name='Hailo'")["id"]
+    gap_id = save_followup_gap(target_kind=target_kind, target_id=target_id)
+    assert client.post(f"/research/gaps/{gap_id}/automation", data={"csrf": csrf, "action": "enable"}, follow_redirects=False).status_code == 303
+    assert client.post(f"/research/gaps/{gap_id}/start", data={"csrf": csrf}, follow_redirects=False).status_code == 303
+    previous = claim_task(True)
+    older = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat(timespec="seconds")
+    last_check = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
+    if trigger == "version":
+        source, _, _, _ = archived_hailo()
+        _, old_version = station.save_document(source, previous["id"])
+        db.execute("UPDATE document_versions SET fetched_at=? WHERE id=?", (older, old_version))
+    first_run = ResearchRun(previous)
+    commit_partial_research(first_run, asyncio.run(first_run.recall({})), "已有归档未说明功耗测量条件。")
+    gap = db.one("SELECT status,next_check_at,updated_at FROM research_gaps WHERE id=?", (gap_id,))
+    assert gap["status"] == "deferred"
+    updated_at = datetime.fromisoformat(gap["updated_at"])
+    assert gap["updated_at"] == updated_at.isoformat(timespec="microseconds")
+    assert abs((datetime.fromisoformat(gap["next_check_at"]) - updated_at) - timedelta(days=7)) <= timedelta(seconds=1)
+    db.execute("UPDATE research_gaps SET updated_at=? WHERE id=?", (last_check, gap_id))
+    db.execute("UPDATE station_settings SET auto_enabled=1,watchlist_confirmed=1,sources_confirmed=1 WHERE id=1")
+    tick()
+    assert not db.query("SELECT id FROM tasks WHERE automatic=1")
+
+    if trigger == "due":
+        db.execute("UPDATE research_gaps SET next_check_at=? WHERE id=?", (db.now(), gap_id))
+    elif trigger == "version":
+        archived = Source(source.title, source.url, source.content + " Hailo-10H supports generative AI at the edge.", source.extent)
+        assert station.save_document(archived, previous["id"])[1] != old_version
     else:
-        research_values.update(ingest_requests=47, automatic_event_research=True)
-    saved = {"job_hash": continuity.digest(job), "config_hash": continuity.digest(research_values), "profile_fingerprint": task["profile_fingerprint"]}
-    db.execute("UPDATE research_operations SET inputs_json=? WHERE task_id=? AND operation_key=?",
-               (station.encode(saved), task_id, "request_inputs:" + key))
+        source, document, version, _ = archived_hailo()
+        claim = station.save_claim(document, version, source.content, source.content, "厂商宣称")
+        event_id, _ = station.add_event({"identity_key": "hailo-10h-availability", "event_type": "产品发布", "title": source.title,
+                                         "what_happened": source.content, "why_important": "支持边缘生成式推理。"}, [claim],
+                                        [target_id] if target_kind == "entity" else [], [target_id] if target_kind == "topic" else [])
+        if trigger == "visible":
+            db.execute("UPDATE events SET updated_at=? WHERE id=?", (older, event_id))
+            db.execute("UPDATE document_versions SET fetched_at=? WHERE id=?", (older, version))
+            item_id = archive_clustered_hailo_item(event_id, document, version)
+            same_second = datetime.fromisoformat(last_check)
+            deferred_at = same_second.replace(microsecond=600_000).isoformat(timespec="microseconds")
+            for visible_at, gap_updated_at in ((same_second, last_check), (same_second.replace(microsecond=100_000), deferred_at)):
+                db.execute("UPDATE feed_items SET event_visible_at=? WHERE id=?",
+                           (visible_at.isoformat(timespec="microseconds"), item_id))
+                db.execute("UPDATE research_gaps SET updated_at=? WHERE id=?", (gap_updated_at, gap_id))
+                tick()
+                assert db.one("SELECT status FROM research_gaps WHERE id=?", (gap_id,)) == {"status": "deferred"}
+            db.execute("UPDATE feed_items SET event_visible_at=? WHERE id=?",
+                       (same_second.replace(microsecond=900_000).isoformat(timespec="microseconds"), item_id))
 
-    current_config["research"]["ingest_requests"] = 60
-    write_json("config.json", current_config)
-    resumed = ResearchRun(task)
-    assert resumed.saved_request(key) == prepared
-    assert (resumed.gateway.route.reasoning_effort, resumed.gateway.route.output_tokens) == (("high", 8192) if schema == 6 else ("low", 4096))
+    tick()
+    scheduled = claim_task(False)
+    assert scheduled is not None
+    run = ResearchRun(scheduled)
+    assert run.task["kind"] == "followup" and run.task["automatic"] == 1
+    assert run.job["gap_id"] == gap_id and not run.can_read and not run.can_search
+    assert db.one("SELECT status,task_id FROM research_gaps WHERE id=?", (gap_id,)) == {"status": "running", "task_id": run.task["id"]}
 
-    current_config["research"]["max_rounds"] += 1
-    write_json("config.json", current_config)
-    with pytest.raises(ResearchError, match="研究配置已改变"):
-        ResearchRun(task).saved_request(key)
+
+@pytest.mark.parametrize(("paused", "submitted"), [(False, False), (True, False), (False, True), (True, True)])
+def test_worker_restart_preserves_followup_deadline_and_request_history(client, csrf, paused, submitted):
+    profile = cost_profile_for_research(search_verified=True)
+    gap_id = save_followup_gap()
+    deadline = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
+    db.execute("UPDATE research_gaps SET next_check_at=? WHERE id=?", (deadline, gap_id))
+    db.execute("UPDATE station_settings SET auto_enabled=1,watchlist_confirmed=1,sources_confirmed=1 WHERE id=1")
+    authorization = f"/research/gaps/{gap_id}/automation"
+    client.post(authorization, data={"csrf": csrf, "action": "enable"}, follow_redirects=False)
+    schedule_directed_research()
+    running = claim_task(False)
+    if submitted:
+        key = "plan:1"
+        db.execute("INSERT INTO research_operations(task_id,operation_key,kind,status,inputs_json,created_at,updated_at) VALUES(?,?,'plan','retry_pending','{}',?,?)",
+                   (running["id"], key, db.now(), db.now()))
+        Gateway(profile, running["id"]).reserve("plan", 0.01, key)
+    if paused:
+        client.post(authorization, data={"csrf": csrf, "action": "pause"}, follow_redirects=False)
+    db.execute("UPDATE station_settings SET auto_enabled=0 WHERE id=1")
+
+    async def restart_worker():
+        worker = asyncio.create_task(loop())
+        await asyncio.sleep(0)
+        worker.cancel()
+        await worker
+
+    asyncio.run(restart_worker())
+    assert db.one("SELECT status FROM tasks WHERE id=?", (running["id"],)) == {"status": "interrupted"}
+    assert db.one("SELECT status FROM research_sessions WHERE id=?", (running["session_id"],)) == {"status": "interrupted"}
+    assert db.one("SELECT status,next_check_at,task_id FROM research_gaps WHERE id=?", (gap_id,)) == {
+        "status": "paused" if paused else "open", "next_check_at": deadline, "task_id": running["id"],
+    }
+    if paused:
+        client.post(authorization, data={"csrf": csrf, "action": "enable"}, follow_redirects=False)
+    db.execute("UPDATE station_settings SET auto_enabled=1 WHERE id=1")
+    schedule_directed_research()
+    if submitted:
+        assert db.query("SELECT id FROM tasks WHERE kind='followup'") == [{"id": running["id"]}]
+        assert db.one("SELECT status FROM research_operations WHERE task_id=?", (running["id"],)) == {"status": "unknown"}
+        assert db.query("SELECT status,estimated_cost FROM model_call_ledger WHERE task_id=?", (running["id"],)) == [
+            {"status": "interrupted", "estimated_cost": 0.01},
+        ]
+        response = client.post(f"/research/gaps/{gap_id}/start", data={"csrf": csrf}, follow_redirects=False)
+        assert response.headers["location"] == f"/tasks/{running['id']}"
+        client.post(f"/tasks/{running['id']}/retry", data={"csrf": csrf}, follow_redirects=False)
+        resumed = claim_task(False)
+        assert resumed["id"] == running["id"] and resumed["request_limit"] == running["request_limit"]
+        assert Gateway(profile, resumed["id"]).remaining() == resumed["request_limit"] - 1
+        assert db.one("SELECT status FROM research_operations WHERE task_id=?", (running["id"],)) == {"status": "retry_authorized"}
+    else:
+        assert claim_task(False)["id"] != running["id"]
+
+
+@pytest.mark.parametrize("limit", ["daily_cost", "monthly_cost"])
+def test_tick_preserves_topic_due_time_and_event_key_at_cost_redline(client, csrf, topic, targeted_hailo, limit):
+    profile = cost_profile_for_research(search_verified=True)
+    _, document, version, _, _, _ = targeted_hailo
+    event = db.one("SELECT id FROM events")["id"]
+    archive_clustered_hailo_item(event, document, version)
+    with db.open_database() as connection:
+        event_key = research.event_schedule_key(connection, event)
+    due = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(timespec="seconds")
+    topic_key = f"topic-revision:{topic['id']}:{due}"
+    db.execute("INSERT INTO topic_research_schedules(topic_id,frequency,schedule_time,weekday,next_run) VALUES(?,'daily','09:00',0,?)",
+               (topic["id"], due))
+    db.execute("UPDATE station_settings SET auto_enabled=1,watchlist_confirmed=1,sources_confirmed=1 WHERE id=1")
+    config = settings()
+    config["research"]["automatic_event_research"] = True
+    config["limits"][limit] = 0.01
+    write_json("config.json", config)
+    task_id = research.enqueue("interactive", {"main_question": "检查 Hailo-10H 的公开资料"})
+    usage_task = claim_task(True)
+    assert usage_task["id"] == task_id
+    Gateway(profile, task_id).reserve("generation", estimate=0.01)
+    assert client.post(f"/tasks/{task_id}/cancel", data={"csrf": csrf}, follow_redirects=False).status_code == 303
+    asyncio.run(run_task(usage_task))
+
+    tick()
+    assert not db.query("SELECT id FROM tasks WHERE automatic=1 OR schedule_key IN (?,?)", (topic_key, event_key))
+    assert not db.query("SELECT task_id FROM topic_retry_quotas")
+    assert db.one("SELECT next_run FROM topic_research_schedules WHERE topic_id=?", (topic["id"],)) == {"next_run": due}
+
+    config["limits"][limit] = 1.0
+    write_json("config.json", config)
+    for gate in ("watchlist_confirmed", "sources_confirmed"):
+        db.execute(f"UPDATE station_settings SET {gate}=0 WHERE id=1")
+        tick()
+        assert not db.query("SELECT id FROM tasks WHERE automatic=1")
+        db.execute(f"UPDATE station_settings SET {gate}=1 WHERE id=1")
+    tick()
+    revision = db.one("SELECT id,automatic FROM tasks WHERE kind='revise' AND schedule_key=?", (topic_key,))
+    assert revision["automatic"] == 1
+    assert db.one("SELECT next_run FROM topic_research_schedules WHERE topic_id=?", (topic["id"],))["next_run"] > db.now()
+    assert client.post(f"/tasks/{revision['id']}/cancel", data={"csrf": csrf}, follow_redirects=False).status_code == 303
+    tick()
+    assert db.one("SELECT automatic,status FROM tasks WHERE kind='event_research' AND schedule_key=?", (event_key,)) == {
+        "automatic": 1, "status": "queued",
+    }
 
 
 @pytest.mark.parametrize("url", ["http://127.0.0.1", "http://169.254.169.254", "http://[::1]", "http://localhost"])

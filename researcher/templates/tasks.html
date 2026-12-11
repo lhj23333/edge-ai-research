@@ -17,7 +17,7 @@
     <label class="input-icon">{{ icon('search') }}<span class="sr-only">筛选任务</span><input type="search" placeholder="筛选任务、主题或模型" data-table-filter="task-table"></label>
     <div class="chips" data-table-status="task-table" role="group" aria-label="按状态筛选">
       <button class="chip" type="button" data-value="" aria-pressed="true">全部<span class="count">{{ tasks|length }}</span></button>
-      {% for value, label in [('active','进行中'),('success','已完成'),('failed','执行失败'),('interrupted','已中断'),('cancelled','已取消')] %}
+      {% for value, label in [('active','进行中'),('success','已完成'),('partial','部分完成'),('failed','执行失败'),('interrupted','已中断'),('cancelled','已取消')] %}
       {% set n = (tasks|selectattr('status','in',['queued','running'])|list|length) if value == 'active' else (tasks|selectattr('status','equalto',value)|list|length) %}
       {% if n %}<button class="chip" type="button" data-value="{{ value }}" aria-pressed="false"><i class="chip-dot tone-{{ 'running' if value == 'active' else value|tone }}"></i>{{ label }}<span class="count">{{ n }}</span></button>{% endif %}
       {% endfor %}
@@ -26,13 +26,13 @@
   {% endif %}
   <div class="table-scroll">
     <table class="data-table" id="task-table" data-sortable>
-      <thead><tr><th scope="col" data-sort="number">任务</th><th scope="col" data-sort="text">主题 / 模型</th><th scope="col" data-sort="text">状态</th><th scope="col" data-sort="text">创建时间</th><th scope="col"><span class="sr-only">操作</span></th></tr></thead>
+      <thead><tr><th scope="col" data-sort="number">任务</th><th scope="col" data-sort="text">研究问题 / 模型</th><th scope="col" data-sort="text">状态与进度</th><th scope="col" data-sort="text">创建时间</th><th scope="col"><span class="sr-only">操作</span></th></tr></thead>
       <tbody>
         {% for task in tasks %}
         <tr data-status="{{ 'active' if task.status in ['queued','running'] else task.status }}">
           <td data-value="{{ task.id }}"><a class="cell-title" href="/tasks/{{ task.id }}"><strong>{{ kinds.get(task.kind) }}</strong><small class="mono">#{{ task.id }}</small></a></td>
-          <td>{{ task.topic_title or '模型配置测试' }}<small class="mono">{{ task.provider }} · {{ task.model }}</small></td>
-          <td data-value="{{ states.get(task.status, task.status) }}">{{ task_badge(task) }}</td>
+          <td>{{ task.label }}<small class="mono">{{ task.used_models or (task.provider ~ ' · ' ~ task.model if task.model else '本地处理') }}{% if task.call_count %} · {{ task.call_count }} 次调用{% endif %}</small></td>
+          <td data-value="{{ states.get(task.status, task.status) }}">{{ task_badge(task) }}{% if task.progress %}<small>{{ task.progress }}</small>{% endif %}</td>
           <td class="mono muted" data-value="{{ task.created_at }}">{{ task.created_at|localtime }}</td>
           <td class="cell-action"><a href="/tasks/{{ task.id }}" class="text-link" aria-label="查看任务 {{ task.id }}">查看{{ icon('arrow-right') }}</a></td>
         </tr>

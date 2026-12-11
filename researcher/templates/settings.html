@@ -44,11 +44,12 @@
           <div class="verification-row">
             <span class="verification tone-{{ 'success' if profile.chat_verified else 'neutral' }}">{{ icon('check-circle' if profile.chat_verified else 'clock') }}{{ '连接已验证' if profile.chat_verified else '连接尚未验证' }}</span>
             <span class="verification tone-{{ 'success' if profile.search_verified else 'neutral' }}">{{ icon('check-circle' if profile.search_verified else 'clock') }}{{ '联网已验证' if profile.search_verified else '联网尚未验证' }}</span>
-            <span class="verification tone-{{ 'success' if profile.tools_verified else 'neutral' }}">{{ icon('check-circle' if profile.tools_verified else 'clock') }}{{ '研究工具调用已验证' if profile.tools_verified else '研究工具调用尚未验证' }}</span>
+            {% if profile.provider != 'volcengine' %}<span class="verification tone-{{ 'success' if profile.tools_verified else 'neutral' }}">{{ icon('check-circle' if profile.tools_verified else 'clock') }}{{ '研究工具调用已验证' if profile.tools_verified else '研究工具调用尚未验证' }}</span>{% endif %}
             {% if profile.search_verified %}<small class="muted">联网验证时间：<span class="mono">{{ profile.search_verified|localtime }}</span></small>{% endif %}
           </div>
           <p class="muted">{{ presets[profile.provider].search }}</p>
-          <div class="actions">{% for mode,label,symbol in [('test_chat','测试连接','link'),('test_search','测试联网研究','search'),('test_tools','测试研究工具','spark')] %}<form action="/settings/test" method="post">{{ token() }}<input type="hidden" name="profile_id" value="{{ profile.id }}"><input type="hidden" name="mode" value="{{ mode }}"><button type="submit" class="button small" {{ 'disabled' if mode=='test_search' and profile.provider=='compatible' else '' }}>{{ icon(symbol) }}{{ label }}</button></form>{% endfor %}</div>
+          {% if profile.provider == 'volcengine' %}<p class="muted">仅支持对话与上游采集，暂不支持深研工具调用</p>{% endif %}
+          <div class="actions">{% for mode,label,symbol in [('test_chat','测试连接','link'),('test_search','测试联网研究','search'),('test_tools','测试研究工具','spark')] %}<form action="/settings/test" method="post">{{ token() }}<input type="hidden" name="profile_id" value="{{ profile.id }}"><input type="hidden" name="mode" value="{{ mode }}"><button type="submit" class="button small" {{ 'disabled' if (mode=='test_search' and profile.provider=='compatible') or (mode=='test_tools' and profile.provider=='volcengine') else '' }}>{{ icon(symbol) }}{{ label }}</button></form>{% endfor %}</div>
           <details><summary>编辑配置</summary><form action="/settings/profiles" method="post" class="stack-form">{{ token() }}{{ profile_fields(profile) }}</form></details>
         </article>
         {% else %}
@@ -64,8 +65,28 @@
         <h3>每日／每月总费用安全红线</h3>
         <div class="field-row">{% for key,label in [('daily_cost','每日'),('monthly_cost','每月')] %}<label>{{ label }}总费用（元）<input name="{{ key }}" type="number" min="0.000001" step="any" value="{{ config.limits[key] if config.limits[key] is not none else '' }}" placeholder="留空停用"></label>{% endfor %}</div>
         <small class="field-help">按 {{ config.limits.timezone }} 的自然日和自然月统计。启用后，调用前按模型单价预留费用。触及红线时，深研保存已有结果。</small>
-        <button class="button" type="submit">保存费用红线</button>
+        <div class="field-row">
+          <label>每日请求次数上限<input name="daily_requests" type="number" min="1" max="10000" value="{{ config.limits.daily_requests }}" required></label>
+          <label>单任务默认请求上限<input name="task_requests" type="number" min="2" max="100" value="{{ config.limits.task_requests }}" required></label>
+          <label>默认输出 token 上限<input name="output_tokens" type="number" min="256" max="32768" value="{{ config.limits.output_tokens }}" required></label>
+          <label>统计时区<input name="timezone" value="{{ config.limits.timezone }}" placeholder="Asia/Shanghai" required></label>
+        </div>
+        <button class="button" type="submit">保存配额与统计时区</button>
       </form>
+      <details class="section-space"><summary>采集与深研细粒度配额</summary>
+        <form action="/settings/research" method="post" class="stack-form section-space">{{ token() }}
+          <div class="field-row">
+            {% for key,label,minimum,maximum in [
+              ('ingest_requests','单次采集最大请求数',4,100), ('automatic_daily_requests','自动任务每日请求上限',0,10000),
+              ('followups_per_day','每日自动补研次数',0,20), ('question_requests','探索/定向研究单任务上限',4,100),
+              ('revise_requests','专题修订单任务上限',3,100), ('followup_requests','自动补研单任务上限',4,100),
+              ('query_cache_hours','查询缓存小时数',1,24), ('max_rounds','最大规划轮次',1,30),
+              ('timeout_minutes','任务超时分钟数',1,120), ('context_chunks','上下文片段数',4,40)
+            ] %}<label>{{ label }}<input name="{{ key }}" type="number" min="{{ minimum }}" max="{{ maximum }}" value="{{ config.research[key] }}" required></label>{% endfor %}
+          </div>
+          <button class="button" type="submit">保存采集与深研配额</button>
+        </form>
+      </details>
       <form action="/settings" method="post" class="stack-form section-space">{{ token() }}<input type="hidden" name="section" value="cost">
         <label>简报润色<select name="briefing_polish">
           <option value="" {{ 'selected' if config.briefing_polish is none }}>随运行档位</option>
@@ -126,7 +147,8 @@ systemctl --user enable --now researcher-web researcher-worker</code></pre>
         <div><dt>输入 token</dt><dd>{{ usage.input_tokens }}</dd></div>
         <div><dt>输出 token</dt><dd>{{ usage.output_tokens }}</dd></div>
         <div><dt>未提供 token 用量的请求</dt><dd>{{ usage.unknown or 0 }}</dd></div>
-        <div><dt>已知 token 费用估算</dt><dd>{{ '¥ %.5f'|format(usage.estimate) if usage.estimate is not none else '未估算' }}</dd></div>
+        <div><dt>已结算费用估算</dt><dd>{{ '¥ %.5f'|format(usage.estimate) if usage.estimate is not none else '未估算' }}</dd></div>
+        {% if usage.ledger_cost > (usage.estimate or 0) %}<div><dt>含预留占用（红线口径）</dt><dd>{{ '¥ %.5f'|format(usage.ledger_cost) }}</dd></div>{% endif %}
       </dl>
       <p class="field-help">仅包含网站记录的调用。费用以服务商账单为准。</p>
     </section>

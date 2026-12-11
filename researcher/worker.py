@@ -22,6 +22,12 @@ async def perform(task):
     elif task["kind"] == "feed":
         from .ingest.jobs import perform as perform_feed
         await perform_feed(task)
+    elif task["kind"] == "event_index":
+        from .ingest.cluster import refresh_event_index
+        count = await asyncio.to_thread(refresh_event_index)
+        with db.transaction() as connection:
+            ensure_not_cancelled(connection, task["id"])
+            finish(connection, task["id"], f"事件向量索引已更新，覆盖近期 {count} 件事件。", "向量索引更新完成")
     elif task["kind"] == "selectbench":
         from .ingest.benchmark import perform as perform_benchmark
         await perform_benchmark(task)
@@ -100,16 +106,24 @@ async def run_task(task):
         row = db.one("SELECT status,cancel_requested FROM tasks WHERE id=?", (task["id"],))
         if row["status"] == "running" and row["cancel_requested"]:
             raise Cancelled("任务已取消")
-    except YieldResearch:
-        db.execute("UPDATE tasks SET status='queued',progress='已保存进度，等待手动研究完成后继续' WHERE id=?", (task["id"],))
-    except Cancelled as error:
-        db.execute("UPDATE feed_runs SET status='cancelled',error=?,finished_at=? WHERE task_id=? AND status='running'", (str(error), db.now(), task["id"]))
-        db.execute("UPDATE tasks SET status='cancelled',error=?,progress='已取消',finished_at=? WHERE id=?", (str(error), db.now(), task["id"]))
+    except (YieldResearch, Cancelled) as error:
+        with db.transaction() as connection:
+            if isinstance(error, YieldResearch) and connection.execute(
+                "UPDATE tasks SET status='queued',progress='已保存进度，等待手动研究完成后继续' WHERE id=? AND cancel_requested=0",
+                (task["id"],),
+            ).rowcount:
+                return
+            timestamp = db.now()
+            message = str(error) or "任务已取消"
+            connection.execute("UPDATE feed_runs SET status='cancelled',error=?,finished_at=? WHERE task_id=? AND status='running'",
+                               (message, timestamp, task["id"]))
+            connection.execute("UPDATE tasks SET status='cancelled',error=?,progress='已取消',finished_at=? WHERE id=?",
+                               (message, timestamp, task["id"]))
     except asyncio.CancelledError:
         operation.cancel()
         await asyncio.gather(operation, return_exceptions=True)
-        if task["kind"] == "feed":
-            db.execute("UPDATE tasks SET status='queued',progress='等待继续处理保存的条目' WHERE id=? AND status='running'", (task["id"],))
+        if task["kind"] in {"feed", "event_index"}:
+            db.execute("UPDATE tasks SET status='queued',progress='等待后台继续处理' WHERE id=? AND status='running'", (task["id"],))
         else:
             db.execute("UPDATE tasks SET status='interrupted',error='后台服务停止，任务没有自动重试',finished_at=? WHERE id=? AND status='running'", (db.now(), task["id"]))
         raise
@@ -118,6 +132,8 @@ async def run_task(task):
         if isinstance(error, ValidationError):
             fields = ", ".join(".".join(str(part) for part in item["loc"]) + ":" + item["type"] for item in error.errors()[:5])
             message = "结构化研究结果未通过校验：" + fields + "；原文和实际返回内容已保留"
+        if task["kind"] == "event_index":
+            message = f"事件向量索引更新失败（{type(error).__name__}），人工审核记录已保存。"
         logger.error("任务 %s 执行失败，错误类型 %s", task["id"], type(error).__name__)
         db.execute("UPDATE feed_runs SET status='failed',error=?,finished_at=? WHERE task_id=? AND status='running'", (message, db.now(), task["id"]))
         db.execute("UPDATE tasks SET status='failed',error=?,progress='执行失败',finished_at=? WHERE id=?", (message, db.now(), task["id"]))
@@ -130,9 +146,14 @@ async def run_task(task):
         if task.get("session_id"):
             current = db.one("SELECT status FROM tasks WHERE id=?", (task["id"],))
             if current and current["status"] in {"failed", "cancelled", "interrupted"}:
-                db.execute("UPDATE research_sessions SET status=?,updated_at=? WHERE id=?", (current["status"], db.now(), task["session_id"]))
-                from .research import finish_gap
-                finish_gap(task, False)
+                from .research import finish_gap, reopen_interrupted_gap
+                with db.transaction() as connection:
+                    connection.execute("UPDATE research_sessions SET status=?,updated_at=? WHERE id=?",
+                                       (current["status"], db.now(), task["session_id"]))
+                    if task["kind"] == "followup" and current["status"] == "interrupted":
+                        reopen_interrupted_gap(task, connection)
+                if current["status"] != "interrupted":
+                    finish_gap(task, False)
 
 
 async def heartbeat():
@@ -153,17 +174,22 @@ def claim_task(foreground):
 
 async def loop():
     from .ingest.collectors import ensure_catalog
+    from .research import reopen_interrupted_gap
     ensure_catalog()
     db.execute("UPDATE research_cache SET status='unknown' WHERE status='running'")
     db.execute("UPDATE research_operations SET status='unknown' WHERE status='running'")
-    db.execute("UPDATE tasks SET status='queued',progress='等待继续处理保存的条目' WHERE status='running' AND kind='feed' AND cancel_requested=0")
-    interrupted = db.query("SELECT * FROM tasks WHERE status='running'")
-    db.execute("UPDATE tasks SET status='interrupted',error='后台服务曾停止，任务没有自动重试',finished_at=? WHERE status='running'", (db.now(),))
-    for task in interrupted:
-        if task.get("session_id"):
-            from .research import finish_gap
-            db.execute("UPDATE research_sessions SET status='interrupted',updated_at=? WHERE id=?", (db.now(), task["session_id"]))
-            finish_gap(task, False)
+    db.execute("UPDATE tasks SET status='queued',progress='等待后台继续处理' "
+               "WHERE status='running' AND kind IN ('feed','event_index') AND cancel_requested=0")
+    with db.transaction() as connection:
+        timestamp = db.now()
+        interrupted = connection.execute("UPDATE tasks SET status='interrupted',error='后台服务曾停止，任务没有自动重试',finished_at=? "
+                                         "WHERE status='running' RETURNING id,kind,session_id,job_json", (timestamp,)).fetchall()
+        for task in interrupted:
+            if task["session_id"]:
+                connection.execute("UPDATE research_sessions SET status='interrupted',updated_at=? WHERE id=?",
+                                   (timestamp, task["session_id"]))
+            if task["kind"] == "followup":
+                reopen_interrupted_gap(task, connection)
     db.execute("UPDATE feed_runs SET status='interrupted',error='采集已中断',finished_at=? WHERE status='running' AND task_id IN (SELECT id FROM tasks WHERE status='interrupted')", (db.now(),))
     db.execute("UPDATE usage SET status='interrupted' WHERE status='reserved'")
     db.execute("UPDATE topic_retry_quotas SET status='finished' WHERE status='active' AND task_id IN "

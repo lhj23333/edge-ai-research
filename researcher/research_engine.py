@@ -7,16 +7,218 @@ from urllib.parse import urlsplit
 import httpx
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, StateGraph
+from pydantic import ValidationError
 
 from . import continuity, db, knowledge, research, station
-from .config import COST_PROFILES, DATA, ResearchSettings, legacy_research_parameters, routes_fingerprint, settings
+from .config import COST_PROFILES, DATA, ResearchSettings, routes_fingerprint, settings
 from .industry import selection
-from .providers import BudgetExceeded, Cancelled, Gateway, ResearchError, UnknownOutcome, yield_to_manual
-from .research_models import Draft, DraftSubmission, Finding, LEGACY_PROMPT_VERSION, LegacyWebQuery, PLANNING, Point, PROMPT_VERSION, SYNTHESIS, Review, TOOLS, tool_definitions
+from .providers import BudgetExceeded, Cancelled, Gateway, ResearchError, UnknownOutcome, structured_json, yield_to_manual
+from .research_models import (
+    AdoptionCaseProposal, Draft, DraftSubmission, ExtractEvent, FieldProposal, Finding, Gap, JudgmentProposal,
+    PLANNING, Point, PROMPT_VERSION, RelationProposal, Review, SdkReleaseProposal, SYNTHESIS, TOOLS, WatchProposal,
+    tool_definitions,
+)
+from .research_review import FACT_LABELS, accepted_findings, verified_points
 
 
-REQUEST_SNAPSHOT_VERSION = 2
-INGEST_SETTINGS = {"ingest_requests", "automatic_event_research"}
+REQUEST_SNAPSHOT_VERSION = 3
+MAX_SYNTHESIS_CHUNKS = 32
+CORE_JOB_KEYS = ("main_question", "subquestions", "conditions", "target_kind", "target_id", "topic_id", "purpose", "completion", "selected_note_ids", "scope", "chunk_ids", "trigger_event_id")
+
+
+def format_validation_error(prefix, error):
+    details = []
+    for item in error.errors()[:4]:
+        loc = ".".join(str(part) for part in item.get("loc", ()))
+        msg = item.get("type", "invalid")
+        bad_input = item.get("input")
+        snippet = f"={bad_input!r}" if isinstance(bad_input, (str, int, float, bool)) and len(repr(bad_input)) <= 40 else ""
+        details.append(f"{loc}{snippet}:{msg}" if loc else f"{msg}")
+    return f"{prefix}: " + ", ".join(details)
+
+
+def validate_and_salvage_draft(raw_text, allowed_chunk_ids, scope):
+    try:
+        parsed = structured_json(raw_text)
+    except ValueError as error:
+        raise ResearchError(f"模型返回的不是合法 JSON：{error}") from None
+    if not isinstance(parsed, dict):
+        raise ResearchError("模型返回的 JSON 顶层必须是对象")
+    payload = parsed.get("draft") if isinstance(parsed.get("draft"), dict) else parsed
+    if not isinstance(payload, dict):
+        raise ResearchError("模型返回的 JSON 缺少 draft 对象")
+
+    errors = []
+    repairs = []
+    valid_findings = []
+    seen_refs = set()
+    allowed = set(allowed_chunk_ids)
+
+    raw_findings = payload.get("findings")
+    if raw_findings is None:
+        raw_findings = []
+    if not isinstance(raw_findings, list):
+        errors.append("draft.findings 必须是数组")
+        raw_findings = []
+    for idx, item in enumerate(raw_findings):
+        if not isinstance(item, dict):
+            errors.append(f"draft.findings.{idx}: 必须为对象")
+            continue
+        candidate = dict(item)
+        ref = str(candidate.get("ref") or "").strip()
+        if not ref:
+            errors.append(f"draft.findings.{idx}: 缺少说法编号 ref")
+            continue
+        if ref in seen_refs:
+            errors.append(f"draft.findings.{idx} ({ref}): 重复的说法编号")
+            continue
+        raw_cids = candidate.get("chunk_ids")
+        if isinstance(raw_cids, list):
+            kept = []
+            dropped = []
+            for cid in raw_cids:
+                if isinstance(cid, int) and not isinstance(cid, bool) and cid in allowed:
+                    if cid not in kept:
+                        kept.append(cid)
+                else:
+                    dropped.append(cid)
+            if dropped and kept:
+                candidate["chunk_ids"] = kept
+                repairs.append(f"发现 {ref} 移除了未提供的片段 {dropped}，保留有效片段 {kept}")
+            elif not kept:
+                errors.append(f"draft.findings.{idx} ({ref}): chunk_ids 为空或均不在给定原文片段内（收到 {raw_cids}）")
+                continue
+        try:
+            finding = Finding.model_validate(candidate)
+        except ValidationError as error:
+            errors.append(format_validation_error(f"draft.findings.{idx} ({ref})", error))
+            continue
+        valid_findings.append(finding)
+        seen_refs.add(finding.ref)
+
+    valid_points = []
+    raw_points = payload.get("points") or []
+    if not isinstance(raw_points, list):
+        errors.append("draft.points 必须是数组")
+        raw_points = []
+    for idx, item in enumerate(raw_points):
+        if not isinstance(item, dict):
+            errors.append(f"draft.points.{idx}: 必须为对象")
+            continue
+        candidate = dict(item)
+        refs = candidate.get("finding_refs")
+        if isinstance(refs, list):
+            kept_refs = [r for r in dict.fromkeys(str(r) for r in refs) if r in seen_refs]
+            dropped_refs = [r for r in refs if str(r) not in seen_refs]
+            if dropped_refs and kept_refs:
+                candidate["finding_refs"] = kept_refs
+                repairs.append(f"回答要点 {idx} 移除了无效引用 {dropped_refs}")
+            elif not kept_refs:
+                errors.append(f"draft.points.{idx}: finding_refs 为空或未引用有效 findings")
+                continue
+        try:
+            valid_points.append(Point.model_validate(candidate))
+        except ValidationError as error:
+            errors.append(format_validation_error(f"draft.points.{idx}", error))
+
+    def salvage_list(key, model_cls, ref_check=None):
+        items = payload.get(key) or []
+        if not isinstance(items, list):
+            errors.append(f"draft.{key} 必须是数组")
+            return []
+        accepted = []
+        for idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                errors.append(f"draft.{key}.{idx}: 必须为对象")
+                continue
+            try:
+                validated = model_cls.model_validate(item)
+            except ValidationError as error:
+                errors.append(format_validation_error(f"draft.{key}.{idx}", error))
+                continue
+            if ref_check:
+                reason = ref_check(validated)
+                if reason:
+                    errors.append(f"draft.{key}.{idx}: {reason}")
+                    continue
+            accepted.append(validated)
+        return accepted
+
+    valid_events = salvage_list(
+        "events", ExtractEvent,
+        lambda ev: None if set(ev.claim_refs) <= seen_refs else f"claim_refs 引用了不存在的发现 {sorted(set(ev.claim_refs) - seen_refs)}",
+    )
+    seen_judgment_keys = set()
+    scope_topic_ids = {item["id"] for item in (scope or {}).get("topics", [])}
+
+    fact_refs = {item.ref for item in valid_findings if item.label in FACT_LABELS}
+
+    def check_judgment(item):
+        refs = set(item.supporting_refs + item.opposing_refs)
+        if not refs:
+            return "supporting_refs 与 opposing_refs 不能同时为空"
+        if not refs <= seen_refs:
+            return f"引用了不存在的发现 {sorted(refs - seen_refs)}"
+        nonfacts = sorted(refs - fact_refs)
+        if nonfacts:
+            return f"专题判断只能引用公开披露或厂商宣称类发现，不能引用非事实发现 {nonfacts}"
+        if scope_topic_ids and item.topic_id not in scope_topic_ids:
+            return f"topic_id={item.topic_id} 不在当前研究范围 {sorted(scope_topic_ids)} 内"
+        key = (item.topic_id, item.purpose)
+        if key in seen_judgment_keys:
+            return f"同一专题用途重复提交 ({item.topic_id}, {item.purpose})"
+        seen_judgment_keys.add(key)
+        return None
+
+    valid_judgments = salvage_list("judgments", JudgmentProposal, check_judgment)
+    valid_fields = salvage_list(
+        "fields", FieldProposal,
+        lambda item: None if item.finding_ref in seen_refs else f"finding_ref={item.finding_ref!r} 不存在",
+    )
+    valid_relations = salvage_list(
+        "relations", RelationProposal,
+        lambda item: None if item.finding_ref in seen_refs else f"finding_ref={item.finding_ref!r} 不存在",
+    )
+    valid_sdk_releases = salvage_list(
+        "sdk_releases", SdkReleaseProposal,
+        lambda item: None if item.finding_ref in seen_refs else f"finding_ref={item.finding_ref!r} 不存在",
+    )
+    valid_adoption_cases = salvage_list(
+        "adoption_cases", AdoptionCaseProposal,
+        lambda item: None if item.finding_ref in seen_refs else f"finding_ref={item.finding_ref!r} 不存在",
+    )
+    valid_proposals = salvage_list(
+        "proposals", WatchProposal,
+        lambda item: None if item.finding_ref in seen_refs else f"finding_ref={item.finding_ref!r} 不存在",
+    )
+    valid_gaps = salvage_list(
+        "gaps", Gap,
+        lambda item: None if set(item.finding_refs) <= seen_refs else "finding_refs 引用了不存在的发现",
+    )
+
+    raw_uncertainties = payload.get("uncertainties") or []
+    uncertainties = [str(item).strip() for item in raw_uncertainties if isinstance(item, str) and item.strip()][:20] if isinstance(raw_uncertainties, list) else []
+    notes = str(payload.get("completion_notes") or "").strip()
+    if len(notes) < 8:
+        notes = "已按给定原文整理合格研究发现，请结合保留的缺口进一步核验。"
+    complete = bool(payload.get("complete", False))
+
+    draft = Draft(
+        findings=valid_findings[:40],
+        points=valid_points[:12],
+        events=valid_events[:12],
+        judgments=valid_judgments[:12],
+        fields=valid_fields[:30],
+        relations=valid_relations[:30],
+        sdk_releases=valid_sdk_releases[:12],
+        adoption_cases=valid_adoption_cases[:12],
+        proposals=valid_proposals[:9],
+        gaps=valid_gaps[:8],
+        uncertainties=uncertainties,
+        completion_notes=notes[:1000],
+        complete=complete and not errors,
+    )
+    return draft, errors, repairs
 
 
 class State(TypedDict, total=False):
@@ -52,16 +254,14 @@ class ResearchRun:
         self.job = station.decode(task["job_json"])
         config = settings()
         self.config = ResearchSettings(**config["research"])
-        self.legacy_parameters = legacy_research_parameters(config)
         self.cost_profile = self.job.get("cost_profile", config["cost_profile"])
         self.cost = COST_PROFILES[self.cost_profile]
-        self.legacy = "routes_fingerprint" not in self.job
         plan, review, write = research.check_routes(task, config)
         self.routes_fingerprint = self.job.get("routes_fingerprint") or routes_fingerprint((plan, review, write))
-        self.gateway = Gateway(plan.profile, task["id"], plan, legacy_research=self.legacy)
-        self.reviewer = Gateway(review.profile, task["id"], review, legacy_research=self.legacy)
-        self.writer = Gateway(write.profile, task["id"], write, legacy_research=self.legacy)
-        self.prompt_version = self.job.get("prompt_version", LEGACY_PROMPT_VERSION)
+        self.gateway = Gateway(plan.profile, task["id"], plan)
+        self.reviewer = Gateway(review.profile, task["id"], review)
+        self.writer = Gateway(write.profile, task["id"], write)
+        self.prompt_version = self.job.get("prompt_version", PROMPT_VERSION)
         self.event_id = self.job.get("target_id") if self.job.get("target_kind") == "event" else self.job.get("conditions", {}).get("research_context", {}).get("event_id")
         if task["kind"] == "revise":
             self.event_id = self.job.get("trigger_event_id", self.event_id)
@@ -88,29 +288,16 @@ class ResearchRun:
         station.record_step(self.task["id"], stage, status, inputs, outputs)
 
     def request_identity(self):
-        config = self.config.model_dump(exclude=INGEST_SETTINGS)
-        if not self.job.get("routes"):
-            config.update(self.legacy_parameters)
-        return {"version": REQUEST_SNAPSHOT_VERSION, "job_hash": continuity.digest(self.job),
-                "config_hash": continuity.digest(config),
-                "profile_fingerprint": self.task["profile_fingerprint"]}
-
-    def matches_unversioned_config(self, expected_hash):
-        config = self.config.model_dump(exclude=INGEST_SETTINGS)
-        variants = (config, {**config, **self.legacy_parameters})
-        if self.legacy:
-            return any(continuity.digest(dict(value, scan_requests=count)) == expected_hash
-                       for value in variants for count in range(4, 101))
-        return any(continuity.digest(dict(value, ingest_requests=count, automatic_event_research=enabled)) == expected_hash
-                   for value in variants for count in range(4, 101) for enabled in (False, True))
+        core_job = {key: self.job.get(key) for key in CORE_JOB_KEYS}
+        return {"version": REQUEST_SNAPSHOT_VERSION, "job_hash": continuity.digest(core_job),
+                "prompt_version": self.prompt_version}
 
     def unchanged_evidence(self):
-        if (self.private or self.task["kind"] not in {"revise", "event_research"}
+        if (self.job.get("force_refresh") or self.private or self.task["kind"] not in {"revise", "event_research"}
                 or self.target_kind not in {"topic", "event"} or not self.target_id):
             return None
-        if self.target_kind == "topic":
-            # 在数据库事务外更新索引，并让缓存检查与本次调查使用同一批候选。
-            self.topic_archive = self.load_archive()
+        # 在数据库事务外更新索引，并让缓存检查与本次调查使用同一批候选。
+        self.topic_archive = self.load_archive()
         with db.open_database() as connection:
             connection.execute("BEGIN")
             return self.cached_evidence(connection)
@@ -119,7 +306,7 @@ class ResearchRun:
         self.evidence_hash = self.current_evidence_hash(connection)
         prior = connection.execute(
             "SELECT t.id,t.result_json FROM research_evidence_versions v JOIN tasks t ON t.id=v.task_id "
-            "WHERE v.target_kind=? AND v.target_id=? AND v.request_hash=? AND v.evidence_hash=? AND t.status='success'",
+            "WHERE v.target_kind=? AND v.target_id=? AND v.request_hash=? AND v.evidence_hash=? AND t.status IN ('success','partial')",
             (self.target_kind, self.target_id, self.evidence_request(), self.evidence_hash),
         ).fetchone()
         if not prior:
@@ -140,7 +327,8 @@ class ResearchRun:
     def evidence_request(self):
         policy = {"cost_profile": self.cost_profile, "web_pages": self.cost.web_pages, "review_rounds": self.cost.review_rounds,
                   "max_rounds": self.config.max_rounds, "context_chunks": self.config.context_chunks,
-                  "routes_fingerprint": self.routes_fingerprint}
+                  "routes_fingerprint": self.routes_fingerprint, "automatic": bool(self.task.get("automatic")),
+                  "can_read": self.can_read, "can_search": self.can_search}
         return continuity.digest([continuity.processing_context(self.job), self.task.get("context_brief"),
                                   self.job.get("trigger_event_id"), self.job.get("chunk_ids"), self.scope, policy])
 
@@ -150,11 +338,8 @@ class ResearchRun:
             return None
         saved = station.decode(previous["inputs_json"])
         expected = self.request_identity()
-        if "version" not in saved and self.matches_unversioned_config(saved.get("config_hash")):
-            expected.pop("version")
-            expected["config_hash"] = saved["config_hash"]
-        if saved != expected:
-            raise ResearchError("任务内容或研究配置已改变，请创建新任务；已保存的请求未重新发送")
+        if saved.get("version") == REQUEST_SNAPSHOT_VERSION and saved != expected:
+            raise ResearchError("任务内容已改变，请创建新任务；已保存的请求未重新发送")
         return station.decode(previous["outputs_json"])
 
     async def prepare_request(self, key, build):
@@ -308,7 +493,7 @@ class ResearchRun:
             raise ResearchError("模型请求了未提供的研究工具")
         if (name == "search_web" and not self.can_search) or (name == "read_source" and not self.can_read):
             raise ResearchError("本次研究未启用联网搜索" if name == "search_web" else "本次研究限定为已归档资料")
-        model = LegacyWebQuery if self.legacy and name == "search_web" else TOOLS[name][0]
+        model = TOOLS[name][0]
         arguments = model.model_validate_json(call["function"]["arguments"])
         if name == "finish_research":
             if self.refresh_required() and not db.one("SELECT id FROM research_operations WHERE task_id=? AND kind IN ('search_web','read_source') AND status='success' LIMIT 1", (self.task["id"],)):
@@ -429,37 +614,69 @@ class ResearchRun:
     async def synthesis_inputs(self, state):
         ranked = await self.ranked_archive()
         candidates = {item["chunk_id"]: item for item in state["chunks"]}
-        ordered = list(state["chunks"]) if self.job.get("chunk_ids") else [item for item in ranked if item["chunk_id"] in candidates]
-        if self.event_id:
-            seed = [item for item in knowledge.event_chunks(self.event_id, max(4, self.config.context_chunks // 2)) if item["chunk_id"] in candidates]
-            selected_ids = {item["chunk_id"] for item in seed}
-            ordered = seed + [item for item in ordered if item["chunk_id"] not in selected_ids]
-        existing = {item["chunk_id"] for item in ordered}
-        ordered.extend(item for item in reversed(state["chunks"]) if item["chunk_id"] not in existing)
+        ordered = []
+        seen = set()
+
+        def push(item):
+            cid = item["chunk_id"]
+            if cid not in seen:
+                seen.add(cid)
+                ordered.append(item)
+
+        # 修订轮次必须无条件保留前轮草稿引用的所有原文片段，防止上下文截断导致自我引用失效。
         previous = Review.model_validate(state["review"]) if state.get("review_round") else None
+        pinned_ids = set()
+        if previous and state.get("draft"):
+            for item in state["draft"].get("findings", []):
+                for cid in item.get("chunk_ids", []):
+                    pinned_ids.add(cid)
+                    if cid in candidates:
+                        push(candidates[cid])
+                    else:
+                        loaded = knowledge.chunk_row(cid)
+                        if loaded:
+                            loaded["chunk_id"] = loaded.pop("id")
+                            push(loaded)
+        if self.event_id:
+            for item in knowledge.event_chunks(self.event_id, max(4, self.config.context_chunks // 2)):
+                if item["chunk_id"] in candidates:
+                    push(item)
+        if self.job.get("chunk_ids"):
+            for item in state["chunks"]:
+                push(item)
+        else:
+            for item in ranked:
+                if item["chunk_id"] in candidates:
+                    push(item)
+            for item in reversed(state["chunks"]):
+                push(item)
         if previous and previous.uncertainties and not self.job.get("chunk_ids"):
             query = self.goal + "\n" + "\n".join(previous.uncertainties[:2])
             extra = await asyncio.to_thread(knowledge.search, query, 4)
-            additional = [item for item in extra if item["chunk_id"] not in candidates]
-            anchor = self.config.context_chunks - len(additional)
-            ordered = ordered[:anchor] + additional
-        selected = ordered[:self.config.context_chunks]
+            for item in extra:
+                push(item)
+        limit = min(MAX_SYNTHESIS_CHUNKS, max(self.config.context_chunks, len(pinned_ids) + 4))
+        selected = ordered[:limit]
         context = self.base_context()
-        memory = await asyncio.to_thread(knowledge.context, self.goal)
+        full_memory = await asyncio.to_thread(knowledge.context, self.goal)
+        # 综合阶段不传递历史检索 experiences，避免其中的编号干扰原文 chunk_id 引用。
+        memory = {key: full_memory[key] for key in ("knowledge", "judgments", "gaps") if key in full_memory}
         policy = selection()
         topic_id = self.target_id if self.target_kind == "topic" else None
-        candidates = await self.recall_events(self.goal, target_id=self.event_id, topic_id=topic_id)
+        event_list = await self.recall_events(self.goal, target_id=self.event_id, topic_id=topic_id)
         context.update(documents=selected, memory=memory, stop=state["finish"], errors=state["errors"],
-                       event_types=policy.event_types, known_events=candidates)
+                       event_types=policy.event_types, known_events=event_list)
         if previous:
             context["revision_feedback"] = {"review": previous.model_dump(), "draft": state["draft"],
-                                            "instruction": "根据审阅意见修订草稿，保留已经核验的内容。仅补充当前原文能够支持的结论。"}
+                                            "instruction": "根据审阅意见修订草稿，保留已经核验的内容。仅补充当前原文能够支持的结论，所引 chunk_ids 必须全部来自 documents。"}
         allowance = self.gateway.limits.task_requests
-        context["output_limits"] = {"findings": 16 if allowance >= 24 else 8 if allowance >= 12 else 6, "points": 6 if allowance >= 24 else 4 if allowance >= 12 else 3, "optional_updates_total": 6 if allowance >= 24 else 2}
-        if self.gateway.remaining() <= 8:
-            context["output_limits"]["findings"] = min(context["output_limits"]["findings"], max(2, (self.gateway.remaining() - 4) * 2))
-            context["output_limits"]["points"] = min(context["output_limits"]["points"], 2)
-            context["output_limits"]["optional_updates_total"] = len(station.PURPOSES) if self.task["kind"] == "revise" else 1
+        context["output_limits"] = {"findings": 16 if allowance >= 18 else 10 if allowance >= 12 else 6,
+                                    "points": 6 if allowance >= 18 else 4 if allowance >= 12 else 3,
+                                    "optional_updates_total": 14 if allowance >= 18 else 8 if allowance >= 12 else 4}
+        if self.gateway.remaining() <= 6:
+            context["output_limits"]["findings"] = min(context["output_limits"]["findings"], max(3, (self.gateway.remaining() - 2) * 2))
+            context["output_limits"]["points"] = min(context["output_limits"]["points"], 3)
+            context["output_limits"]["optional_updates_total"] = max(len(station.PURPOSES), 3) if self.task["kind"] == "revise" else 4
         schema = DraftSubmission.model_json_schema()
         for field in ("findings", "points"):
             schema["$defs"]["Draft"]["properties"][field]["maxItems"] = context["output_limits"][field]
@@ -492,15 +709,39 @@ class ResearchRun:
             reply = await self.writer.complete(prepared["messages"], structured=True, request_key=request_key, operation="synthesis")
         except BudgetExceeded as error:
             return self.fallback_draft(state, error.reason, str(error))
+        allowed = {item["chunk_id"] for item in prepared["chunks"]}
         with self.writer.validate_result(request_key):
-            draft = DraftSubmission.model_validate_json(reply.text).draft
-            allowed = {item["chunk_id"] for item in prepared["chunks"]}
-            refs = {item.ref for item in draft.findings}
-            if len(refs) != len(draft.findings) or any(not set(item.chunk_ids) <= allowed for item in draft.findings):
-                raise ResearchError("研究结果含重复说法编号或未提供的原文片段")
-            if any(not set(item.finding_refs) <= refs for item in draft.points):
-                raise ResearchError("回答引用了不存在的研究发现")
-        self.record("研究结果草稿", "待核验", {"chunk_ids": list(allowed), "prompt_version": self.prompt_version}, {"draft": draft.model_dump()})
+            draft, errors, repairs = validate_and_salvage_draft(reply.text, allowed, self.scope)
+            if errors and self.gateway.remaining() > 2 and self.gateway.reached_cost_redline() is None:
+                repair_key = request_key + ":repair"
+                repair_payload = {
+                    "goal": self.goal,
+                    "allowed_chunk_ids": sorted(allowed),
+                    "documents_summary": [{"chunk_id": item["chunk_id"], "title": item["title"], "excerpt": item["content"][:300]} for item in prepared["chunks"]],
+                    "validation_errors": errors[:12],
+                    "previous_draft": reply.text,
+                    "schema": DraftSubmission.model_json_schema(),
+                    "instruction": "仅修复 validation_errors 指出的失败条目，保留其余已合格的 findings、points 与知识更新。findings.label 只能为 公开披露/厂商宣称/分析判断/待核实；每条 finding 必须至少包含一个来自 allowed_chunk_ids 的 chunk_id；每条 point 必须引用有效 finding_refs。返回完整 JSON。",
+                }
+                try:
+                    repaired_reply = await self.writer.complete(
+                        [{"role": "system", "content": SYNTHESIS}, {"role": "user", "content": station.encode(repair_payload)}],
+                        structured=True, request_key=repair_key, operation="synthesis_repair",
+                    )
+                    repaired_draft, repaired_errors, repaired_notes = validate_and_salvage_draft(repaired_reply.text, allowed, self.scope)
+                    if len(repaired_errors) < len(errors) or (len(repaired_draft.findings) > len(draft.findings)):
+                        draft, errors, repairs = repaired_draft, repaired_errors, repairs + repaired_notes
+                except (BudgetExceeded, ResearchError, ValueError):
+                    pass
+            if errors or repairs:
+                self.record("草稿校验与局部修复", "partial" if errors else "success", outputs={"errors": errors, "repairs": repairs})
+            if not draft.findings and not draft.points and errors:
+                raise ResearchError("结构化研究结果未通过校验：" + "；".join(errors[:5]))
+            if errors:
+                note = f"有 {len(errors)} 项草稿条目因格式或引用校验未通过已隔离（例如：{errors[0][:120]}），其余合格条目已继续核验。"
+                if note not in draft.uncertainties and len(draft.uncertainties) < 20:
+                    draft = draft.model_copy(update={"uncertainties": draft.uncertainties + [note]})
+        self.record("研究结果草稿", "待核验", {"chunk_ids": sorted(allowed), "prompt_version": self.prompt_version}, {"draft": draft.model_dump()})
         return {"draft": draft.model_dump(), "chunks": prepared["chunks"], "memory": prepared["memory"], "review": {}}
 
     def fallback_draft(self, state, reason, detail):
@@ -539,7 +780,7 @@ class ResearchRun:
         return result
 
     def publish(self, draft, review, reviews, chunks, accepted, rejected, accepted_gaps, update_errors):
-        references, knowledge_ids, novel_refs = {}, [], set()
+        references, fact_references, knowledge_ids, novel_refs = {}, {}, [], set()
         for ref, finding in accepted.items():
             claim_ids = []
             for chunk_id in finding.chunk_ids:
@@ -549,57 +790,76 @@ class ResearchRun:
                 db.execute("INSERT INTO claim_evidence(claim_id,chunk_id,task_id,verdict,reason,created_at) VALUES(?,?,?,'supported',?,?) ON CONFLICT(claim_id,chunk_id) DO UPDATE SET verdict=excluded.verdict,reason=excluded.reason,task_id=excluded.task_id", (claim_id, chunk_id, self.task["id"], reviews[ref].reason, db.now()))
                 db.execute("INSERT OR IGNORE INTO document_task_links(document_id,task_id) VALUES(?,?)", (chunk["document_id"], self.task["id"]))
             references[ref] = list(dict.fromkeys(claim_ids))
-            identifier = knowledge.put_knowledge(finding.statement, finding.kind, references[ref], self.task["id"], finding.conditions, self.job.get("target_id") if self.job.get("target_kind") == "topic" else self.job.get("topic_id"), self.job.get("target_id") if self.job.get("target_kind") == "entity" else None, reviews[ref].reason, existing_id=reviews[ref].existing_knowledge_id, change_type=reviews[ref].change_type, revalidated=reviews[ref].revalidated)
+            if finding.label not in FACT_LABELS:
+                continue
+            fact_references[ref] = references[ref]
+            identifier = knowledge.put_knowledge(finding.statement, finding.kind, fact_references[ref], self.task["id"], finding.conditions, self.job.get("target_id") if self.job.get("target_kind") == "topic" else self.job.get("topic_id"), self.job.get("target_id") if self.job.get("target_kind") == "entity" else None, reviews[ref].reason, existing_id=reviews[ref].existing_knowledge_id, change_type=reviews[ref].change_type, revalidated=reviews[ref].revalidated)
             knowledge_ids.append(identifier)
             if db.one("SELECT item_id FROM knowledge_changes WHERE task_id=? AND item_id=? AND change_type IN ('new','updated','conflict')", (self.task["id"], identifier)):
                 novel_refs.add(ref)
+        nonfact_labels = {item.ref: item.label for item in draft.findings if item.label not in FACT_LABELS}
+
+        def has_fact_references(refs, description):
+            nonfacts = [f"{ref}（{nonfact_labels[ref]}）" for ref in dict.fromkeys(refs) if ref in nonfact_labels]
+            if nonfacts:
+                update_errors.append(f"{description}引用了{'、'.join(nonfacts)}，事实依据仅限公开披露或厂商宣称")
+                return False
+            if not refs or not set(refs) <= fact_references.keys():
+                update_errors.append(f"{description}缺少通过核验的事实依据")
+                return False
+            return True
+
         event_ids, revision_ids = [], []
         if self.event_id:
             versions = {item["version_id"] for item in knowledge.event_documents(self.event_id)}
             with db.transaction() as connection:
-                for identifiers in references.values():
+                for identifiers in fact_references.values():
                     for identifier in identifiers:
                         if connection.execute("SELECT document_version_id FROM claims WHERE id=?", (identifier,)).fetchone()[0] in versions:
                             connection.execute("INSERT OR IGNORE INTO event_claims(event_id,claim_id) VALUES(?,?)", (self.event_id, identifier))
             event_ids.append(self.event_id)
         for index, event in enumerate(draft.events):
+            if not has_fact_references(event.claim_refs, f"行业事件「{event.title}」"):
+                continue
             if not event.existing_event_id and not set(event.claim_refs) & novel_refs and not db.one("SELECT event_id FROM event_aliases WHERE identity_key=?", (station.normalized(event.identity_key),)):
                 continue
-            if f"events:{index}" in rejected or not set(event.claim_refs) <= set(references):
+            if f"events:{index}" in rejected:
                 update_errors.append("行业事件未通过证据核验：" + event.title)
                 continue
             try:
                 cited = [chunks[identifier] for ref in event.claim_refs for identifier in accepted[ref].chunk_ids]
-                claim_ids = list(dict.fromkeys(value for ref in event.claim_refs for value in references[ref]))
+                claim_ids = list(dict.fromkeys(value for ref in event.claim_refs for value in fact_references[ref]))
                 event_id, _ = save_research_event(event, cited, claim_ids, self.scope)
                 if event_id not in event_ids:
                     event_ids.append(event_id)
             except (ResearchError, ValueError) as error:
                 update_errors.append("行业事件没有保存：" + str(error))
         for index, proposal in enumerate(draft.judgments):
+            refs = proposal.supporting_refs + proposal.opposing_refs
+            if not has_fact_references(refs, f"专题判断「{proposal.conclusion}」"):
+                continue
             update_review = next((item for item in review.updates if item.category == "judgments" and item.index == index), None)
             if update_review and not update_review.has_change:
                 continue
-            refs = proposal.supporting_refs + proposal.opposing_refs
-            if f"judgments:{index}" in rejected or not refs or not set(refs) <= set(references) or proposal.topic_id not in {item["id"] for item in self.scope.get("topics", [])}:
+            if f"judgments:{index}" in rejected or proposal.topic_id not in {item["id"] for item in self.scope.get("topics", [])}:
                 update_errors.append("专题判断没有满足本次证据与作用范围要求")
                 continue
-            supports = list(dict.fromkeys(value for ref in proposal.supporting_refs for value in references[ref]))
-            opposes = list(dict.fromkeys(value for ref in proposal.opposing_refs for value in references[ref]))
+            supports = list(dict.fromkeys(value for ref in proposal.supporting_refs for value in fact_references[ref]))
+            opposes = list(dict.fromkeys(value for ref in proposal.opposing_refs for value in fact_references[ref]))
             revision_event_id = self.job.get("trigger_event_id") or (event_ids[0] if event_ids else None)
             identifier, created = station.revise(proposal.topic_id, proposal.purpose, proposal.conclusion, proposal.status, proposal.boundaries, proposal.unresolved, ("整理已有证据：" if self.task["kind"] == "revise" else "研究证据更新：") + proposal.reason, revision_event_id, supports, opposes)
             if created:
                 revision_ids.append(identifier)
             knowledge_ids.append(knowledge.put_knowledge(proposal.conclusion, "专题判断", supports + opposes, self.task["id"], {"purpose": proposal.purpose, "boundaries": proposal.boundaries}, topic_id=proposal.topic_id, reason=proposal.reason))
         for index, proposal in enumerate(draft.fields):
-            if f"fields:{index}" in rejected or proposal.finding_ref not in references:
+            if not has_fact_references([proposal.finding_ref], f"实体属性「{proposal.field_name}」") or f"fields:{index}" in rejected:
                 continue
             with db.transaction() as connection:
                 entity_id = station.entity(proposal.entity.kind, proposal.entity.name, connection=connection)
                 connection.execute("INSERT OR IGNORE INTO entity_fields(entity_id,field_name,value,claim_id,updated_at) VALUES(?,?,?,?,?)",
-                                   (entity_id, proposal.field_name, proposal.value, references[proposal.finding_ref][0], db.now()))
+                                   (entity_id, proposal.field_name, proposal.value, fact_references[proposal.finding_ref][0], db.now()))
         for index, proposal in enumerate(draft.relations):
-            if f"relations:{index}" in rejected or proposal.finding_ref not in references:
+            if not has_fact_references([proposal.finding_ref], f"关系「{proposal.relation_type}」") or f"relations:{index}" in rejected:
                 continue
             with db.transaction() as connection:
                 source = station.entity(proposal.source.kind, proposal.source.name, connection=connection)
@@ -607,9 +867,43 @@ class ResearchRun:
                 target = station.entity(proposal.target.kind, proposal.target.name, parent_id=parent_id, connection=connection)
                 if source != target:
                     connection.execute("INSERT OR IGNORE INTO relations(from_entity_id,to_entity_id,relation_type,explanation,claim_id,created_at) VALUES(?,?,?,?,?,?)",
-                                       (source, target, proposal.relation_type, proposal.explanation, references[proposal.finding_ref][0], db.now()))
+                                       (source, target, proposal.relation_type, proposal.explanation, fact_references[proposal.finding_ref][0], db.now()))
+        for index, proposal in enumerate(draft.sdk_releases):
+            if not has_fact_references([proposal.finding_ref], f"SDK 版本「{proposal.software.name} {proposal.version}」") or f"sdk_releases:{index}" in rejected:
+                continue
+            with db.transaction() as connection:
+                sw_id = station.entity("软件生态", proposal.software.name, connection=connection)
+                station.save_sdk_release(
+                    sw_id, proposal.version, released_at=proposal.released_at,
+                    target_chips=proposal.target_chips, compiler_runtime=proposal.compiler_runtime,
+                    operator_changes=proposal.operator_changes, quantization_support=proposal.quantization_support,
+                    model_coverage=proposal.model_coverage, performance_notes=proposal.performance_notes,
+                    claim_id=fact_references[proposal.finding_ref][0],
+                    event_id=event_ids[0] if event_ids else None, connection=connection,
+                )
+        for index, proposal in enumerate(draft.adoption_cases):
+            if not has_fact_references([proposal.finding_ref], f"下游采用案例「{proposal.partner_name}」") or f"adoption_cases:{index}" in rejected:
+                continue
+            with db.transaction() as connection:
+                vendor_id = station.entity("厂商", proposal.vendor.name, connection=connection) if proposal.vendor else None
+                product_id = station.entity("产品", proposal.product.name, connection=connection) if proposal.product else None
+                topic_id = proposal.topic_id if proposal.topic_id in {item["id"] for item in self.scope.get("topics", [])} else (self.target_id if self.target_kind == "topic" else None)
+                station.save_adoption_case(
+                    partner_name=proposal.partner_name, partner_role=proposal.partner_role,
+                    scenario=proposal.scenario, stage=proposal.stage,
+                    evaluation_criteria=proposal.evaluation_criteria, evidence_grade=proposal.evidence_grade,
+                    summary=proposal.summary, topic_id=topic_id, vendor_entity_id=vendor_id,
+                    product_entity_id=product_id, claim_id=fact_references[proposal.finding_ref][0],
+                    connection=connection,
+                )
+                if proposal.scenario:
+                    scenario_id = station.entity("应用场景", proposal.scenario, connection=connection)
+                    subject = product_id or vendor_id
+                    if subject and subject != scenario_id:
+                        connection.execute("INSERT OR IGNORE INTO relations(from_entity_id,to_entity_id,relation_type,explanation,claim_id,created_at) VALUES(?,?,?,?,?,?)",
+                                           (subject, scenario_id, "面向场景", proposal.summary[:400], fact_references[proposal.finding_ref][0], db.now()))
         for index, proposal in enumerate(draft.proposals):
-            if f"proposals:{index}" in rejected or proposal.finding_ref not in references:
+            if not has_fact_references([proposal.finding_ref], f"关注提议「{proposal.name}」") or f"proposals:{index}" in rejected:
                 continue
             ref = accepted[proposal.finding_ref]
             document_id = chunks[ref.chunk_ids[0]]["document_id"]
@@ -626,11 +920,9 @@ class ResearchRun:
                     connection.execute("UPDATE document_chunks SET processing_state='reviewed' WHERE id=?", (chunk_id,))
                 connection.execute("INSERT INTO evidence_processing(chunk_id,context_key,task_id,status) VALUES(?,?,?,'reviewed') ON CONFLICT(chunk_id,context_key) DO UPDATE SET task_id=excluded.task_id,status=excluded.status", (chunk_id, continuity.processing_context(self.job), self.task["id"]))
             connection.execute("UPDATE ingestion_queue SET extraction_state='reviewed' WHERE version_id IN (SELECT version_id FROM document_chunks GROUP BY version_id HAVING sum(processing_state='pending')=0)")
-        return references, knowledge_ids, event_ids, revision_ids, gaps
+        return references, fact_references, knowledge_ids, event_ids, revision_ids, gaps
 
     async def commit(self, state):
-        from .research_review import accepted_findings, verified_points
-
         self.checkpoint("保存私有研究结果" if self.private else "保存有效知识、判断修订和后续问题")
         draft = Draft.model_validate(state["draft"])
         review = Review.model_validate(state["review"])
@@ -648,9 +940,10 @@ class ResearchRun:
         # 含个人批注的结果仅保存在私有研究中。
         if self.private:
             references = {ref: [] for ref in accepted}
+            fact_references = {}
             knowledge_ids, event_ids, revision_ids, gaps = [], [], [], []
         else:
-            references, knowledge_ids, event_ids, revision_ids, gaps = self.publish(draft, review, reviews, chunks, accepted, rejected, accepted_gaps, update_errors)
+            references, fact_references, knowledge_ids, event_ids, revision_ids, gaps = self.publish(draft, review, reviews, chunks, accepted, rejected, accepted_gaps, update_errors)
         points = []
         point_reviews = {item.index: item for item in review.points}
         for point in verified_points(draft, reviews, point_reviews):
@@ -658,8 +951,11 @@ class ResearchRun:
                 continue
             cited = list(dict.fromkeys(value for ref in point["finding_refs"] for value in references[ref]))
             points.append({**point, "claim_ids": cited})
-            if not self.private and point["category"] == "分析判断":
-                knowledge_ids.append(knowledge.put_knowledge(point["text"], "研究分析", cited, self.task["id"], topic_id=self.job.get("topic_id"), reason="分析内容通过原文支持程度核验", existing_id=point_reviews[point["index"]].existing_knowledge_id, change_type="existing" if point_reviews[point["index"]].existing_knowledge_id else "new"))
+            # 混合引用的要点可能包含非事实类说法，整段仅用于本次回答。
+            if point["category"] == "分析判断" and set(point["finding_refs"]) <= fact_references.keys():
+                fact_claim_ids = list(dict.fromkeys(value for ref in point["finding_refs"] for value in fact_references[ref]))
+                existing_id = point_reviews[point["index"]].existing_knowledge_id
+                knowledge_ids.append(knowledge.put_knowledge(point["text"], "研究分析", fact_claim_ids, self.task["id"], topic_id=self.job.get("topic_id"), reason="分析内容通过原文支持程度核验", existing_id=existing_id, change_type="existing" if existing_id else "new"))
         uncertainties = list(dict.fromkeys(review.uncertainties))
         freshness_checked = not self.refresh_required() or db.one("SELECT id FROM research_operations WHERE task_id=? AND kind IN ('search_web','read_source') AND status='success' LIMIT 1", (self.task["id"],))
         degraded_reason = state.get("degraded_reason")
@@ -668,11 +964,13 @@ class ResearchRun:
         for point in points:
             citations = {}
             for ref in point["finding_refs"]:
-                for chunk_id in accepted[ref].chunk_ids:
+                finding = accepted[ref]
+                label = f"（{finding.label}引用）" if finding.label not in FACT_LABELS else ""
+                for chunk_id in finding.chunk_ids:
                     chunk = chunks[chunk_id]
                     document_id, version_id, url = chunk["document_id"], chunk["version_id"], chunk["url"]
                     saved_url = f"/documents/{document_id}?version={version_id}#chunk-{chunk_id}"
-                    citations.setdefault((document_id, version_id), f"[外部原文链接 · {urlsplit(url).hostname}](<{url}>)（[本地归档原文]({saved_url})）")
+                    citations.setdefault((chunk_id, label), f"[外部原文链接 · {urlsplit(url).hostname}](<{url}>)（[本地归档原文]({saved_url})）{label}")
             output.append(f"### {point['category']}\n\n{point['text']}\n\n" + " ".join(citations.values()))
         if not points:
             output.append("现有资料不足以形成通过证据核验的回答。已取得的资料和调查记录已经保存。")
@@ -725,8 +1023,9 @@ class ResearchRun:
             if self.task["kind"] == "onboard" and not self.private:
                 result["companies"] = connection.execute("SELECT count(*) FROM watchlist_proposals WHERE kind='company'").fetchone()[0]
                 result["topics"] = connection.execute("SELECT count(*) FROM watchlist_proposals WHERE kind='topic'").fetchone()[0]
-            progress = "证据版本未变化，已复用研究结果" if result.get("skipped_reason") else "研究完成" if result["complete"] else "已保存研究结果与待核实问题"
-            connection.execute("UPDATE tasks SET status='success',result_json=?,result_text=?,progress=?,finished_at=? WHERE id=?", (station.encode(result), body, progress, db.now(), self.task["id"]))
+            progress = "证据版本未变化，已复用研究结果" if result.get("skipped_reason") else "研究完成" if result["complete"] else "部分完成（已保存核验结果与缺口）" if result.get("points") else "未形成通过核验的回答（已保存资料与草稿）"
+            task_status = "success" if result["complete"] else "partial"
+            connection.execute("UPDATE tasks SET status=?,result_json=?,result_text=?,progress=?,finished_at=? WHERE id=?", (task_status, station.encode(result), body, progress, db.now(), self.task["id"]))
             if not connection.execute("SELECT id FROM research_messages WHERE task_id=? AND role='assistant'", (self.task["id"],)).fetchone():
                 connection.execute("INSERT INTO research_messages(session_id,task_id,role,body,created_at) VALUES(?,?,'assistant',?,?)", (self.task["session_id"], self.task["id"], body, db.now()))
             else:

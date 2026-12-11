@@ -120,7 +120,9 @@
     {% if background_events %}
     <section class="panel">
       <div class="panel-head"><h2>{{ icon('archive') }}归档背景资料</h2></div>
-      <div class="list">{% for item in background_events %}<a class="list-item" href="{{ item.canonical_url }}" target="_blank" rel="noopener noreferrer"><strong>{{ item.title }}</strong><small>{{ item.tier }} · {{ item.published_at|localtime }}</small></a>{% endfor %}</div>
+      <div class="list">{% for item in background_events %}
+        <a class="list-item" {% if item.event_id %}href="/events/{{ item.event_id }}"{% elif item.document_id %}href="/documents/{{ item.document_id }}"{% else %}href="{{ item.canonical_url }}" target="_blank" rel="noopener noreferrer"{% endif %}><strong>{{ item.title }}</strong><small>{{ item.tier }} · {{ item.published_at|localtime }}</small></a>
+      {% endfor %}</div>
     </section>
     {% endif %}
   </div>

@@ -21,6 +21,8 @@ class Selection(BaseModel):
     auto_research_score: int = Field(ge=0, le=100)
     auto_research_types: list[str]
     freshness_hours: int = Field(gt=0)
+    history_window_days: int = Field(default=90, gt=0)
+    durable_categories: list[str] = Field(default_factory=lambda: ["厂商公告", "开发者更新", "设备与生态"])
     backfill_months: int = Field(gt=0)
     backfill_limit: int = Field(gt=0, le=200)
     cluster_days: int = Field(gt=0)

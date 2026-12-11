@@ -5,7 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
 from .. import continuity, db, knowledge, station
-from ..config import COST_PROFILES, settings
+from ..config import COST_PROFILES, DATA, settings
 from ..industry import selection
 from ..providers import yield_to_manual
 from .collectors import parse_date, stamp
@@ -91,12 +91,19 @@ def update_event(connection, event_id, now, policy, *, manual_assignment=False):
     count, heat = metrics_for(items, now, policy)
     first_party = int(any(item["tier"] == "T1" for item in items))
     connection.execute("UPDATE events SET independent_source_count=?,heat_score=?,first_party_confirmed=?,updated_at=? WHERE id=?", (count, heat, first_party, stamp(now), event_id))
-    if items and event["background"]:
-        connection.execute("UPDATE events SET background=0 WHERE id=?", (event_id,))
-    if event["cluster_locked"] and not manual_assignment:
-        return
     if not items:
-        connection.execute("UPDATE events SET representative_document_id=NULL WHERE id=?", (event_id,))
+        connection.execute("UPDATE events SET representative_document_id=NULL,state=CASE "
+                           "WHEN identity_key LIKE 'feed:%' AND canonical_event_id IS NULL "
+                           "AND NOT EXISTS(SELECT 1 FROM event_claims WHERE event_id=?) THEN 'archived' ELSE state END WHERE id=?",
+                           (event_id, event_id))
+        return
+    reactivated = event["state"] == "archived" and event["canonical_event_id"] is None
+    has_briefing_item = any((row["track_mode"] or "briefing") == "briefing" for row in items)
+    if reactivated or (event["background"] and has_briefing_item):
+        connection.execute("UPDATE events SET background=?,state=? WHERE id=?",
+                           (0 if has_briefing_item else event["background"], "active" if reactivated else event["state"], event_id))
+    locked = event["cluster_locked"] and not manual_assignment
+    if locked and event["representative_document_id"] is not None:
         return
     owners = {row[0] for row in connection.execute("SELECT entity_id FROM event_entities WHERE event_id=?", (event_id,))}
 
@@ -105,12 +112,16 @@ def update_event(connection, event_id, now, policy, *, manual_assignment=False):
         return rank, effective_score(item) or 0
 
     top = max(items, key=preference)
+    if locked:
+        connection.execute("UPDATE events SET representative_document_id=? WHERE id=?", (top["document_id"], event_id))
+        return
     summary = station.decode(top["output_json"])
     first = min(row["published_at"] for row in items)
     if event["published_at"]:
         first = min(first, event["published_at"])
     connection.execute("UPDATE events SET representative_document_id=?,title=?,what_happened=?,why_important=?,event_type=?,product_version=?,published_at=? WHERE id=?",
                        (top["document_id"], summary["title"], summary["summary"], summary["importance_reason"], summary["event_type"], summary["version"], first, event_id))
+    station.sync_event_tags(connection, event_id, summary["event_type"], summary.get("tags"))
 
 
 def sync_event_links(connection, event_id, items, now):
@@ -182,12 +193,14 @@ def commit(item, summary, decision, candidates, reviewed, now, policy):
                 decision = decision.model_copy(update={"relation": "follow_up", "reason": reason[:500]})
         if not event_id:
             key = "feed:" + continuity.digest(current["canonical_url"])
+            background = 1 if current["track_mode"] == "history" else 0
             event_id = connection.execute(
-                "INSERT INTO events(identity_key,event_type,title,what_happened,why_important,published_at,importance,created_at,updated_at,product_version) VALUES(?,?,?,?,?,?,?,?,?,?) RETURNING id",
+                "INSERT INTO events(identity_key,event_type,title,what_happened,why_important,published_at,importance,background,created_at,updated_at,product_version) VALUES(?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
                 (key, summary.event_type, summary.title, summary.summary, summary.importance_reason, current["published_at"],
-                 max(1, min(5, int(effective_score(current) / 20))), timestamp, timestamp, summary.version),
+                 max(1, min(5, int(effective_score(current) / 20))), background, timestamp, timestamp, summary.version),
             ).fetchone()[0]
             connection.execute("INSERT INTO event_aliases(identity_key,event_id) VALUES(?,?)", (key, event_id))
+            station.sync_event_tags(connection, event_id, summary.event_type, summary.tags)
         data = summary.model_dump()
         visible_at = db.now(timespec="microseconds")
         connection.execute("UPDATE feed_items SET event_id=?,state='clustered',output_json=?,error='',next_attempt_at=NULL,updated_at=?,event_visible_at=? WHERE id=?",
@@ -204,7 +217,10 @@ async def assign(item, summary, call, policy):
     now = datetime.now(timezone.utc)
     if item["manual_target_event_id"]:
         decision = Decision(relation="same_event", confidence="high", event_id=item["manual_target_event_id"], reason="使用人工指定的事件归属")
-        return commit(item, summary, decision, [], False, now, policy)
+        event_id = commit(item, summary, decision, [], False, now, policy)
+        if event_id:
+            await asyncio.to_thread(knowledge.sync_event_vectors, now - timedelta(days=policy.cluster_days))
+        return event_id
     if item["cluster_candidates_json"] is None:
         candidates = await asyncio.to_thread(candidates_for, summary, now, policy)
         db.execute("UPDATE feed_items SET cluster_candidates_json=? WHERE id=?", (station.encode(candidates), item["id"]))
@@ -218,7 +234,8 @@ async def assign(item, summary, call, policy):
         decision = await call("cluster", payload, Decision)
         if decision.confidence == "uncertain":
             reviewed = True
-            decision = confirmed(await call("cluster_review", payload, Decision))
+            review_payload = {**payload, "review_mode": True, "first_decision": decision.model_dump()}
+            decision = confirmed(await call("cluster_review", review_payload, Decision))
     else:
         decision = Decision(relation="new_event", confidence="high", event_id=None, reason="近期没有达到相似度阈值的事件")
     yield_to_manual()
@@ -226,6 +243,17 @@ async def assign(item, summary, call, policy):
     if event_id:
         await asyncio.to_thread(knowledge.sync_event_vectors, now - timedelta(days=policy.cluster_days))
     return event_id
+
+
+def queue_event_index(connection):
+    if (DATA / "search.sqlite3").is_file():
+        connection.execute("INSERT INTO tasks(kind,prompt,profile_id,profile_fingerprint,provider,model,created_at,priority) "
+                           "SELECT 'event_index','更新事件向量索引','','','','',?,-6 WHERE NOT EXISTS "
+                           "(SELECT 1 FROM tasks WHERE kind='event_index' AND status='queued' AND cancel_requested=0)", (db.now(),))
+
+
+def refresh_event_index():
+    return knowledge.sync_event_vectors(datetime.now(timezone.utc) - timedelta(days=selection().cluster_days))
 
 
 def correct_assignment(item_id, target_id, reason):
@@ -243,6 +271,7 @@ def correct_assignment(item_id, target_id, reason):
             connection.execute("UPDATE feed_items SET manual_target_event_id=?,updated_at=? WHERE id=?", (target_id, stamp(now), item_id))
             return
         move_assignment(connection, item, target, reason, now, policy)
+        queue_event_index(connection)
 
 
 def move_assignment(connection, item, target, reason, now, policy):

@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 
 from .. import db, station
-from ..config import settings
+from ..config import STEP_LABELS, resolve_route, settings
 from ..industry import selection
 from ..providers import BudgetExceeded, Cancelled, ResearchError, yield_to_manual
 from . import briefing, health
@@ -35,11 +35,19 @@ def enqueue(*, automatic=False, poll=True):
     created = db.now()
     sources = due_sources(created) if automatic else db.query("SELECT id FROM feed_sources WHERE enabled=1 AND kind!='external' ORDER BY id")
     ids = [row["id"] for row in sources] if poll else []
-    if poll and not ids and not db.one("SELECT i.id" + READY_ITEMS + " LIMIT 1", (created,)):
+    has_pending_items = bool(db.one("SELECT i.id" + READY_ITEMS + " LIMIT 1", (created,)))
+    if poll and not ids and not has_pending_items:
         if automatic:
             return None
         raise ValueError("请在信源管理中启用采集源，或提交一批待处理条目")
-    request_limit = settings()["research"]["ingest_requests"]
+    config = settings()
+    if config["profiles"] and (ids or has_pending_items):
+        for step in ("prefilter", "score", "cluster"):
+            if not resolve_route(step, config=config).profile.chat_verified:
+                if automatic:
+                    return None
+                raise ValueError(f"请先完成{STEP_LABELS[step]}所用模型的连接测试")
+    request_limit = config["research"]["ingest_requests"]
     with db.transaction() as connection:
         return queue_task(connection, ids, poll, automatic, request_limit)
 
@@ -160,7 +168,7 @@ def can_release(item):
 
 
 def retry_item(item_id, reason="", *, release=False):
-    from .cluster import assignment_reason, move_assignment, update_event
+    from .cluster import assignment_reason, move_assignment, queue_event_index, update_event
     policy = selection()
     request_limit = settings()["research"]["ingest_requests"]
     with db.transaction() as connection:
@@ -198,6 +206,7 @@ def retry_item(item_id, reason="", *, release=False):
                     move_assignment(connection, item, target, assignment_reason(connection, item_id), now, policy)
                 else:
                     update_event(connection, item["event_id"], now, policy)
+                queue_event_index(connection)
         connection.execute("UPDATE research_operations SET status='retry_authorized',updated_at=? WHERE status IN ('unknown','running','invalid','truncated','failed') "
                            "AND EXISTS (SELECT 1 FROM item_evaluations e WHERE e.item_id=? AND e.status IN ('failed','unknown') AND e.task_id=research_operations.task_id AND research_operations.operation_key='feed:'||e.id)", (db.now(), item_id))
         connection.execute("UPDATE item_evaluations SET status='pending',reason='',updated_at=? WHERE item_id=? AND status IN ('failed','unknown')", (db.now(), item_id))
@@ -249,6 +258,8 @@ async def perform(task):
             count += 1
     if item_id is not None:
         item = db.one("SELECT state,error FROM feed_items WHERE id=?", (item_id,))
+        if item and item["state"] == "clustered":
+            briefing.compose()
         incomplete = not item or item["state"] in {"pending_date", "discovered", "selected"}
         error = budget or (item["error"] if item else "")
         if incomplete and not error:

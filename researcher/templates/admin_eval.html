@@ -27,7 +27,7 @@
   {% for variant,run in report.comparison.items() if run %}
   <details class="section-space"><summary>{{ variants.get(variant, variant) }}的模型配置与样本结果</summary>
     {% if run.blocked %}<p class="alert tone-warning">{{ run.blocked }}</p>{% endif %}
-    {% if run.routes %}<p class="meta">{% for route in run.routes %}{{ step_labels.get(route.step, route.step) }} {{ route.model }}{{ ' · ' if not loop.last }}{% endfor %}</p>{% endif %}
+    {% if run.routes %}<p class="meta">{% for route in run.routes if route.step in step_labels %}{{ step_labels[route.step] }} {{ route.model }}{{ ' · ' if not loop.last }}{% endfor %}</p>{% endif %}
     <div class="list">{% for row in run.rows or [] %}<article class="list-item"><strong>{{ row.title }}</strong><small>人工标注 {{ '入选' if row.expected else '不入选' }} · 评测 {{ '入选' if row.selected else '不入选' }}{% if row.gate_reason %} · {{ gate_labels.get(row.gate_reason, row.gate_reason) }}{% endif %}{% if row.get('score') is not none %} · {{ row.score }} / 门槛 {{ row.threshold }}{% endif %}</small></article>{% endfor %}{% for row in run.errors or [] %}<article class="list-item"><strong>{{ row.title }}</strong><small>检查失败 · {{ row.error }}</small></article>{% endfor %}</div>
   </details>{% endfor %}{% endif %}
   <details class="section-space"><summary>已标注样本</summary><div class="list">{% for row in gold if row.split==key %}<article class="list-item"><a href="{{ row.url }}" target="_blank" rel="noopener noreferrer">{{ row.title }}</a><small>{{ row.tier }} · {{ '入选' if row.expected else '不入选' }} · {{ row.note }}</small></article>{% else %}<p class="muted">没有样本。</p>{% endfor %}</div></details>

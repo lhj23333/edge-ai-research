@@ -59,7 +59,7 @@ def archive_cutoff(now, months):
     return now.replace(year=year, month=month + 1, day=min(now.day, monthrange(year, month + 1)[1]))
 
 
-def gate_date(published, discovered, checked, published_after, is_backfill, policy):
+def gate_date(published, discovered, checked, published_after, is_backfill, policy, *, tier="", category=""):
     if published is None:
         return "pending_date", "missing_date"
     if published > checked:
@@ -68,8 +68,11 @@ def gate_date(published, discovered, checked, published_after, is_backfill, poli
         return "gated_archive", "before_backfill_window"
     if published_after and published <= published_after:
         return "gated_archive", "published_after"
-    # 补全发布日期后仍以首次发现时间判定时效。
+    # 超过简报 48 小时窗口但属于一手/生态/开发者更新且在历史追踪窗口内的非回填资料，进入历史追踪轨（建索引、入厂商时间线，不冒充今日突发）。
     if discovered - published > timedelta(hours=policy.freshness_hours):
+        durable = not is_backfill and (tier in {"T1", "T1.5"} or category in policy.durable_categories)
+        if durable and discovered - published <= timedelta(days=policy.history_window_days):
+            return "discovered", "history_track"
         return "gated_archive", "expired"
     if is_backfill:
         return "gated_archive", "initial_backfill"
@@ -82,7 +85,8 @@ def publication_state(connection, item, published, checked, policy):
     cutoff = connection.execute("SELECT CASE WHEN count(*)=count(s.published_after) THEN min(s.published_after) END "
                                 "FROM feed_items i CROSS JOIN feed_sources s WHERE i.id=? AND "
                                 + OBSERVED_SOURCE, (item["id"],)).fetchone()[0]
-    return gate_date(published, parse_date(item["discovered_at"]), checked, parse_date(cutoff), item["is_backfill"], policy)
+    return gate_date(published, parse_date(item["discovered_at"]), checked, parse_date(cutoff), item["is_backfill"], policy,
+                     tier=item["tier"], category=item["category"])
 
 
 def publishers(connection):
@@ -149,13 +153,15 @@ def observe(connection, source, entries, checked, policy):
                 state, reason = "duplicate", "historical_document"
                 published = document["published_at"] or published
             else:
-                state, reason = gate_date(entry.published_at, checked, checked, parse_date(source["published_after"]), first, policy)
+                state, reason = gate_date(entry.published_at, checked, checked, parse_date(source["published_after"]), first, policy,
+                                          tier=owner["tier"], category=owner["category"])
+            track_mode = "history" if reason == "history_track" else "briefing"
             item_id = connection.execute(
-                "INSERT INTO feed_items(source_id,canonical_url,original_url,title,summary,published_at,discovered_at,is_backfill,state,gate_reason,tier,category,publisher_key,owner_entity_id,document_id,version_id,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO feed_items(source_id,canonical_url,original_url,title,summary,published_at,discovered_at,is_backfill,state,gate_reason,tier,category,publisher_key,owner_entity_id,document_id,version_id,updated_at,track_mode) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (source["id"], canonical, entry.url, entry.title, entry.summary, published, timestamp, int(first), state, reason,
                  owner["tier"], owner["category"], owner["publisher_key"], owner["owner_entity_id"],
-                 document["id"] if document else None, document["version_id"] if document else None, timestamp),
+                 document["id"] if document else None, document["version_id"] if document else None, timestamp, track_mode),
             ).lastrowid
             new += 1
             eligible += state == "discovered"
@@ -166,8 +172,9 @@ def observe(connection, source, entries, checked, policy):
             state, reason = publication_state(connection, existing, published, checked, policy)
             published_at = stamp(published) if published else None
             if (published_at, state, reason) != (existing["published_at"], existing["state"], existing["gate_reason"]):
-                connection.execute("UPDATE feed_items SET published_at=?,state=?,gate_reason=?,error='',next_attempt_at=NULL,updated_at=? WHERE id=?",
-                                   (published_at, state, reason, timestamp, item_id))
+                track_mode = "history" if reason == "history_track" else existing["track_mode"]
+                connection.execute("UPDATE feed_items SET published_at=?,state=?,gate_reason=?,track_mode=?,error='',next_attempt_at=NULL,updated_at=? WHERE id=?",
+                                   (published_at, state, reason, track_mode, timestamp, item_id))
                 eligible += state == "discovered"
     return cursor, new, len(entries) - eligible
 
@@ -212,7 +219,8 @@ async def preview(source, payload=None, current=None):
                         date_status = "confirmed" if published else "date_not_found"
                         if not published:
                             error = "详情页已读取，未找到有效发布日期，请检查 detail_date 或 date_format"
-                state, reason = gate_date(published, checked, checked, parse_date(source.published_after), first, policy)
+                state, reason = gate_date(published, checked, checked, parse_date(source.published_after), first, policy,
+                                          tier=source.tier, category=source.category)
             return {"url": canonical, "title": entry.title, "published_at": stamp(published) if published else None,
                     "state": state, "gate_reason": reason, "date_status": date_status, "error": error}
 

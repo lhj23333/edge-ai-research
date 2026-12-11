@@ -49,7 +49,7 @@ COST_PROFILES = {
     ), strict=True))),
     "balanced": CostPolicy("均衡", 10, 2, 8, 16, False, dict(zip(MODEL_STEPS, (
         ("economy", "disabled", 512), ("economy", "disabled", 768), ("economy", "disabled", 1536),
-        ("primary", "low", 4096), ("primary", "disabled", 8192), ("primary", "low", 8192),
+        ("primary", "low", 6144), ("primary", "disabled", 12288), ("primary", "low", 16384),
     ), strict=True))),
     "deep": CostPolicy("深度", 20, 3, 12, 24, True, dict(zip(MODEL_STEPS, (
         ("economy", "disabled", 512), ("primary", "disabled", 1024), ("primary", "low", 2048),
@@ -109,17 +109,6 @@ class ResearchSettings(BaseModel):
     device: str = Field(default="cuda:0", pattern=r"^(cpu|cuda:[0-9]+)$")
     embedding_model: str = "BAAI/bge-m3"
     reranker_model: str = "BAAI/bge-reranker-v2-m3"
-
-
-LEGACY_RESEARCH_PARAMETERS = {
-    "planning_effort": "high", "planning_output_tokens": 8192,
-    "review_effort": "high", "review_output_tokens": 32768,
-    "synthesis_effort": "disabled", "synthesis_output_tokens": 8192,
-}
-
-
-def legacy_research_parameters(config):
-    return {**LEGACY_RESEARCH_PARAMETERS, **config["legacy_research"]}
 
 
 class CostSettings(BaseModel):
@@ -209,11 +198,9 @@ def settings():
             profile.search_verified = None
         items.append(profile.model_dump(mode="json"))
     research = data.get("research", {})
-    old_parameters = {**research, **data.get("legacy_research", {})}
     return {**CostSettings.model_validate(data).model_dump(), "profiles": items, "active_profile": data.get("active_profile", ""),
             "limits": Limits(**data.get("limits", {})).model_dump(), "research": ResearchSettings(**research).model_dump(),
-            "model_routes": stored_routes(data.get("model_routes", {})),
-            "legacy_research": {key: old_parameters[key] for key in LEGACY_RESEARCH_PARAMETERS if key in old_parameters}}
+            "model_routes": stored_routes(data.get("model_routes", {}))}
 
 
 def get_profile(profile_id=None, config=None):
@@ -241,11 +228,11 @@ def resolve_route(step, *, config=None):
     tier, effort, tokens = COST_PROFILES[config["cost_profile"]].slots[step]
     selected = route.get("profile_id")
     if not selected:
-        compatible = [item for item in config["profiles"] if item["chat_verified"]
-                      and (step not in {"deep_plan", "deep_review"} or item["provider"] not in {"qwen", "volcengine"})]
-        eligible = [item for item in compatible if item.get("tier", "primary") == tier]
-        if not eligible and step.startswith("deep_"):
-            eligible = compatible
+        verified = [item for item in config["profiles"] if item["chat_verified"]]
+        compatible = [item for item in verified if step not in {"deep_plan", "deep_review"} or item["provider"] != "volcengine"]
+        if verified and not compatible:
+            raise ValueError(f"{STEP_LABELS[step]}需要已通过连接测试且支持原生工具调用的模型")
+        eligible = [item for item in compatible if item.get("tier", "primary") == tier] or compatible
         if eligible and all(item["id"] != config["active_profile"] for item in eligible):
             selected = eligible[0]["id"]
     return EffectiveRoute(step, get_profile(selected, config),

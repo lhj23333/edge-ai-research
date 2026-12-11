@@ -2,7 +2,7 @@
 {% from 'ui.html' import icon, page_header, bar %}
 {% block content %}
 {% set chosen = selected|map(attribute='id')|list if selected else [] %}
-{{ page_header('Product comparison', '产品对比', '一次选择最多三款产品。性能、功耗和成本需同时核对模型、精度、批次、设备和测量方法。') }}
+{{ page_header('Product comparison', '产品对比', '一次选择最多三款产品。比较性能、功耗和成本时，需核对模型或负载、精度、批量、功耗和设备，以及测量方法。') }}
 {% if error_message %}<div class="alert tone-danger">{{ icon('alert') }}<p>{{ error_message }}</p></div>{% endif %}
 
 <form action="/compare" method="get" class="panel compare-picker" data-compare-picker>
@@ -16,7 +16,11 @@
 {% if selected %}
 <section class="panel section-space">
   <div class="panel-head"><h2>{{ icon('bars') }}比较口径</h2><span class="panel-note mono">{{ selected|length }} 款产品 · {{ rows|length }} 个维度</span></div>
-  {% if comparable %}<p class="muted">已记录相同的模型或负载、精度、批量、功耗和设备环境。请结合原始来源核对版本与测量方法。</p>
+  {% if comparable %}
+  <p class="muted">已匹配到一致的五要素测试条件。请结合原始来源核对版本与测量方法。</p>
+  <ul>{% for model, precision, batch, power, device in matched_conditions %}
+    <li>{{ model }} · {{ precision }} · 批量 {{ batch }} · {{ power }} W · {{ device }}</li>
+  {% endfor %}</ul>
   {% else %}<div class="alert tone-warning">{{ icon('alert') }}<p>测试条件不完整或不一致，性能与功耗数字暂不能直接排名。</p></div>{% endif %}
   <div class="table-scroll section-space">
     <table class="compare-table">
@@ -37,8 +41,20 @@
         {% for row in rows %}
         <tr>
           <th scope="row">{{ row.name }}</th>
-          {% for value in row['values'] %}
-          <td>{% if value %}<p class="compare-value">{{ value.value }}</p><div class="meta"><span class="badge tone-{{ (value.label or '待核实')|tone }}">{{ value.label or '待核实' }}</span>{% if value.url %}<a href="{{ value.url }}" target="_blank" rel="noopener noreferrer">来源{{ icon('external') }}</a>{% endif %}</div>{% else %}<span class="compare-missing">尚无可核对资料</span>{% endif %}</td>
+          {% for records in row['values'] %}
+          {% set current_product = selected[loop.index0] %}
+          <td>
+            {% for value in records %}
+            <div{% if not loop.first %} class="section-space"{% endif %}>
+              <p class="compare-value">{{ value.value }}</p>
+              <div class="meta">
+                <span class="badge tone-{{ (value.label or '待核实')|tone }}">{{ value.label or '待核实' }}</span>
+                {% if value.claim_id %}<span>依据 #{{ value.claim_id }}</span>{% endif %}
+                {% if value.url %}<a href="{{ value.url }}" target="_blank" rel="noopener noreferrer">{{ value.document_title or '来源' }}{{ icon('external') }}</a>{% endif %}
+              </div>
+            </div>
+            {% else %}<span class="compare-missing">尚无可核对资料</span> <a class="text-link" href="/questions?target_kind=entity&target_id={{ current_product.id }}&field={{ row.name|urlencode }}">定向补研{{ icon('arrow-right') }}</a>{% endfor %}
+          </td>
           {% endfor %}
         </tr>
         {% endfor %}

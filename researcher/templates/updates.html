@@ -43,7 +43,7 @@
       {% for event in events %}
       <article class="event-card">
         <div class="event-meta">
-          <span class="badge tone-accent">{{ event.event_type }}</span>
+          {% for tag in event.get('tags') or [event.event_type] %}<span class="badge tone-accent">{{ tag }}</span>{% endfor %}
           <time class="mono">{{ (event.occurred_at or event.published_at or event.created_at)[:10] }}</time>
           {% if event.background %}<span class="badge">背景资料</span>{% endif %}
           <span class="event-count">{{ icon('evidence') }}{{ event.evidence_count }} 条证据</span>
@@ -62,7 +62,9 @@
       {{ empty('当前筛选下没有事件', '', 'filter') }}
       {% endfor %}
     </div>
-    {% if candidates %}<section class="panel section-space"><div class="panel-head"><h2>达到浏览门槛的其他资料</h2></div><div class="list">{% for item in candidates %}<a class="list-item" href="/documents/{{ item.document_id }}{% if item.get('version_id') is not none %}?version={{ item.version_id }}{% endif %}"><strong>{{ item.title }}</strong><small>{{ item.tier }}{% if item.get('feed_score') is not none %} · {{ item.feed_score }} 分{% endif %} · {{ item.published_at|localtime }}</small></a>{% endfor %}</div></section>{% endif %}
+    {% if candidates %}<section class="panel section-space"><div class="panel-head"><h2>达到浏览门槛的其他资料</h2></div><div class="list">
+      {% for item in candidates %}<a class="list-item" href="{% if item.document_id is not none %}/documents/{{ item.document_id }}{% if item.version_id is not none %}?version={{ item.version_id }}{% endif %}{% else %}/admin/funnel?item_id={{ item.id }}{% endif %}"><strong>{{ item.title }}</strong><small>{{ item.tier }}{% if item.get('feed_score') is not none %} · {{ item.feed_score }} 分{% endif %} · {{ item.published_at|localtime }}</small></a>{% endfor %}
+    </div></section>{% endif %}
   </section>
 
   <aside class="stack">

@@ -3,6 +3,7 @@
 {% from 'ui.html' import icon, page_header, empty %}
 {% block content %}
 {% call page_header('', '漏斗诊断', '查看发布日期校验、预筛、两次评分与聚簇经过。') %}<a class="button" href="/admin/eval">SelectBench 评测{{ icon('arrow-right') }}</a>{% endcall %}
+{% if index_task %}<p class="meta"><a href="/tasks/{{ index_task.id }}">事件向量索引更新</a> · {{ task_states[index_task.status] }}{% if index_task.error %} · {{ index_task.error }}{% endif %}</p>{% endif %}
 <form method="get" class="toolbar"><label>关键词<input type="search" name="q" value="{{ q }}"></label><label>阶段<select name="state"><option value="">全部</option>{% for key,name in states.items() %}<option value="{{ key }}" {{ 'selected' if key==state }}>{{ name }}</option>{% endfor %}</select></label><label>信源<select name="source_id"><option value="">全部</option>{% for source in sources %}<option value="{{ source.id }}" {{ 'selected' if source.id==source_id }}>{{ source.name }}</option>{% endfor %}</select></label><button class="button" type="submit">筛选</button></form>
 <div class="layout-split">
   <div class="stack">

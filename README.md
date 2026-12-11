@@ -34,7 +34,7 @@
 |   |-- research_engine.py    LangGraph 深研流程
 |   |-- research_review.py    证据核验
 |   |-- knowledge.py          原文提取、索引与检索
-|   |-- migrations/           SQLite 迁移 001–010
+|   |-- migrations/           SQLite 迁移 001–012
 |   |-- static/               前端脚本与样式
 |   `-- templates/            Jinja2 页面
 |-- tests/                   自动化测试、验收脚本与夹具

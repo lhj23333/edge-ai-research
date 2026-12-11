@@ -1,5 +1,8 @@
 import re
+import unicodedata
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Annotated
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
@@ -13,19 +16,28 @@ from .industry import selection
 from .ingest import briefing, jobs
 from .ingest.cluster import show_heat
 from .ingest.collectors import stamp
-from .providers import ResearchError, Source
+from .providers import ResearchError, Source, usage_day_bounds
+from .research_review import FACT_LABELS
 from .scheduler import next_run, pause_topic_schedule
 from .service import usage_summary
 from .web_ids import OptionalRecordId, RecordId, parse_record_id
 
-COMPARE_FIELDS = ("业务定位", "模型覆盖", "性能", "功耗成本", "软件迁移", "测试条件", "收费")
-COMPARE_CONDITIONS = (
-    r"(?:模型|负载|workload|model)[ :：=]*(?!典型|默认|未提供|未知|待确认|unknown|default)[\w][\w.+/-]+",
-    r"(?<![a-z0-9])(?:u?int[248]|u?int16|fp(?:8|16|32)|bf16|tf32|w\d+a\d+)(?![a-z0-9])",
-    r"(?:批量(?:大小)?|批次|batch(?:[ _-]*size)?)[ :：=]*[1-9]\d*(?![.\d])",
-    r"(?:功耗(?:上限|限制)?|功率|tdp|power(?: limit)?)[ :：=]*\d+(?:\.\d+)?\s*(?:mw|w|瓦)(?![a-z])",
-    r"(?:设备(?:环境)?|测试平台|硬件平台|主机|device|host|platform)[ :：=]*(?!典型|默认|未提供|未知|待确认|unknown|default)[\w][\w.+/-]+",
+COMPARE_FIELDS = (
+    "产品形态", "算力与精度", "实测性能", "测试条件",
+    "主机与模组接口", "内存与带宽", "功耗与散热",
+    "SDK与算子支持", "上市与量产状态", "定价与供货", "生态与案例",
 )
+COMPARE_PRECISION = r"u?int(?:2|4|8|16)|fp(?:8|16|32)|bf16|tf32|w\d+a\d+"
+COMPARE_CONDITIONS = re.compile(
+    r"(?<![\w.+/-])(?:"
+    r"(?P<model>模型|负载|(?:workload|model)(?![a-z]))|"
+    rf"(?P<precision>(?:(?:精度|precision)[\s:=]*)?(?P<precision_value>{COMPARE_PRECISION})(?![\w.+/-])|精度|precision\b)|"
+    r"(?P<batch>批量(?:大小)?|批次|batch(?:[ _-]*size)?(?![a-z]))|"
+    r"(?P<power>功耗(?:上限|限制)?|功率|(?:tdp|power(?:\s+limit)?)(?![a-z]))|"
+    r"(?P<device>设备(?:环境)?|测试平台|硬件平台|主机|(?:device|host|platform)(?![a-z])))"
+)
+COMPARE_NAMES = {"model", "device"}
+COMPARE_PLACEHOLDERS = ("典型", "默认", "未提供", "未知", "待确认", "unknown", "default")
 LABEL_ORDER = ("公开披露", "厂商宣称", "分析判断", "待核实")
 CLAIM_CHUNK = """(SELECT ch.id FROM claim_evidence ce JOIN document_chunks ch ON ch.id=ce.chunk_id
                   WHERE ce.claim_id=c.id AND ch.version_id=c.document_version_id ORDER BY ch.position LIMIT 1) AS source_chunk_id"""
@@ -38,8 +50,49 @@ def rows_by_ids(table, ids):
     return db.query(f"SELECT * FROM {table} WHERE id IN (" + ",".join("?" for _ in values) + ") ORDER BY id DESC", values)
 
 
+def extract_test_conditions(value):
+    value = re.sub(r"[‐‑–—]", "-", unicodedata.normalize("NFKC", value).casefold())
+    conditions = {}
+    for segment in re.split(r"[,;、。|\r\n]+", value):
+        markers = []
+        for marker in COMPARE_CONDITIONS.finditer(segment):
+            # 名称中的英文单词可能与字段名相同，例如 Raspberry Pi 4 Model B。
+            if (markers and markers[-1].lastgroup in COMPARE_NAMES and marker.lastgroup in COMPARE_NAMES
+                    and marker.group().isascii() and not segment[marker.end():].lstrip().startswith((":", "="))):
+                continue
+            markers.append(marker)
+        for marker, next_marker in zip(markers, markers[1:] + [None]):
+            dimension = marker.lastgroup
+            end = next_marker.start() if next_marker else len(segment)
+            raw = segment[marker.end():end].lstrip(" \t:=").rstrip()
+            if dimension in COMPARE_NAMES:
+                condition = station.normalized(raw)
+                if condition.startswith(COMPARE_PLACEHOLDERS) or not re.fullmatch(r"\w[\w.+/-]*(?: \w[\w.+/-]*)*", condition):
+                    return None
+            elif dimension == "precision":
+                condition = marker["precision_value"]
+                if not condition or raw:
+                    return None
+            elif dimension == "batch":
+                if not re.fullmatch(r"0*[1-9]\d*", raw):
+                    return None
+                condition = int(raw)
+            else:
+                power = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(mw|w|毫瓦|瓦)", raw)
+                if not power:
+                    return None
+                amount, unit = power.groups()
+                condition = Decimal(amount + "e-3") if unit in {"mw", "毫瓦"} else Decimal(amount)
+            if dimension in conditions and conditions[dimension] != condition:
+                return None
+            conditions[dimension] = condition
+    if len(conditions) == 5:
+        return tuple(conditions[dimension] for dimension in ("model", "precision", "batch", "power", "device"))
+    return None
+
+
 def complete_test_conditions(value):
-    return all(re.search(pattern, value) for pattern in COMPARE_CONDITIONS)
+    return extract_test_conditions(value) is not None
 
 
 def event_topics(event_id, now, policy):
@@ -131,11 +184,15 @@ def dashboard_context():
         "judgments": total("SELECT count(*) AS n FROM judgments j JOIN topics t ON t.id=j.topic_id WHERE j.current_version_id IS NOT NULL AND t.research_state='active'"),
     }
     labels = {row["label"]: row["n"] for row in db.query("SELECT label,count(*) AS n FROM claims GROUP BY label")}
-    today = datetime.now(ZoneInfo(settings()["limits"]["timezone"])).date()
+    zone = ZoneInfo(settings()["limits"]["timezone"])
+    today = datetime.now(zone).date()
     days = [(today - timedelta(days=offset)).isoformat() for offset in range(6, -1, -1)]
-    requests = {row["day"]: row["n"] for row in db.query("SELECT day,count(*) AS n FROM usage WHERE day>=? GROUP BY day", (days[0],))}
+    start, _ = usage_day_bounds(today - timedelta(days=6), zone)
+    _, end = usage_day_bounds(today, zone)
+    requests = Counter(datetime.fromisoformat(row["created_at"]).astimezone(zone).date().isoformat() for row in db.query(
+        "SELECT created_at FROM usage WHERE created_at>=? AND created_at<? AND status!='network_error'", (start, end)))
     products = db.query(
-        "SELECT e.id,e.name,(SELECT value FROM entity_fields f WHERE f.entity_id=e.id AND f.field_name='性能' ORDER BY f.id DESC LIMIT 1) AS performance,"
+        "SELECT e.id,e.name,(SELECT value FROM entity_fields f WHERE f.entity_id=e.id AND f.field_name IN ('算力与精度','实测性能') ORDER BY f.id DESC LIMIT 1) AS performance,"
         "(SELECT count(DISTINCT field_name) FROM entity_fields f WHERE f.entity_id=e.id AND f.field_name IN (" + ",".join("?" for _ in COMPARE_FIELDS) + ")) AS dimensions "
         "FROM entities e WHERE e.kind='产品' AND e.state!='archived' AND e.canonical_entity_id IS NULL ORDER BY dimensions DESC,e.name LIMIT 4",
         COMPARE_FIELDS,
@@ -276,7 +333,7 @@ def register(app, page, form_data, redirect, required, text):
         filters = ["e.state='active'", "e.canonical_event_id IS NULL"]
         args = []
         if view == "selected":
-            filters.append("f.event_id IS NOT NULL")
+            filters.append("(f.event_id IS NOT NULL OR (EXISTS(SELECT 1 FROM event_claims ec WHERE ec.event_id=e.id) AND NOT EXISTS(SELECT 1 FROM feed_items fi WHERE fi.event_id=e.id AND fi.state='scored_out')))")
         elif view == "heat":
             filters.append("f.latest_publication>=?")
             args.append(stamp(now - timedelta(hours=policy.freshness_hours)))
@@ -284,8 +341,8 @@ def register(app, page, form_data, redirect, required, text):
             filters.append("(f.feed_score>=? OR e.identity_key NOT LIKE 'feed:%')")
             args.append(policy.browse_floor)
         if event_type:
-            filters.append("e.event_type=?")
-            args.append(event_type)
+            filters.append("(e.event_type=? OR EXISTS(SELECT 1 FROM event_tags et WHERE et.event_id=e.id AND et.tag=?))")
+            args.extend([event_type, event_type])
         if company:
             filters.append("EXISTS(SELECT 1 FROM event_entities ee JOIN entities x ON x.id=ee.entity_id WHERE ee.event_id=e.id AND x.name LIKE ?)")
             args.append("%" + company[:100] + "%")
@@ -304,12 +361,21 @@ def register(app, page, form_data, redirect, required, text):
         order = "e.heat_score DESC,f.feed_score DESC,e.id DESC" if view == "heat" else "coalesce(f.latest_publication,e.published_at,e.created_at) DESC,e.id DESC"
         events = db.query(briefing.EVENT_FEEDS + "SELECT e.*,f.feed_score,f.latest_publication,(SELECT count(*) FROM event_claims WHERE event_id=e.id) AS evidence_count "
                           "FROM events e LEFT JOIN feed_stats f ON f.event_id=e.id WHERE " + " AND ".join(filters) + " ORDER BY " + order + " LIMIT 150", tuple(args))
+        if events:
+            tag_rows = db.query("SELECT event_id,tag FROM event_tags WHERE event_id IN (" + ",".join("?" for _ in events) + ") ORDER BY tag",
+                                tuple(row["id"] for row in events))
+            tags_by_event = defaultdict(list)
+            for row in tag_rows:
+                tags_by_event[row["event_id"]].append(row["tag"])
+            for row in events:
+                row["tags"] = tags_by_event.get(row["id"]) or [row["event_type"]]
         show_heat(events, now, policy)
         if view == "heat":
             events.sort(key=lambda row: (row["heat_score"], row["feed_score"], row["id"]), reverse=True)
         pending = []
         if view == "all" and not (event_type or topic_id):
-            candidate_filters = ["i.state='scored_out'", "i.event_id IS NULL", "coalesce(i.manual_score,i.score)>=?", "i.title LIKE ?"]
+            candidate_filters = ["i.state='scored_out'", "coalesce(i.manual_score,i.score)>=?", "i.title LIKE ?",
+                                 "(i.event_id IS NULL OR NOT EXISTS(SELECT 1 FROM feed_items c WHERE c.event_id=i.event_id AND c.state='clustered'))"]
             candidate_params = [policy.browse_floor, "%" + q[:100] + "%"]
             if after:
                 candidate_filters.append("i.published_at>=?")
@@ -424,20 +490,40 @@ def register(app, page, form_data, redirect, required, text):
         if choice not in {"人工核对原网页摘录", "人工核对发现不符", "待核实"}:
             return redirect(f"/documents/{claim['document_id']}", error="核验状态无效")
         verified_at = db.now() if choice != "待核实" else None
-        db.execute("UPDATE claims SET verification=?,verified_at=? WHERE id=?", (choice, verified_at, claim_id))
-        if choice == "人工核对发现不符":
-            from .knowledge import invalidate
-            invalidate(claim["document_id"], "人工核对发现原文与既有说法不符")
+        with db.transaction() as connection:
+            connection.execute("UPDATE claims SET verification=?,verified_at=? WHERE id=?", (choice, verified_at, claim_id))
+            if choice == "人工核对发现不符":
+                evidence_store.invalidate(claim["document_id"], "人工核对发现原文与既有说法不符", connection=connection)
         if choice == "人工核对原网页摘录":
             db.execute("UPDATE documents SET verification='至少一条摘录已人工核对',verified_at=? WHERE id=?", (verified_at, claim["document_id"]))
             db.execute("UPDATE document_versions SET verification='至少一条摘录已人工核对',verified_at=? WHERE id=?", (verified_at, claim["document_version_id"]))
+        notice = "核验状态已更新"
         if choice == "人工核对发现不符":
-            affected = db.query("SELECT j.topic_id,j.purpose,v.* FROM judgments j JOIN judgment_versions v ON v.id=j.current_version_id JOIN judgment_evidence je ON je.version_id=v.id WHERE je.claim_id=? AND je.stance='支持'", (claim_id,))
+            affected = db.query("SELECT DISTINCT j.topic_id,j.purpose,v.* FROM judgments j JOIN judgment_versions v ON v.id=j.current_version_id JOIN judgment_evidence je ON je.version_id=v.id WHERE je.claim_id=?", (claim_id,))
+            revised = needs_review = False
             for item in affected:
-                support = [row["claim_id"] for row in db.query("SELECT claim_id FROM judgment_evidence WHERE version_id=? AND stance='支持' AND claim_id!=?", (item["id"], claim_id))]
-                opposing = [row["claim_id"] for row in db.query("SELECT claim_id FROM judgment_evidence WHERE version_id=? AND stance='反对'", (item["id"],))] + [claim_id]
-                station.revise(item["topic_id"], item["purpose"], item["conclusion"], "存在争议", item["boundaries"], (item["unresolved"] + "；原依据与原网页不符").strip("；"), "人工核验发现原有支持证据与原网页不符", item["event_id"], support, opposing)
-        return redirect(f"/documents/{claim['document_id']}", "核验状态已更新；受影响的专题判断已记录修订" if choice == "人工核对发现不符" else "核验状态已更新")
+                evidence = db.query("SELECT c.id,c.label,c.verification,je.stance FROM judgment_evidence je JOIN claims c ON c.id=je.claim_id WHERE je.version_id=?", (item["id"],))
+                valid = [row for row in evidence if row["id"] != claim_id and row["label"] in FACT_LABELS
+                         and row["verification"] != "人工核对发现不符"]
+                support = [row["id"] for row in valid if row["stance"] == "支持"]
+                opposing = [row["id"] for row in valid if row["stance"] == "反对"]
+                if not valid:
+                    needs_review = True
+                    continue
+                stance = "支持" if any(row["id"] == claim_id and row["stance"] == "支持" for row in evidence) else "反对"
+                try:
+                    station.revise(item["topic_id"], item["purpose"], item["conclusion"], "需要修正", item["boundaries"],
+                                   (item["unresolved"] + f"；原{stance}依据经人工核验与原网页不符，已剔除").strip("；"),
+                                   f"人工核验发现原有{stance}证据与原网页不符，已剔除失真引文", item["event_id"], support, opposing)
+                except ResearchError:
+                    needs_review = True
+                else:
+                    revised = True
+            if needs_review:
+                notice += "；受影响的专题判断缺少其他有效事实依据，已标记为待核实"
+            if revised:
+                notice += "；已为具有其他有效事实依据的专题判断记录修订"
+        return redirect(f"/documents/{claim['document_id']}", notice)
 
     @router.get("/companies", response_class=HTMLResponse)
     def companies(request: Request, q: str = "", kind: str = ""):
@@ -448,27 +534,64 @@ def register(app, page, form_data, redirect, required, text):
             args.append(kind)
         entities = db.query("SELECT e.*,(SELECT count(*) FROM entity_fields WHERE entity_id=e.id) AS field_count,(SELECT group_concat(DISTINCT field_name) FROM entity_fields WHERE entity_id=e.id) AS field_names FROM entities e WHERE " + condition + " ORDER BY e.followed DESC,e.kind,e.name LIMIT 200", tuple(args))
         kind_counts = {row["kind"]: row["n"] for row in db.query("SELECT kind,count(*) AS n FROM entities WHERE name LIKE ? AND state!='archived' GROUP BY kind", (args[0],))}
-        return page(request, "companies.html", title="厂商与产品", entities=entities, q=q, kind=kind, kinds_order=("厂商", "产品", "应用场景", "技术路线", "软件生态"), kind_counts=kind_counts)
+        duplicates = station.find_duplicate_candidates()
+        return page(request, "companies.html", title="厂商与产品", entities=entities, q=q, kind=kind,
+                    kinds_order=("厂商", "产品", "应用场景", "技术路线", "软件生态"), kind_counts=kind_counts,
+                    duplicates=duplicates)
 
     @router.get("/entities/{entity_id}", response_class=HTMLResponse)
     def entity_page(request: Request, entity_id: RecordId):
         item = required("SELECT * FROM entities WHERE id=?", (entity_id,))
         if item["canonical_entity_id"]:
-            return redirect(f"/entities/{item['canonical_entity_id']}", "重复产品的资料已归并到此档案")
+            return redirect(f"/entities/{item['canonical_entity_id']}", "重复对象的资料已归并到此档案")
         fields = db.query("SELECT f.*,c.label,c.verification,d.url,d.title AS document_title FROM entity_fields f LEFT JOIN claims c ON c.id=f.claim_id LEFT JOIN documents d ON d.id=c.document_id WHERE f.entity_id=? ORDER BY f.field_name,f.id DESC", (entity_id,))
         relations = db.query("SELECT r.*,a.name AS source_name,b.name AS target_name,CASE WHEN r.from_entity_id=? THEN b.id ELSE a.id END AS other_id,c.label,d.url FROM relations r JOIN entities a ON a.id=r.from_entity_id JOIN entities b ON b.id=r.to_entity_id LEFT JOIN claims c ON c.id=r.claim_id LEFT JOIN documents d ON d.id=c.document_id WHERE r.from_entity_id=? OR r.to_entity_id=? ORDER BY r.id DESC", (entity_id, entity_id, entity_id))
         events = db.query("SELECT e.* FROM event_entities ee JOIN events e ON e.id=ee.event_id WHERE ee.entity_id=? AND e.state='active' ORDER BY e.id DESC LIMIT 20", (entity_id,))
-        products = db.query("SELECT * FROM entities WHERE parent_id=? AND state!='archived' ORDER BY name", (entity_id,))
-        official_sources = db.query("SELECT id,name,url,enabled FROM feed_sources WHERE tier='T1' AND owner_entity_id IN (?,?) ORDER BY enabled DESC,name", (item["parent_id"], entity_id))
+        products = db.query("""
+            SELECT DISTINCT e.* FROM entities e
+            WHERE e.kind='产品' AND e.state!='archived' AND e.canonical_entity_id IS NULL AND (
+                e.parent_id=?
+                OR EXISTS (SELECT 1 FROM relations r WHERE r.from_entity_id=? AND r.to_entity_id=e.id AND r.relation_type='提供产品')
+                OR EXISTS (SELECT 1 FROM relations r1 JOIN relations r2 ON r1.to_entity_id=r2.to_entity_id
+                           WHERE r1.from_entity_id=? AND r1.relation_type='提供产品' AND r2.from_entity_id=e.id AND r2.relation_type='搭载芯片')
+            ) ORDER BY e.name
+        """, (entity_id, entity_id, entity_id))
+        official_sources = db.query("SELECT id,name,url,enabled FROM feed_sources WHERE tier IN ('T1','T1.5') AND owner_entity_id IN (?,?) ORDER BY enabled DESC,name", (item["parent_id"], entity_id))
         aliases = db.query("SELECT name FROM entity_aliases WHERE entity_id=? ORDER BY name", (entity_id,))
         merged_claims = db.query("SELECT c.statement,c.document_id,c.document_version_id,d.title FROM entity_claims ec "
                                  "JOIN claims c ON c.id=ec.claim_id LEFT JOIN documents d ON d.id=c.document_id "
                                  "WHERE ec.entity_id=? ORDER BY c.id DESC", (entity_id,))
-        targets = db.query("SELECT id,name FROM entities WHERE kind='产品' AND canonical_entity_id IS NULL "
-                           "AND id!=? AND state!='archived' AND (parent_id IS NULL OR ? IS NULL OR parent_id=?) ORDER BY name",
-                           (entity_id, item["parent_id"], item["parent_id"])) if item["kind"] == "产品" else []
-        return page(request, "entity.html", title=item["name"], item=item, fields=fields, relations=relations, events=events, products=products, dimensions=COMPARE_FIELDS,
-                    official_sources=official_sources, aliases=aliases, merged_claims=merged_claims, merge_targets=targets)
+        knowledge_items = db.query("""
+            SELECT DISTINCT k.id,k.kind,k.body,k.status,k.conditions_json,k.updated_at
+            FROM knowledge_items k LEFT JOIN knowledge_facets kf ON kf.item_id=k.id
+            WHERE k.canonical_item_id IS NULL AND k.status!='merged' AND (k.entity_id=? OR kf.entity_id=?)
+            ORDER BY k.id DESC LIMIT 30
+        """, (entity_id, entity_id))
+        sdk_releases = db.query("""
+            SELECT s.*,e.name AS software_name,d.url,d.title AS document_title
+            FROM sdk_releases s JOIN entities e ON e.id=s.entity_id
+            LEFT JOIN claims c ON c.id=s.claim_id LEFT JOIN documents d ON d.id=c.document_id
+            WHERE s.entity_id=? OR EXISTS (
+                SELECT 1 FROM relations r WHERE (r.from_entity_id=? AND r.to_entity_id=s.entity_id) OR (r.to_entity_id=? AND r.from_entity_id=s.entity_id)
+            ) ORDER BY coalesce(s.released_at,s.created_at) DESC,s.id DESC LIMIT 30
+        """, (entity_id, entity_id, entity_id))
+        adoption_cases = db.query("""
+            SELECT a.*,v.name AS vendor_name,p.name AS product_name,d.url,d.title AS document_title
+            FROM adoption_cases a LEFT JOIN entities v ON v.id=a.vendor_entity_id LEFT JOIN entities p ON p.id=a.product_entity_id
+            LEFT JOIN claims c ON c.id=a.claim_id LEFT JOIN documents d ON d.id=c.document_id
+            WHERE a.vendor_entity_id=? OR a.product_entity_id=? ORDER BY a.id DESC LIMIT 30
+        """, (entity_id, entity_id))
+        with db.open_database() as connection:
+            raw_targets = connection.execute(
+                "SELECT id,name FROM entities WHERE kind=? AND canonical_entity_id IS NULL AND id!=? AND state!='archived' ORDER BY name",
+                (item["kind"], entity_id),
+            ).fetchall()
+            targets = [dict(row, preview=station.merge_preview(connection, entity_id, row["id"])) for row in raw_targets]
+        return page(request, "entity.html", title=item["name"], item=item, fields=fields, relations=relations, events=events,
+                    products=products, dimensions=COMPARE_FIELDS, official_sources=official_sources, aliases=aliases,
+                    merged_claims=merged_claims, merge_targets=targets, knowledge_items=knowledge_items,
+                    sdk_releases=sdk_releases, adoption_cases=adoption_cases,
+                    entity_kinds=("厂商", "产品", "应用场景", "技术路线", "软件生态"))
 
     @router.post("/entities/{entity_id}/merge")
     def merge_entity(entity_id: RecordId, form=Depends(form_data)):
@@ -476,8 +599,19 @@ def register(app, page, form_data, redirect, required, text):
         try:
             target_id = parse_record_id(form.get("target_id"))
             with db.transaction() as connection:
-                target_id = station.merge_product(connection, entity_id, target_id)
-            return redirect(f"/entities/{target_id}", "重复产品及其资料已归并")
+                target_id = station.merge_entity(connection, entity_id, target_id)
+            return redirect(f"/entities/{target_id}", "重复对象及其字段、关系与证据已归并")
+        except ValueError as error:
+            return redirect(f"/entities/{entity_id}", error=str(error))
+
+    @router.post("/entities/{entity_id}/reclassify")
+    def reclassify_entity_route(entity_id: RecordId, form=Depends(form_data)):
+        required("SELECT id FROM entities WHERE id=?", (entity_id,))
+        try:
+            new_kind = text(form, "kind", 20)
+            with db.transaction() as connection:
+                station.reclassify_entity(connection, entity_id, new_kind)
+            return redirect(f"/entities/{entity_id}", f"对象类别已调整为「{new_kind}」")
         except ValueError as error:
             return redirect(f"/entities/{entity_id}", error=str(error))
 
@@ -506,26 +640,39 @@ def register(app, page, form_data, redirect, required, text):
             requested = {station.canonical_entity_id(connection, identifier) for identifier in set(ids or [])}
         selected = sorted((product for product in products if product["id"] in requested), key=lambda product: product["id"], reverse=True)
         if len(selected) > 3:
-            return page(request, "compare.html", title="产品对比", products=products, selected=[], rows=[], comparable=False, error_message="一次最多选择三款产品")
+            return page(request, "compare.html", title="产品对比", products=products, selected=[], rows=[], comparable=False, matched_conditions=[], error_message="一次最多选择三款产品")
         selected_ids = tuple(product["id"] for product in selected)
-        fields = db.query("SELECT f.*,c.label,d.url FROM entity_fields f LEFT JOIN claims c ON c.id=f.claim_id LEFT JOIN documents d ON d.id=c.document_id WHERE f.entity_id IN (" + ",".join("?" for _ in selected_ids) + ") ORDER BY f.updated_at,f.id", selected_ids) if selected_ids else []
-        by_product = {(item["entity_id"], item["field_name"]): item for item in fields}
-        rows = [{"name": name, "values": [by_product.get((product["id"], name)) for product in selected]} for name in COMPARE_FIELDS]
-        conditions = [station.normalized(by_product[(product["id"], "测试条件")]["value"]) for product in selected if (product["id"], "测试条件") in by_product]
-        comparable = len(selected) > 1 and len(conditions) == len(selected) and len(set(conditions)) == 1 and complete_test_conditions(conditions[0])
-        return page(request, "compare.html", title="产品对比", products=products, selected=selected, rows=rows, comparable=comparable, error_message="")
+        fields = db.query("SELECT f.*,c.label,c.verification,d.url,d.title AS document_title FROM entity_fields f "
+                          "LEFT JOIN claims c ON c.id=f.claim_id LEFT JOIN documents d ON d.id=c.document_id "
+                          "WHERE f.entity_id IN (" + ",".join("?" for _ in selected_ids) + ") ORDER BY f.updated_at DESC,f.id DESC", selected_ids) if selected_ids else []
+        by_product = defaultdict(list)
+        condition_sets = {product_id: set() for product_id in selected_ids}
+        for item in fields:
+            by_product[item["entity_id"], item["field_name"]].append(item)
+            if (item["field_name"] == "测试条件" and item["verification"] != "人工核对发现不符"
+                    and (conditions := extract_test_conditions(item["value"])) is not None):
+                condition_sets[item["entity_id"]].add(conditions)
+        rows = [{"name": name, "values": [by_product[product_id, name] for product_id in selected_ids]} for name in COMPARE_FIELDS]
+        matched_conditions = sorted(set.intersection(*condition_sets.values())) if len(selected) > 1 else []
+        return page(request, "compare.html", title="产品对比", products=products, selected=selected, rows=rows,
+                    comparable=bool(matched_conditions), matched_conditions=matched_conditions, error_message="")
 
     @router.get("/map", response_class=HTMLResponse)
     def knowledge_map(request: Request):
         entities = db.query("SELECT * FROM entities WHERE state!='archived' ORDER BY kind,name LIMIT 100")
-        relations = db.query("SELECT r.*,a.name AS source_name,b.name AS target_name FROM relations r JOIN entities a ON a.id=r.from_entity_id JOIN entities b ON b.id=r.to_entity_id ORDER BY r.id DESC LIMIT 150")
+        relations = db.query("SELECT r.*,a.name AS source_name,b.name AS target_name FROM relations r "
+                             "JOIN entities a ON a.id=r.from_entity_id JOIN entities b ON b.id=r.to_entity_id "
+                             "WHERE a.state!='archived' AND b.state!='archived' ORDER BY r.id DESC LIMIT 150")
         topics = db.query("SELECT t.*,(SELECT count(*) FROM judgments j WHERE j.topic_id=t.id AND j.current_version_id IS NOT NULL) AS judgment_count FROM topics t WHERE t.research_state='active' ORDER BY t.id")
-        return page(request, "map.html", title="认知地图", entities=entities, relations=relations, topics=topics)
+        return page(request, "map.html", title="认知地图", entities=entities, relations=relations, topics=topics,
+                    duplicates=station.find_duplicate_candidates())
 
     @router.get("/map/data")
     def map_data():
         entities = db.query("SELECT id,kind,name,summary FROM entities WHERE state!='archived' ORDER BY kind,name LIMIT 100")
-        relations = db.query("SELECT id,from_entity_id,to_entity_id,relation_type,explanation FROM relations ORDER BY id DESC LIMIT 150")
+        relations = db.query("SELECT r.id,r.from_entity_id,r.to_entity_id,r.relation_type,r.explanation FROM relations r "
+                             "JOIN entities a ON a.id=r.from_entity_id JOIN entities b ON b.id=r.to_entity_id "
+                             "WHERE a.state!='archived' AND b.state!='archived' ORDER BY r.id DESC LIMIT 150")
         return {"entities": entities, "relations": relations}
 
     @router.get("/knowledge/{topic_id}", response_class=HTMLResponse)
@@ -535,7 +682,15 @@ def register(app, page, form_data, redirect, required, text):
         versions = db.query("SELECT v.*,j.purpose,(SELECT conclusion FROM judgment_versions prior WHERE prior.judgment_id=v.judgment_id AND prior.version=v.version-1) AS previous_conclusion FROM judgment_versions v JOIN judgments j ON j.id=v.judgment_id WHERE j.topic_id=? ORDER BY v.id DESC", (topic_id,))
         evidence = db.query(f"SELECT je.version_id,je.stance,j.current_version_id,j.purpose,c.*,d.title AS document_title,d.url,d.published_at,d.last_fetched_at,d.extent,{CLAIM_CHUNK} FROM judgment_evidence je JOIN judgment_versions v ON v.id=je.version_id JOIN judgments j ON j.id=v.judgment_id JOIN claims c ON c.id=je.claim_id JOIN documents d ON d.id=c.document_id WHERE j.topic_id=? ORDER BY je.version_id DESC", (topic_id,))
         events = db.query("SELECT e.*,et.impact FROM event_topics et JOIN events e ON e.id=et.event_id WHERE et.topic_id=? AND e.state='active' ORDER BY e.id DESC", (topic_id,))
-        return page(request, "knowledge.html", title=topic["title"], topic=topic, judgments=judgments, versions=versions, evidence=evidence, current_evidence=[item for item in evidence if item["version_id"] == item["current_version_id"]], events=events)
+        adoption_cases = db.query("""
+            SELECT a.*,v.name AS vendor_name,p.name AS product_name,d.url,d.title AS document_title
+            FROM adoption_cases a LEFT JOIN entities v ON v.id=a.vendor_entity_id LEFT JOIN entities p ON p.id=a.product_entity_id
+            LEFT JOIN claims c ON c.id=a.claim_id LEFT JOIN documents d ON d.id=c.document_id
+            WHERE a.topic_id=? ORDER BY a.id DESC LIMIT 40
+        """, (topic_id,))
+        return page(request, "knowledge.html", title=topic["title"], topic=topic, judgments=judgments, versions=versions, evidence=evidence,
+                    current_evidence=[item for item in evidence if item["version_id"] == item["current_version_id"]],
+                    events=events, adoption_cases=adoption_cases)
 
     @router.post("/knowledge/{topic_id}/archive")
     def archive_topic(topic_id: RecordId, form=Depends(form_data)):
@@ -567,7 +722,7 @@ def register(app, page, form_data, redirect, required, text):
 
     @router.get("/questions", response_class=HTMLResponse)
     def questions(request: Request, target_kind: str = "topic", target_id: OptionalRecordId = None, action: str = "",
-                  event_id: OptionalRecordId = None, claim_id: OptionalRecordId = None):
+                  event_id: OptionalRecordId = None, claim_id: OptionalRecordId = None, field: str = ""):
         event = db.one("SELECT * FROM events WHERE id=?", (event_id,)) if event_id else None
         claim = db.one("SELECT * FROM claims WHERE id=?", (claim_id,)) if claim_id else None
         if claim and not event:
@@ -576,19 +731,38 @@ def register(app, page, form_data, redirect, required, text):
             related = db.one("SELECT entity_id FROM event_entities WHERE event_id=? LIMIT 1", (event["id"],))
             if related:
                 target_kind, target_id = "entity", related["entity_id"]
-        target = db.one("SELECT title AS name FROM topics WHERE id=?", (target_id,)) if target_kind == "topic" else db.one("SELECT name FROM entities WHERE id=?", (target_id,))
+        target = db.one("SELECT title AS name FROM topics WHERE id=?", (target_id,)) if target_kind == "topic" else db.one("SELECT name,kind FROM entities WHERE id=?", (target_id,))
         name = target["name"] if target else "当前研究对象"
         defaults = {
             "verify": (f"{name}的关键说法是否得到原始公开资料支持？", ["原始来源与产品版本是什么？", "厂商陈述与独立证据是否一致？", "哪些部分仍无法核实？"], "给出可确认结论、原始来源、适用边界和证据缺口；证据不足时保留问题。", "行业竞争"),
             "explain": (f"{event['title'] if event else name + '近期变化'}会怎样影响行业竞争？", ["实际发生了什么变化？", "哪些厂商或应用受到影响？", "哪些既有专题判断需要修订？"], "解释事件、影响路径及需要修订的判断，区分证据与分析。", "行业竞争"),
-            "compare": (f"{name}在指定场景下的模型覆盖、功耗成本与迁移限制是什么？", ["公开资料支持哪些模型与软件版本？", "性能和功耗测试条件是否完整？", "部署前还缺哪些验证？"], "列出部署条件、可核实能力与证据缺口；条件不一致时不排名。", "部署决策"),
+            "compare": (f"{name}的硬件规格、SDK 算子适配与部署限制是什么？", ["芯片/模组形态、接口、内存与功耗口径是什么？", "公开资料支持哪些模型、算子与软件版本？", "性能测试条件是否完整，部署前还缺哪些验证？"], "列出可核实规格、部署条件与证据缺口；条件不一致时不排名。", "部署决策"),
             "update": (f"关于{name}的当前认识是否需要根据新证据修订？", ["哪些判断得到加强或削弱？", "是否存在反对证据？", "结论的适用边界是什么？"], "逐项说明保持或修订的结论、依据、原因与未解问题。", "行业竞争"),
             "gap": (f"{name}有哪些影响判断的关键证据缺口？", ["哪些信息尚未公开披露？", "哪些说法只来自厂商自述？", "下一项可公开验证的进展是什么？"], "形成按重要性排序的待核实问题，说明每项所需证据与停止条件。", "行业竞争"),
         }
-        chosen = defaults.get(action, ("", ["", "", ""], "列出有来源的结论、适用条件和仍待核实的问题。", "行业竞争"))
+        field = field.strip()[:40]
+        if field and target:
+            chosen = (
+                f"核实 {name} 的「{field}」规格与官方依据",
+                [f"{name} 的「{field}」具体参数、版本与口径是什么？", "一手规格书与第三方实测或报道是否一致？", "哪些条件或指标尚未公开？"],
+                f"仅围绕 {name} 的「{field}」给出带一手原文与链接的可核对结论，并写入对应产品字段；缺失信息保留缺口。",
+                "行业竞争",
+            )
+        elif action in defaults:
+            chosen = defaults[action]
+        elif target_kind == "entity" and target:
+            entity_kind = target.get("kind", "")
+            if entity_kind == "软件生态":
+                chosen = (f"梳理 {name} 的最新版本、算子/量化适配变化与模型覆盖范围", ["最新版本及发布日期是什么？", "新增或修复了哪些算子、量化精度与模型？", "适用芯片、主机环境与已知限制是什么？"], "按版本记录可核实变更、原文依据与未公开条件。", "行业竞争")
+            elif entity_kind == "产品":
+                chosen = (f"核实 {name} 的核心硬件规格、SDK 支持与下游集成案例", ["形态、算力精度、接口、内存与功耗规格是什么？", "配套 SDK 版本与算子/模型支持范围如何？", "有哪些具名板卡集成或客户采用证据？"], "逐项给出带一手原文的规格字段，区分峰值标称与实测条件。", "行业竞争")
+            else:
+                chosen = (f"梳理 {name} 近期芯片/模组上市、SDK 更新与下游行业生态进展", ["主力芯片与模组规格及量产进展如何？", "SDK/编译器/运行时有哪些关键更新与算子适配？", "有哪些具名下游合作方、行业场景与客户采用案例？"], "给出带一手原文的规格、软件版本与下游生态进展，缺失项保留缺口。", "行业竞争")
+        else:
+            chosen = ("", ["", "", ""], "列出有来源的结论、适用条件和仍待核实的问题。", "行业竞争")
         main = f"“{claim['statement'][:220]}”是否得到原始公开资料支持？" if claim and action == "verify" else chosen[0]
         prefill = {"main": main, "subquestions": chosen[1], "completion": chosen[2], "purpose": chosen[3]}
-        notes = db.query("SELECT * FROM annotations WHERE archived=0 ORDER BY id DESC LIMIT 50")
+        notes = db.query("SELECT * FROM annotations WHERE archived=0 ORDER BY (target_kind=? AND target_id=?) DESC,id DESC LIMIT 50", (target_kind, target_id or -1))
         return page(request, "questions.html", title="定向研究", target_kind=target_kind, target_id=target_id, event_id=event["id"] if event else None, claim_id=claim_id if claim else None, action=action, prefill=prefill, topics=db.query("SELECT id,title FROM topics WHERE research_state='active' OR id=? ORDER BY title", (target_id if target_kind == "topic" else None,)), entities=db.query("SELECT id,name,kind FROM entities WHERE state!='archived' OR id=? ORDER BY kind,name", (target_id if target_kind == "entity" else None,)), notes=notes, questions=db.query("SELECT * FROM research_questions ORDER BY id DESC LIMIT 30"))
 
     @router.post("/questions")

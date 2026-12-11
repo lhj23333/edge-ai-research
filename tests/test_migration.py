@@ -189,7 +189,10 @@ with TestClient(app, base_url="http://localhost") as client:
     result = subprocess.run([sys.executable, "-c", health_check], cwd=root, env=environment, capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, result.stderr
     with sqlite3.connect(database) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (12,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
+        assert connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('event_tags','sdk_releases','adoption_cases') ORDER BY name").fetchall() == [
+            ("adoption_cases",), ("event_tags",), ("sdk_releases",),
+        ]
         assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
         assert connection.execute("SELECT request_key,attempt_count,estimated_cost,tokens,auto_released_at FROM model_call_ledger ORDER BY id").fetchall() == [

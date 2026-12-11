@@ -385,18 +385,30 @@ def export_artifact(artifact_id: RecordId):
 
 @app.get("/tasks", response_class=HTMLResponse)
 def task_list(request: Request):
-    tasks = db.query("SELECT x.*,t.title AS topic_title FROM tasks x LEFT JOIN topics t ON t.id=x.topic_id ORDER BY x.id DESC LIMIT 100")
+    tasks = db.query("""
+        SELECT x.*,t.title AS topic_title,
+               (SELECT group_concat(DISTINCT u.model) FROM usage u WHERE u.task_id=x.id) AS used_models,
+               (SELECT count(*) FROM usage u WHERE u.task_id=x.id AND u.status NOT IN ('network_error','retry')) AS call_count
+        FROM tasks x LEFT JOIN topics t ON t.id=x.topic_id ORDER BY x.id DESC LIMIT 100
+    """)
+    for row in tasks:
+        result = json.loads(row["result_json"]) if row.get("result_json") else {}
+        row["outcome"] = result.get("outcome", "")
+        row["degraded_reason"] = result.get("degraded_reason", "")
+        row["label"] = row["topic_title"] or (row["prompt"][:90] if row["prompt"] else KINDS.get(row["kind"], row["kind"]))
     return page(request, "tasks.html", title="研究任务", tasks=tasks, usage=usage_summary(), scheduler_error=db.one("SELECT value FROM runtime WHERE name='scheduler_error'"))
 
 
 @app.get("/tasks/{task_id}", response_class=HTMLResponse)
 def task_page(request: Request, task_id: RecordId):
     task = required("SELECT x.*,t.title AS topic_title FROM tasks x LEFT JOIN topics t ON t.id=x.topic_id WHERE x.id=?", (task_id,))
+    operations = db.query("SELECT id,operation_key,kind,status,error,elapsed_ms,updated_at FROM research_operations WHERE task_id=? AND status!='success' AND kind!='request_inputs' ORDER BY id DESC LIMIT 20", (task_id,))
     return page(request, "task.html", title=KINDS.get(task["kind"], "研究任务"), task=task,
         brief=db.one("SELECT id FROM briefs WHERE task_id=?", (task_id,)),
         artifact=db.one("SELECT id FROM artifacts WHERE origin_task=? ORDER BY id DESC LIMIT 1", (task_id,)),
         calls=db.query("SELECT * FROM usage WHERE task_id=? ORDER BY id", (task_id,)),
         steps=db.query("SELECT * FROM task_steps WHERE task_id=? ORDER BY id", (task_id,)),
+        operations=operations,
         coverage=db.query("SELECT c.* FROM coverage_checks c JOIN collection_runs r ON r.id=c.run_id WHERE r.task_id=? ORDER BY c.id", (task_id,)),
         feed_runs=db.query("SELECT r.*,s.name FROM feed_runs r JOIN feed_sources s ON s.id=r.source_id WHERE r.task_id=? ORDER BY r.id", (task_id,)),
         documents=task_documents(task_id))

@@ -48,7 +48,7 @@
     <div class="sidebar-foot">
       <div class="service-card" title="{{ '后台研究服务运行中' if worker_alive else '后台研究服务未运行' }}">
         <span class="status-dot {{ 'is-online' if worker_alive else 'is-offline' }}"></span>
-        <span class="service-text"><strong>{{ '后台研究服务运行中' if worker_alive else '后台研究服务未运行' }}</strong><small>本机私有 · Asia/Shanghai</small></span>
+        <span class="service-text"><strong>{{ '后台研究服务运行中' if worker_alive else '后台研究服务未运行' }}</strong><small>本机私有 · {{ config.limits.timezone }}</small></span>
       </div>
     </div>
   </aside>

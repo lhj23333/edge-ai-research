@@ -1,14 +1,48 @@
 [
   {
+    "key": "deepx-all-suite", "name": "DeepX DX-AllSuite Releases", "kind": "rss", "tier": "T1",
+    "url": "https://github.com/DEEPX-AI/dx-all-suite/releases.atom", "publisher": "deepx", "owner": "DeepX",
+    "category": "开发者更新", "publisherUrlPrefixes": ["https://github.com/DEEPX-AI/dx-all-suite/releases/"]
+  },
+  {
+    "key": "deepx-runtime", "name": "DeepX DX-Runtime Releases", "kind": "rss", "tier": "T1",
+    "url": "https://github.com/DEEPX-AI/dx-runtime/releases.atom", "publisher": "deepx", "owner": "DeepX",
+    "category": "开发者更新", "publisherUrlPrefixes": ["https://github.com/DEEPX-AI/dx-runtime/releases/"]
+  },
+  {
     "key": "hailo-blog", "name": "Hailo 官方博客", "kind": "rss", "tier": "T1",
     "url": "https://hailo.ai/feed/", "publisher": "hailo", "owner": "Hailo",
     "category": "厂商公告", "publisherUrlPrefixes": ["https://hailo.ai/blog/", "https://hailo.ai/company-overview/newsroom/"]
   },
   {
-    "key": "hailo-releases", "name": "Hailo Model Zoo Releases", "kind": "json_list", "tier": "T1",
-    "url": "https://api.github.com/repos/hailo-ai/hailo_model_zoo/releases", "publisher": "hailo", "owner": "Hailo",
-    "category": "开发者更新", "publisherUrlPrefixes": ["https://github.com/hailo-ai/hailo_model_zoo/releases/"],
-    "options": {"title": "name", "url": "html_url", "date": "published_at", "summary": "body", "exclude": ["draft", "prerelease"]}
+    "key": "hailo-releases", "name": "Hailo Model Zoo Releases", "kind": "rss", "tier": "T1",
+    "url": "https://github.com/hailo-ai/hailo_model_zoo/releases.atom", "publisher": "hailo", "owner": "Hailo",
+    "category": "开发者更新", "publisherUrlPrefixes": ["https://github.com/hailo-ai/hailo_model_zoo/releases/"]
+  },
+  {
+    "key": "hailort-releases", "name": "HailoRT Releases", "kind": "rss", "tier": "T1",
+    "url": "https://github.com/hailo-ai/hailort/releases.atom", "publisher": "hailo", "owner": "Hailo",
+    "category": "开发者更新", "publisherUrlPrefixes": ["https://github.com/hailo-ai/hailort/releases/"]
+  },
+  {
+    "key": "rknn-toolkit2-releases", "name": "瑞芯微 RKNN-Toolkit2 Releases", "kind": "rss", "tier": "T1",
+    "url": "https://github.com/airockchip/rknn-toolkit2/releases.atom", "publisher": "rockchip", "owner": "瑞芯微",
+    "category": "开发者更新", "publisherUrlPrefixes": ["https://github.com/airockchip/rknn-toolkit2/releases/"]
+  },
+  {
+    "key": "rockchip-rknn-llm", "name": "瑞芯微 RKNN-LLM Releases", "kind": "rss", "tier": "T1",
+    "url": "https://github.com/airockchip/rknn-llm/releases.atom", "publisher": "rockchip", "owner": "瑞芯微",
+    "category": "开发者更新", "publisherUrlPrefixes": ["https://github.com/airockchip/rknn-llm/releases/"]
+  },
+  {
+    "key": "axera-ax-llm", "name": "爱芯元智 ax-llm Releases", "kind": "rss", "tier": "T1",
+    "url": "https://github.com/AXERA-TECH/ax-llm/releases.atom", "publisher": "axera", "owner": "爱芯元智",
+    "category": "开发者更新", "publisherUrlPrefixes": ["https://github.com/AXERA-TECH/ax-llm/releases/"]
+  },
+  {
+    "key": "axelera-voyager-sdk", "name": "Axelera Voyager SDK Tags", "kind": "rss", "tier": "T1",
+    "url": "https://github.com/axelera-ai-hub/voyager-sdk/tags.atom", "publisher": "axelera", "owner": "Axelera AI",
+    "category": "开发者更新", "publisherUrlPrefixes": ["https://github.com/axelera-ai-hub/voyager-sdk/releases/"]
   },
   {
     "key": "sima-news", "name": "SiMa.ai 官方新闻", "kind": "web_list", "tier": "T1",

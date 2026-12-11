@@ -61,7 +61,8 @@ def content(now=None):
                       (max(stamp(start), cutoff), stamp(end)))
     show_heat(events, now, policy)
     events.sort(key=lambda row: (row["first_party_confirmed"], row["heat_score"], row["feed_score"], row["id"]), reverse=True)
-    background = db.query("SELECT id,title,published_at,canonical_url,tier,gate_reason FROM feed_items WHERE published_at IS NOT NULL AND published_at<=? "
+    background = db.query("SELECT id,title,published_at,canonical_url,tier,gate_reason,event_id,document_id,version_id "
+                          "FROM feed_items WHERE published_at IS NOT NULL AND published_at<=? "
                           "AND ((state='gated_archive' AND gate_reason!='before_backfill_window') OR (state='clustered' AND published_at<? AND NOT EXISTS "
                           "(SELECT 1 FROM feed_items n WHERE n.event_id=feed_items.event_id AND n.state='clustered' AND n.published_at>=?) "
                           "AND id=(SELECT n.id FROM feed_items n JOIN events e ON e.id=n.event_id WHERE n.event_id=feed_items.event_id AND n.state='clustered' "
