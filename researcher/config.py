@@ -35,7 +35,19 @@ PRESETS = {**API_PRESETS, **CLI_PRESETS}
 def is_cli_provider(provider: str) -> bool:
     return provider in CLI_PRESETS
 
-Effort = Literal["low", "high", "max", "disabled", "default"]
+Effort = Literal["default", "disabled", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+EFFORT_LABELS = {
+    "default": "默认",
+    "disabled": "关闭思考",
+    "none": "None",
+    "minimal": "Minimal",
+    "low": "Low",
+    "medium": "Medium",
+    "high": "High",
+    "xhigh": "Extra high",
+    "max": "Max",
+    "ultra": "Ultra",
+}
 CostProfile = Literal["eco", "balanced", "deep"]
 ModelTier = Literal["economy", "primary", "reasoning"]
 MODEL_STEPS = ("prefilter", "score", "cluster", "deep_plan", "deep_write", "deep_review")
@@ -277,8 +289,8 @@ def resolve_route(step, *, config=None):
     # 激活单 CLI 配置时，全部 6 个槽位统一通过该 CLI 入口执行，不与 API 槽位混用。
     cli_profile = active_cli_profile(config)
     if cli_profile is not None:
-        return EffectiveRoute(step, cli_profile,
-                              route.get("reasoning_effort", effort), route.get("output_tokens", tokens))
+        cli_effort = route.get("reasoning_effort") or cli_profile.reasoning_effort or effort
+        return EffectiveRoute(step, cli_profile, cli_effort, route.get("output_tokens", tokens))
     selected = route.get("profile_id")
     if not selected:
         verified = [item for item in config["profiles"] if item["chat_verified"] and not is_cli_provider(item["provider"])]

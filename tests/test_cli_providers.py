@@ -328,15 +328,23 @@ def test_cli_auth_error_cancellation_and_path_security(tmp_path):
 
 def test_settings_web_form_saves_and_activates_cli_profile(client, csrf, tmp_path):
     codex_bin = _write_codex_fixture(tmp_path)
+    # 1. 验证 CLI 模型目录 JSON 接口正常返回三家 CLI 结构。
+    catalog_resp = client.get("/api/cli/catalog")
+    assert catalog_resp.status_code == 200
+    payload = catalog_resp.json()
+    assert set(payload["catalogs"]) == {"cli_codex", "cli_antigravity", "cli_codebuddy"}
+    assert "xhigh" in payload["effort_labels"]
+
+    # 2. 验证独立 CLI 配置入口 /settings/cli 保存模型与扩展推理强度并自动激活统一 6 槽位。
     response = client.post(
-        "/settings/profiles",
+        "/settings/cli",
         data={
             "csrf": csrf,
-            "name": "我的 Codex CLI",
             "provider": "cli_codex",
             "cli_path": str(codex_bin),
-            "model": "",
-            "reasoning_effort": "low",
+            "model": "gpt-6.2-sol",
+            "reasoning_effort": "xhigh",
+            "activate": "yes",
         },
         follow_redirects=False,
     )
@@ -344,13 +352,19 @@ def test_settings_web_form_saves_and_activates_cli_profile(client, csrf, tmp_pat
     saved = settings()["profiles"][0]
     assert saved["transport"] == "cli"
     assert saved["base_url"] is None
+    assert saved["model"] == "gpt-6.2-sol"
+    assert saved["reasoning_effort"] == "xhigh"
     assert saved["cli_path"] == str(codex_bin)
+    assert settings()["active_profile"] == saved["id"]
+    assert all(resolve_route(step).reasoning_effort == "xhigh" for step in MODEL_STEPS)
 
     page = client.get("/settings")
     assert page.status_code == 200
+    assert "本机 CLI Agent 接入" in page.text
+    assert "云端 API 服务商配置" in page.text
     assert "单 CLI 统一驱动模式" in page.text
-    assert "我的 Codex CLI" in page.text
+    assert "cli-workbench-data" in page.text
 
-    # 确认 research.verified_routes 接纳已完成验证的 CLI 配置。
+    # 3. 确认 API 配置面板只包含 API 服务商，不混入 CLI 配置项。
     assert "cli_codex" in research.TOOL_PROVIDERS and "cli_codex" in research.SEARCH_PROVIDERS
     assert extract_json_text('前置说明\n```json\n{"a": 1}\n```\n后记') == '{"a": 1}'

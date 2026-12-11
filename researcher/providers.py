@@ -723,6 +723,8 @@ class Gateway:
             return Reply(text or "", [], message)
         qwen_compatible = provider == "qwen" and "/compatible-mode" in (self.profile.base_url.path or "")
         host = self.profile.base_url.host or ""
+        # API 服务商仅接受标准档位，将 CLI 扩展推理强度归一映射。
+        effort = {"none": "disabled", "minimal": "disabled", "medium": "low", "xhigh": "max", "ultra": "max"}.get(effort, effort)
         # 百炼的兼容 Chat Completions 不返回来源元数据，官方地址通过 Responses 取得来源。
         qwen_responses_search = qwen_compatible and search and not tools and not structured and (
             host in {"dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com", "dashscope-us.aliyuncs.com"} or host.endswith(".maas.aliyuncs.com"))

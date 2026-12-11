@@ -1,35 +1,282 @@
 document.addEventListener("DOMContentLoaded", () => {
   document.querySelectorAll("[data-provider-select]").forEach((select) => {
-    const syncTransport = (resetDefaults) => {
+    select.addEventListener("change", () => {
       const option = select.selectedOptions[0];
       const form = select.closest("form");
-      const isCli = option.dataset.transport === "cli";
-      const isEdit = Boolean(form.elements.id && form.elements.id.value);
-      form.querySelectorAll("[data-api-only]").forEach((el) => {
-        el.hidden = isCli;
+      if (form.elements.base_url) form.elements.base_url.value = option.dataset.base || "";
+      if (form.elements.model) form.elements.model.value = option.dataset.model || "";
+    });
+  });
+
+  // Orca 风格本机 CLI Agent 三栏交互面板
+  const cliRoot = document.querySelector("[data-cli-workbench]");
+  const cliDataTag = document.getElementById("cli-workbench-data");
+  if (cliRoot && cliDataTag) {
+    const state = JSON.parse(cliDataTag.textContent);
+    const searchInput = cliRoot.querySelector("[data-cli-search]");
+    const refreshBtn = cliRoot.querySelector("[data-cli-refresh]");
+    const rail = cliRoot.querySelector("[data-cli-rail]");
+    const modelsBox = cliRoot.querySelector("[data-cli-models]");
+    const effortsBox = cliRoot.querySelector("[data-cli-efforts]");
+    const summaryBox = cliRoot.querySelector("[data-cli-summary]");
+    const verifyBox = cliRoot.querySelector("[data-cli-verifications]");
+    const inputId = cliRoot.querySelector("[data-cli-input-id]");
+    const inputProvider = cliRoot.querySelector("[data-cli-input-provider]");
+    const inputModel = cliRoot.querySelector("[data-cli-input-model]");
+    const inputEffort = cliRoot.querySelector("[data-cli-input-effort]");
+    const inputPath = cliRoot.querySelector("[data-cli-input-path]");
+    const submitBtn = cliRoot.querySelector("[data-cli-submit]");
+    const testPids = [...cliRoot.querySelectorAll("[data-cli-test-pid]")];
+    const testBtns = [...cliRoot.querySelectorAll("[data-cli-test-btn]")];
+
+    let selectedProvider = state.active_cli_provider || Object.keys(state.catalogs)[0] || "cli_codex";
+    let selectedModel = "";
+    let selectedEffort = "default";
+
+    const findMatchingModel = (catalog, rawModel, rawEffort) => {
+      const models = (catalog && catalog.models) || [];
+      if (!rawModel) return {modelId: "", effort: rawEffort || "default"};
+      const needle = rawModel.toLowerCase();
+      for (const m of models) {
+        if (m.id && (m.id.toLowerCase() === needle || (m.label && m.label.toLowerCase() === needle))) {
+          return {modelId: m.id, effort: rawEffort || "default"};
+        }
+        const variants = m.variants || {};
+        for (const [eff, varId] of Object.entries(variants)) {
+          if (varId.toLowerCase() === needle) {
+            return {modelId: m.id, effort: eff};
+          }
+        }
+      }
+      return {modelId: rawModel, effort: rawEffort || "default"};
+    };
+
+    const loadSavedSelection = (provider) => {
+      const saved = (state.profiles || {})[provider];
+      const catalog = state.catalogs[provider];
+      if (saved) {
+        const matched = findMatchingModel(catalog, saved.model || "", saved.reasoning_effort || "default");
+        selectedModel = matched.modelId;
+        selectedEffort = matched.effort;
+        inputPath.value = saved.cli_path || "";
+      } else {
+        selectedModel = "";
+        selectedEffort = "default";
+        inputPath.value = "";
+      }
+      inputPath.placeholder = (catalog && catalog.path) ? `自动探测：${catalog.path}` : "留空自动探测本机路径";
+    };
+
+    const currentModelEntry = (catalog) => {
+      const models = (catalog && catalog.models) || [];
+      return models.find((m) => m.id === selectedModel) || models[0] || {id: "", label: "CLI 默认模型", efforts: ["default"]};
+    };
+
+    const renderRail = () => {
+      rail.querySelectorAll("[data-cli-tab]").forEach((btn) => {
+        const key = btn.dataset.cliTab;
+        const cat = state.catalogs[key] || {};
+        btn.classList.toggle("is-selected", key === selectedProvider);
+        btn.setAttribute("aria-selected", String(key === selectedProvider));
+        const dot = btn.querySelector(".cli-rail-dot");
+        if (dot) dot.classList.toggle("is-online", Boolean(cat.available));
+        const small = btn.querySelector("small");
+        if (small) small.textContent = cat.version || (cat.available ? cat.command : "未安装");
       });
-      form.querySelectorAll("[data-cli-only]").forEach((el) => {
-        el.hidden = !isCli;
-      });
-      if (form.elements.base_url) {
-        form.elements.base_url.required = !isCli;
-        if (resetDefaults) form.elements.base_url.value = option.dataset.base || "";
+    };
+
+    const renderEfforts = (catalog) => {
+      const modelEntry = currentModelEntry(catalog);
+      const efforts = (modelEntry.efforts && modelEntry.efforts.length) ? modelEntry.efforts : ["default"];
+      if (!efforts.includes(selectedEffort)) {
+        selectedEffort = efforts[0];
       }
-      if (form.elements.api_key) {
-        form.elements.api_key.required = !isCli && !isEdit;
-      }
-      if (form.elements.model) {
-        form.elements.model.required = !isCli;
-        form.elements.model.placeholder = isCli ? "留空使用本机 CLI 默认模型" : "填写账户中已开通的模型名称";
-        if (resetDefaults) form.elements.model.value = option.dataset.model || "";
-      }
-      if (form.elements.cli_path && option.dataset.cliPath) {
-        form.elements.cli_path.placeholder = `自动探测：${option.dataset.cliPath}`;
+      effortsBox.textContent = "";
+      for (const eff of efforts) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "cli-option" + (eff === selectedEffort ? " is-selected" : "");
+        btn.setAttribute("role", "option");
+        btn.setAttribute("aria-selected", String(eff === selectedEffort));
+        const labelSpan = document.createElement("span");
+        labelSpan.className = "cli-option-label";
+        labelSpan.textContent = (state.effort_labels && state.effort_labels[eff]) || eff;
+        btn.append(labelSpan);
+        if (eff === selectedEffort) {
+          const check = document.createElement("span");
+          check.className = "cli-option-check";
+          check.textContent = "✓";
+          btn.append(check);
+        }
+        btn.addEventListener("click", () => {
+          selectedEffort = eff;
+          render();
+        });
+        effortsBox.append(btn);
       }
     };
-    syncTransport(false);
-    select.addEventListener("change", () => syncTransport(true));
-  });
+
+    const renderModels = () => {
+      const term = (searchInput.value || "").trim().toLowerCase();
+      modelsBox.textContent = "";
+      let items = [];
+      if (term) {
+        for (const [provKey, cat] of Object.entries(state.catalogs)) {
+          for (const m of (cat.models || [])) {
+            const hay = `${cat.name} ${m.label} ${m.id} ${m.subtitle || ""}`.toLowerCase();
+            if (hay.includes(term)) {
+              items.push({provider: provKey, catalog: cat, model: m});
+            }
+          }
+        }
+      } else {
+        const cat = state.catalogs[selectedProvider] || {};
+        items = (cat.models || []).map((m) => ({provider: selectedProvider, catalog: cat, model: m}));
+      }
+
+      if (!items.length) {
+        const empty = document.createElement("div");
+        empty.className = "cli-empty";
+        empty.textContent = term ? "未找到匹配的 CLI 模型" : "未读取到可选模型（请确认本机已安装并登录该 CLI）";
+        modelsBox.append(empty);
+        return;
+      }
+
+      for (const entry of items) {
+        const isSelected = entry.provider === selectedProvider && entry.model.id === selectedModel;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "cli-option" + (isSelected ? " is-selected" : "");
+        btn.setAttribute("role", "option");
+        btn.setAttribute("aria-selected", String(isSelected));
+        const main = document.createElement("span");
+        main.className = "cli-option-main";
+        const label = document.createElement("span");
+        label.className = "cli-option-label";
+        label.textContent = entry.model.label;
+        main.append(label);
+        const subText = term
+          ? `${entry.catalog.name}${entry.model.id ? " · " + entry.model.id : ""}`
+          : (entry.model.subtitle && entry.model.subtitle !== entry.model.label ? entry.model.subtitle : "");
+        if (subText) {
+          const sub = document.createElement("span");
+          sub.className = "cli-option-sub";
+          sub.textContent = subText;
+          main.append(sub);
+        }
+        btn.append(main);
+        if (isSelected) {
+          const check = document.createElement("span");
+          check.className = "cli-option-check";
+          check.textContent = "✓";
+          btn.append(check);
+        }
+        btn.addEventListener("click", () => {
+          if (entry.provider !== selectedProvider) {
+            selectedProvider = entry.provider;
+            const saved = (state.profiles || {})[selectedProvider];
+            inputPath.value = saved ? (saved.cli_path || "") : "";
+          }
+          selectedModel = entry.model.id;
+          render();
+        });
+        modelsBox.append(btn);
+      }
+    };
+
+    const renderFooter = (catalog) => {
+      const saved = (state.profiles || {})[selectedProvider];
+      const modelEntry = currentModelEntry(catalog);
+      const effortText = (state.effort_labels && state.effort_labels[selectedEffort]) || selectedEffort;
+      summaryBox.textContent = "";
+      const titleStrong = document.createElement("strong");
+      titleStrong.textContent = (catalog && catalog.name) || selectedProvider;
+      const sep1 = document.createTextNode(" · ");
+      const modelSpan = document.createElement("span");
+      modelSpan.className = "mono";
+      modelSpan.textContent = modelEntry.id ? `${modelEntry.label} (${modelEntry.id})` : modelEntry.label;
+      const sep2 = document.createTextNode(" · 推理强度 ");
+      const effortBadge = document.createElement("span");
+      effortBadge.className = "badge";
+      effortBadge.textContent = effortText;
+      summaryBox.append(titleStrong, sep1, modelSpan, sep2, effortBadge);
+
+      verifyBox.textContent = "";
+      if (saved) {
+        const flags = [
+          ["连接", saved.chat_verified],
+          ["联网", saved.search_verified],
+          ["工具调用", saved.tools_verified],
+        ];
+        for (const [name, verified] of flags) {
+          const pill = document.createElement("span");
+          pill.className = `verification tone-${verified ? "success" : "neutral"}`;
+          pill.textContent = verified ? `${name}已验证` : `${name}待验证`;
+          verifyBox.append(pill);
+        }
+      } else {
+        const hint = document.createElement("span");
+        hint.className = "muted";
+        hint.textContent = catalog && catalog.available ? "尚未保存，点击下方按钮即可保存并启用" : "未检测到该 CLI 可执行文件";
+        verifyBox.append(hint);
+      }
+
+      inputId.value = saved ? saved.id : "";
+      inputProvider.value = selectedProvider;
+      inputModel.value = selectedModel;
+      inputEffort.value = selectedEffort;
+      const isCurrentActive = Boolean(saved && saved.id === state.active_profile_id);
+      const savedMatch = saved ? findMatchingModel(catalog, saved.model || "", saved.reasoning_effort || "default") : null;
+      const dirty = !saved || savedMatch.modelId !== selectedModel || savedMatch.effort !== selectedEffort || (saved.cli_path || "") !== (inputPath.value || "").trim();
+      submitBtn.textContent = isCurrentActive && !dirty ? "已启用当前配置（重新保存）" : "保存并启用该 CLI（统一 6 槽位）";
+
+      if (testPids.length) {
+        for (const hidden of testPids) hidden.value = saved ? saved.id : "";
+        for (const btn of testBtns) {
+          btn.disabled = !saved || dirty;
+          btn.title = !saved ? "请先保存该 CLI 配置" : dirty ? "配置已修改，请先点击保存后再测试" : "";
+        }
+      }
+    };
+
+    const render = () => {
+      const catalog = state.catalogs[selectedProvider] || {};
+      renderRail();
+      renderModels();
+      renderEfforts(catalog);
+      renderFooter(catalog);
+    };
+
+    rail.querySelectorAll("[data-cli-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        selectedProvider = btn.dataset.cliTab;
+        loadSavedSelection(selectedProvider);
+        render();
+      });
+    });
+    searchInput.addEventListener("input", renderModels);
+    inputPath.addEventListener("input", () => renderFooter(state.catalogs[selectedProvider] || {}));
+
+    if (refreshBtn) {
+      refreshBtn.addEventListener("click", async () => {
+        refreshBtn.classList.add("is-loading");
+        try {
+          const resp = await fetch("/api/cli/catalog?refresh=1");
+          if (resp.ok) {
+            const payload = await resp.json();
+            state.catalogs = payload.catalogs || state.catalogs;
+            state.effort_labels = payload.effort_labels || state.effort_labels;
+            render();
+          }
+        } finally {
+          refreshBtn.classList.remove("is-loading");
+        }
+      });
+    }
+
+    loadSavedSelection(selectedProvider);
+    render();
+  }
   document.querySelectorAll("form[method='post']").forEach((form) => {
     form.addEventListener("submit", (event) => {
       if (form.dataset.submitting) {

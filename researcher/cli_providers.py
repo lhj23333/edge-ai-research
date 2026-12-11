@@ -59,8 +59,12 @@ TRANSIENT_PATTERNS = (
 CLI_MAX_CONCURRENCY = 2
 _cli_semaphores: dict[int, asyncio.Semaphore] = {}
 _detect_cache: dict[tuple[str, str], tuple[float, dict]] = {}
+_catalog_cache: dict[tuple[str, str], tuple[float, dict]] = {}
 DETECT_TTL_SECONDS = 60.0
+CATALOG_TTL_SECONDS = 300.0
 AGY_ARG_LIMIT_BYTES = 60_000
+EFFORT_ORDER = ("default", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
 
 
 class CliError(Exception):
@@ -203,6 +207,270 @@ def detect_cli(provider: str, cli_path: str = "", *, use_cache: bool = True) -> 
 
 def detect_all_clis() -> dict[str, dict]:
     return {provider: detect_cli(provider) for provider in CLI_PRESETS}
+
+
+def _ordered_efforts(efforts: list[str] | tuple[str, ...]) -> list[str]:
+    unique = list(dict.fromkeys(["default", *(e for e in efforts if e)]))
+    rank = {name: idx for idx, name in enumerate(EFFORT_ORDER)}
+    return sorted(unique, key=lambda name: rank.get(name, 999))
+
+
+def _discover_codex_models() -> tuple[list[dict], str, str]:
+    codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+    default_model = ""
+    default_effort = ""
+    config_file = codex_home / "config.toml"
+    if config_file.is_file():
+        try:
+            content = config_file.read_text(encoding="utf-8", errors="replace")
+            m_model = re.search(r'^\s*model\s*=\s*"([^"]+)"', content, flags=re.MULTILINE)
+            if m_model:
+                default_model = m_model.group(1).strip()
+            m_effort = re.search(r'^\s*model_reasoning_effort\s*=\s*"([^"]+)"', content, flags=re.MULTILINE)
+            if m_effort:
+                default_effort = m_effort.group(1).strip()
+        except OSError:
+            pass
+    models: list[dict] = []
+    cache_file = codex_home / "models_cache.json"
+    if cache_file.is_file():
+        try:
+            raw = json.loads(cache_file.read_text(encoding="utf-8", errors="replace"))
+            entries = raw.get("models", []) if isinstance(raw, dict) else []
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("visibility") != "list":
+                    continue
+                slug = str(item.get("slug") or item.get("id") or "").strip()
+                if not slug:
+                    continue
+                label = str(item.get("display_name") or item.get("name") or slug).strip()
+                raw_levels = item.get("supported_reasoning_levels") or []
+                levels = [
+                    str(lvl.get("effort") if isinstance(lvl, dict) else lvl).strip()
+                    for lvl in raw_levels
+                    if (lvl.get("effort") if isinstance(lvl, dict) else lvl)
+                ]
+                efforts = _ordered_efforts(levels or ["low", "medium", "high", "xhigh"])
+                models.append({
+                    "id": slug,
+                    "label": label,
+                    "subtitle": slug,
+                    "efforts": efforts,
+                    "default_effort": str(item.get("default_reasoning_level") or "default").strip(),
+                    "variants": {},
+                })
+        except (OSError, ValueError):
+            pass
+    return models, default_model, default_effort
+
+
+def _discover_antigravity_models(binary: str) -> tuple[list[dict], str, str]:
+    models: list[dict] = []
+    try:
+        completed = subprocess.run(
+            [binary, "models"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=cli_subprocess_env(binary),
+            check=False,
+        )
+        raw = completed.stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        return models, "", ""
+
+    grouped: dict[str, dict] = {}
+    order: list[str] = []
+    suffix_re = re.compile(r"^(?P<base>.+)-(?P<effort>none|low|medium|high|xhigh|max)$")
+    label_suffix_re = re.compile(r"\s*\((?:None|Low|Medium|High|XHigh|Extra high|Max)\)\s*$", flags=re.IGNORECASE)
+
+    for raw_line in raw.splitlines():
+        # 去除终端旋转动画 \r 前缀与 ANSI 控制符。
+        segment = ANSI_RE.sub("", raw_line.split("\r")[-1]).strip()
+        if not segment or segment.lower().startswith("fetching "):
+            continue
+        parts = re.split(r"\t|\s{2,}", segment, maxsplit=1)
+        if not parts:
+            continue
+        model_id = parts[0].strip()
+        if not model_id or " " in model_id or not re.match(r"^[a-zA-Z0-9._-]+$", model_id):
+            continue
+        label = parts[1].strip() if len(parts) > 1 and parts[1].strip() else model_id
+        match = suffix_re.match(model_id)
+        if match:
+            base = match.group("base")
+            effort = match.group("effort")
+            family_label = label_suffix_re.sub("", label).strip() or base
+            if base not in grouped:
+                grouped[base] = {
+                    "id": base,
+                    "label": family_label,
+                    "subtitle": base,
+                    "efforts": [],
+                    "default_effort": "default",
+                    "variants": {},
+                }
+                order.append(base)
+            grouped[base]["variants"][effort] = model_id
+            grouped[base]["efforts"].append(effort)
+        else:
+            if model_id not in grouped:
+                grouped[model_id] = {
+                    "id": model_id,
+                    "label": label,
+                    "subtitle": model_id,
+                    "efforts": [],
+                    "default_effort": "default",
+                    "variants": {},
+                }
+                order.append(model_id)
+    for key in order:
+        entry = grouped[key]
+        entry["efforts"] = _ordered_efforts(entry["efforts"])
+        models.append(entry)
+    return models, "", ""
+
+
+def _discover_codebuddy_models(binary: str) -> tuple[list[dict], str, str]:
+    default_model = ""
+    default_effort = ""
+    settings_file = Path.home() / ".codebuddy" / "settings.json"
+    if settings_file.is_file():
+        try:
+            data = json.loads(settings_file.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(data, dict):
+                default_model = str(data.get("model") or "").strip()
+                default_effort = str(data.get("reasoningEffort") or "").strip()
+        except (OSError, ValueError):
+            pass
+
+    model_ids: list[str] = []
+    efforts: list[str] = ["minimal", "low", "medium", "high", "xhigh", "max"]
+    try:
+        completed = subprocess.run(
+            [binary, "--help"],
+            capture_output=True,
+            text=True,
+            timeout=6,
+            env=cli_subprocess_env(binary),
+            check=False,
+        )
+        help_text = completed.stdout or ""
+        m_models = re.search(r"Currently supported:\s*\(([^)]+)\)", help_text)
+        if m_models:
+            model_ids = [item.strip() for item in m_models.group(1).split(",") if item.strip()]
+        m_effort = re.search(r"--effort\s+<level>.*?\(([^)]+)\)", help_text)
+        if m_effort:
+            parsed_efforts = [item.strip() for item in m_effort.group(1).split(",") if item.strip()]
+            if parsed_efforts:
+                efforts = parsed_efforts
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    if default_model and default_model not in model_ids:
+        model_ids.insert(0, default_model)
+    ordered_efforts = _ordered_efforts(efforts)
+    models = [
+        {
+            "id": mid,
+            "label": mid,
+            "subtitle": mid,
+            "efforts": ordered_efforts,
+            "default_effort": default_effort or "default",
+            "variants": {},
+        }
+        for mid in model_ids
+    ]
+    return models, default_model, default_effort
+
+
+def discover_cli_catalog(provider: str, cli_path: str = "", *, force_refresh: bool = False) -> dict:
+    key = (provider, cli_path)
+    now = time.monotonic()
+    if not force_refresh and key in _catalog_cache:
+        cached_at, cached_val = _catalog_cache[key]
+        if now - cached_at < CATALOG_TTL_SECONDS:
+            return json.loads(json.dumps(cached_val))
+
+    info = detect_cli(provider, cli_path, use_cache=not force_refresh)
+    discovered: list[dict] = []
+    default_model = ""
+    default_effort = ""
+    if info["available"] and info["path"]:
+        if provider == "cli_codex":
+            discovered, default_model, default_effort = _discover_codex_models()
+        elif provider == "cli_antigravity":
+            discovered, default_model, default_effort = _discover_antigravity_models(info["path"])
+        elif provider == "cli_codebuddy":
+            discovered, default_model, default_effort = _discover_codebuddy_models(info["path"])
+
+    all_efforts = _ordered_efforts(
+        [e for item in discovered for e in item.get("efforts", [])]
+        or (["low", "medium", "high", "xhigh", "max"] if provider == "cli_codex"
+            else ["none", "low", "medium", "high", "xhigh", "max"] if provider == "cli_antigravity"
+            else ["minimal", "low", "medium", "high", "xhigh", "max"])
+    )
+    default_entry_label = f"CLI 默认模型（{default_model}）" if default_model else "CLI 默认模型"
+    models = [{
+        "id": "",
+        "label": default_entry_label,
+        "subtitle": "跟随本机 CLI 当前登录配置",
+        "efforts": all_efforts,
+        "default_effort": default_effort or "default",
+        "variants": {},
+    }] + discovered
+
+    catalog = {
+        **info,
+        "name": CLI_PRESETS[provider]["name"],
+        "command": CLI_PRESETS[provider]["command"],
+        "default_model": default_model,
+        "default_effort": default_effort,
+        "models": models,
+    }
+    _catalog_cache[key] = (now, json.loads(json.dumps(catalog)))
+    return catalog
+
+
+def discover_all_cli_catalogs(*, force_refresh: bool = False) -> dict[str, dict]:
+    return {provider: discover_cli_catalog(provider, force_refresh=force_refresh) for provider in CLI_PRESETS}
+
+
+def resolve_cli_model_and_effort(provider: str, model: str, effort: str | None, cli_path: str = "") -> tuple[str, str | None]:
+    """根据本机 CLI 目录将展示名或模型家族规范化为 CLI 实际可接受的模型 ID 与推理强度。"""
+    model = (model or "").strip()
+    mapped_effort = _effort_for_cli(provider, effort)
+    if not model:
+        return "", mapped_effort
+    try:
+        catalog = discover_cli_catalog(provider, cli_path)
+    except Exception:
+        return model, mapped_effort
+
+    lower = model.lower()
+    for item in catalog.get("models") or []:
+        mid = str(item.get("id") or "")
+        if not mid:
+            continue
+        variants = item.get("variants") or {}
+        # 1. Antigravity 等按变体编码推理强度的家族模型：如 gemini-4-neon + high -> gemini-4-neon-high。
+        if mid.lower() == lower or str(item.get("label") or "").lower() == lower:
+            if variants:
+                if mapped_effort and mapped_effort in variants:
+                    return variants[mapped_effort], None
+                # 未指定具体强度时，优先取默认或首个变体。
+                for pref in ("high", "medium", "low"):
+                    if pref in variants:
+                        return variants[pref], None
+                return next(iter(variants.values())), None
+            return mid, mapped_effort
+        # 2. 直接匹配到具体变体 ID 时，原样透传且不再重复附加冲突的 --effort。
+        for var_effort, var_id in variants.items():
+            if var_id.lower() == lower:
+                return var_id, None
+    return model, mapped_effort
 
 
 def extract_json_text(raw: str) -> str:
@@ -633,11 +901,23 @@ def _effort_for_cli(provider: str, effort: str | None) -> str | None:
     if not effort or effort == "default":
         return None
     if provider == "cli_codex":
-        return {"disabled": "low", "low": "low", "high": "high", "max": "xhigh"}.get(effort)
+        return {
+            "disabled": "low", "none": "low", "minimal": "low",
+            "low": "low", "medium": "medium", "high": "high",
+            "xhigh": "xhigh", "max": "max", "ultra": "ultra",
+        }.get(effort)
     if provider == "cli_antigravity":
-        return {"disabled": "none", "low": "low", "high": "high", "max": "max"}.get(effort)
+        return {
+            "disabled": "none", "none": "none", "minimal": "low",
+            "low": "low", "medium": "medium", "high": "high",
+            "xhigh": "xhigh", "max": "max", "ultra": "max",
+        }.get(effort)
     if provider == "cli_codebuddy":
-        return {"disabled": "minimal", "low": "low", "high": "high", "max": "max"}.get(effort)
+        return {
+            "disabled": "minimal", "none": "minimal", "minimal": "minimal",
+            "low": "low", "medium": "medium", "high": "high",
+            "xhigh": "xhigh", "max": "max", "ultra": "max",
+        }.get(effort)
     return None
 
 
@@ -652,7 +932,7 @@ def _build_command(
     effort: str | None = None,
 ) -> tuple[list[str], bytes | None, Path | None]:
     provider = profile.provider
-    mapped_effort = _effort_for_cli(provider, effort)
+    resolved_model, mapped_effort = resolve_cli_model_and_effort(provider, profile.model, effort, profile.cli_path)
     schema_file: Path | None = None
     schema_json_str: str | None = None
     if schema is not None:
@@ -673,8 +953,8 @@ def _build_command(
             "-C", str(tmpdir),
             "-o", str(out_file),
         ]
-        if profile.model:
-            cmd += ["-m", profile.model]
+        if resolved_model:
+            cmd += ["-m", resolved_model]
         if mapped_effort:
             cmd += ["-c", f'model_reasoning_effort="{mapped_effort}"']
         if schema_file is not None:
@@ -690,8 +970,8 @@ def _build_command(
             cmd += ["--mode", "auto", "--dangerously-skip-permissions"]
         else:
             cmd += ["--mode", "plan"]
-        if profile.model:
-            cmd += ["--model", profile.model]
+        if resolved_model:
+            cmd += ["--model", resolved_model]
         if mapped_effort:
             cmd += ["--effort", mapped_effort]
         if schema_file is not None:
@@ -726,8 +1006,8 @@ def _build_command(
                 "--permission-mode", "plan",
                 "--max-turns", "2",
             ]
-        if profile.model:
-            cmd += ["--model", profile.model]
+        if resolved_model:
+            cmd += ["--model", resolved_model]
         if mapped_effort:
             cmd += ["--effort", mapped_effort]
         if schema_json_str is not None:
