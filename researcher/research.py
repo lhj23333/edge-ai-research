@@ -161,7 +161,7 @@ def retry(task_id):
         connection.execute("UPDATE research_operations SET status='retry_authorized',updated_at=? WHERE task_id=? AND status IN ('running','unknown','truncated','failed','blocked') AND operation_key NOT LIKE '%:truncated:%' AND operation_key NOT LIKE '%:invalid:%'", (db.now(), task_id))
         connection.execute("UPDATE research_cache SET status='retry_authorized',updated_at=? WHERE task_id=? AND status IN ('running','unknown','failed')", (db.now(), task_id))
         connection.execute(
-            "UPDATE tasks SET status='queued',cancel_requested=0,error='',finished_at=NULL,progress='等待继续处理已保存资料',"
+            "UPDATE tasks SET status='queued',cancel_requested=0,error='',started_at=NULL,finished_at=NULL,progress='等待继续处理已保存资料',"
             "profile_id=?,profile_fingerprint=?,provider=?,model=?,job_json=?,request_limit=? WHERE id=?",
             (plan.profile.id, fingerprint(plan.profile), plan.profile.provider, plan.profile.model, station.encode(job), effective_limit, task_id),
         )

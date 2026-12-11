@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .config import DATA, config_lock, prepare_data
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 
 def now(*, timespec="seconds"):

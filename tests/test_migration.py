@@ -203,3 +203,40 @@ with TestClient(app, base_url="http://localhost") as client:
         assert connection.execute("SELECT evidence_hash FROM knowledge_items").fetchall() == [(None,)]
         assert connection.execute("SELECT * FROM content_cache").fetchall() == []
         assert connection.execute("SELECT * FROM research_evidence_versions").fetchall() == []
+
+
+def test_migration_014_adoption_case_identity_preserves_rows_and_allows_competing_cases(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    migrations = root / "researcher/migrations"
+    database = tmp_path / "researcher.sqlite3"
+    created = "2026-12-11T00:00:00+00:00"
+    with sqlite3.connect(database) as connection:
+        connection.create_function("sha256", 1, lambda value: hashlib.sha256(value.encode()).hexdigest(), deterministic=True)
+        for version in range(1, 14):
+            script, = migrations.glob(f"{version:03d}_*.sql")
+            connection.executescript(script.read_text())
+        connection.execute("PRAGMA user_version=13")
+        connection.execute("PRAGMA foreign_keys=ON")
+        v1 = connection.execute("INSERT INTO entities(kind,name,normalized_name,state,created_at,updated_at) VALUES('厂商','DeepX','deepx','active',?,?)", (created, created)).lastrowid
+        p1 = connection.execute("INSERT INTO entities(kind,name,normalized_name,parent_id,state,created_at,updated_at) VALUES('产品','DX-M1M','dx-m1m',?,'active',?,?)", (v1, created, created)).lastrowid
+        v2 = connection.execute("INSERT INTO entities(kind,name,normalized_name,state,created_at,updated_at) VALUES('厂商','Hailo','hailo','active',?,?)", (created, created)).lastrowid
+        p2 = connection.execute("INSERT INTO entities(kind,name,normalized_name,parent_id,state,created_at,updated_at) VALUES('产品','Hailo-10H','hailo-10h',?,'active',?,?)", (v2, created, created)).lastrowid
+        connection.execute(
+            "INSERT INTO adoption_cases(vendor_entity_id,product_entity_id,partner_name,scenario,stage,evidence_grade,summary,created_at,updated_at) "
+            "VALUES(?,?,'某客户','边缘视觉','客户试点','合作方确认','采用 DX-M1M 试点',?,?)",
+            (v1, p1, created, created),
+        )
+    environment = dict(os.environ, RESEARCHER_DATA_DIR=str(tmp_path), PYTHONDONTWRITEBYTECODE="1")
+    result = subprocess.run([sys.executable, "-m", "researcher.cli", "check"], cwd=root, env=environment, capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
+        assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        connection.execute(
+            "INSERT INTO adoption_cases(vendor_entity_id,product_entity_id,partner_name,scenario,stage,evidence_grade,summary,created_at,updated_at) "
+            "VALUES(?,?,'某客户','边缘视觉','客户试点','合作方确认','同时试点 Hailo-10H',?,?)",
+            (v2, p2, created, created),
+        )
+        rows = connection.execute("SELECT vendor_entity_id,product_entity_id,summary FROM adoption_cases ORDER BY id").fetchall()
+        assert rows == [(v1, p1, "采用 DX-M1M 试点"), (v2, p2, "同时试点 Hailo-10H")]

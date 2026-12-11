@@ -201,3 +201,281 @@ def test_p2_compare_missing_cell_and_tasks_and_sdk_release_ui(client, csrf):
     assert "模型配置测试" not in tasks_resp.text
     task_resp = client.get(f"/tasks/{tid}")
     assert "实际模型" in task_resp.text
+
+
+def test_adoption_case_identity_isolates_competing_vendors_and_products_and_merges_safely():
+    deepx = station.entity("厂商", "DeepX")
+    deepx_dup = station.entity("厂商", "DeepX Technologies")
+    dx_m1m = station.entity("产品", "DX-M1M", parent_id=deepx)
+    hailo = station.entity("厂商", "Hailo")
+    hailo_10h = station.entity("产品", "Hailo-10H", parent_id=hailo)
+
+    station.save_adoption_case(
+        partner_name="某工业视觉客户", partner_role="终端客户", scenario="工业质检", stage="客户试点",
+        evidence_grade="合作方确认", summary="采用 DeepX DX-M1M 进行 AOI 缺陷检测试点",
+        vendor_entity_id=deepx, product_entity_id=dx_m1m,
+    )
+    station.save_adoption_case(
+        partner_name="某工业视觉客户", partner_role="终端客户", scenario="工业质检", stage="客户试点",
+        evidence_grade="独立实测", summary="同时测试 Hailo-10H 用于同产线对比试点",
+        vendor_entity_id=hailo, product_entity_id=hailo_10h,
+    )
+    # Saving a case with omitted product for Hailo must not overwrite DeepX or inherit DX-M1M.
+    station.save_adoption_case(
+        partner_name="某工业视觉客户", partner_role="终端客户", scenario="工业质检", stage="客户试点",
+        evidence_grade="媒体转述", summary="Hailo 厂商级合作意向（未指明具体芯片）",
+        vendor_entity_id=hailo, product_entity_id=None,
+    )
+    # Updating the NULL-product case must upsert cleanly instead of inserting duplicates.
+    station.save_adoption_case(
+        partner_name="某工业视觉客户", partner_role="终端客户", scenario="工业质检", stage="客户试点",
+        evidence_grade="合作方确认", summary="Hailo 厂商级合作意向已获确认",
+        vendor_entity_id=hailo, product_entity_id=None,
+    )
+
+    rows = db.query("SELECT vendor_entity_id,product_entity_id,summary,evidence_grade FROM adoption_cases ORDER BY id")
+    assert len(rows) == 3
+    assert rows[0] == {
+        "vendor_entity_id": deepx, "product_entity_id": dx_m1m,
+        "summary": "采用 DeepX DX-M1M 进行 AOI 缺陷检测试点", "evidence_grade": "合作方确认",
+    }
+    assert rows[1] == {
+        "vendor_entity_id": hailo, "product_entity_id": hailo_10h,
+        "summary": "同时测试 Hailo-10H 用于同产线对比试点", "evidence_grade": "独立实测",
+    }
+    assert rows[2] == {
+        "vendor_entity_id": hailo, "product_entity_id": None,
+        "summary": "Hailo 厂商级合作意向已获确认", "evidence_grade": "合作方确认",
+    }
+
+    # Merging a duplicate vendor that has a colliding adoption case must not fail on UNIQUE constraint.
+    station.save_adoption_case(
+        partner_name="某工业视觉客户", partner_role="", scenario="工业质检", stage="客户试点",
+        evaluation_criteria="延迟 < 20ms", evidence_grade="媒体转述", summary="重复厂商记录中的试点摘要",
+        vendor_entity_id=deepx_dup, product_entity_id=dx_m1m,
+    )
+    with db.transaction() as con:
+        station.merge_entity(con, deepx_dup, deepx)
+    deepx_cases = db.query("SELECT vendor_entity_id,product_entity_id,evaluation_criteria FROM adoption_cases WHERE vendor_entity_id=?", (deepx,))
+    assert deepx_cases == [{"vendor_entity_id": deepx, "product_entity_id": dx_m1m, "evaluation_criteria": "延迟 < 20ms"}]
+
+
+def test_retry_completed_partial_task_restarts_graph_and_finishes(monkeypatch):
+    from researcher import research_engine, research_review
+    from researcher.providers import Reply
+    from researcher.research_models import CompletionReview, EvidenceReview, Point, PointReview
+    from researcher.worker import claim_task, run_task
+
+    _verified_profile()
+    cfg = settings()
+    cfg["cost_profile"] = "eco"  # review_rounds == 1
+    write_json("config.json", cfg)
+
+    doc_id, ver_id = station.save_document(
+        Source("Radxa AICore DX-M1M Docs", "https://docs.radxa.com/aicore/dx-m1",
+               "Radxa AICore DX-M1M uses a PCIe Gen3 x2 host interface and supports 25 TOPS INT8."),
+        None,
+    )
+    with db.transaction() as con:
+        station.save_document_chunk(
+            con, ver_id, 0, 0, None, "Specs",
+            "Radxa AICore DX-M1M uses a PCIe Gen3 x2 host interface and supports 25 TOPS INT8.",
+        )
+        chunk_id = con.execute("SELECT id FROM document_chunks WHERE version_id=? LIMIT 1", (ver_id,)).fetchone()["id"]
+    chunk = {**knowledge.chunk_row(chunk_id), "chunk_id": chunk_id}
+
+    monkeypatch.setattr(knowledge, "search", lambda query, limit=None, include_history=False: [chunk])
+    monkeypatch.setattr(knowledge, "context", lambda query: {"knowledge": [], "judgments": [], "gaps": []})
+    monkeypatch.setattr(knowledge, "related_knowledge", lambda query, limit=8: [])
+    monkeypatch.setattr(knowledge, "event_candidates", lambda *args, **kwargs: [])
+
+    synth_calls = []
+    review_calls = []
+
+    async def fake_complete(self, messages, tools=None, structured=False, request_key=None, operation="chat", **kwargs):
+        if operation == "plan":
+            payload = {"role": "assistant", "content": "已有本地归档原文，结束检索进入整理。"}
+            if request_key:
+                db.execute(
+                    "INSERT INTO research_operations(task_id,operation_key,kind,status,inputs_json,outputs_json,created_at,updated_at) "
+                    "VALUES(?,?,?,'success','{}','{}',?,?) ON CONFLICT(task_id,operation_key) DO UPDATE SET status='success'",
+                    (self.task_id, request_key, operation, db.now(), db.now()),
+                )
+            return Reply(payload["content"], [], payload)
+        if operation == "synthesis":
+            synth_calls.append(request_key)
+            draft_obj = {
+                "draft": {
+                    "findings": [{
+                        "ref": "F1",
+                        "statement": "Radxa AICore DX-M1M 采用 PCIe Gen3 x2 主机接口并标称 25 TOPS INT8。",
+                        "label": "公开披露",
+                        "chunk_ids": [chunk_id],
+                        "kind": "事实",
+                    }],
+                    "points": [{
+                        "category": "来源陈述",
+                        "text": "Radxa AICore DX-M1M 主机接口为 PCIe Gen3 x2。",
+                        "finding_refs": ["F1"],
+                    }],
+                    "completion_notes": "已完成规格核验整理。",
+                    "complete": True,
+                }
+            }
+            if request_key:
+                db.execute(
+                    "INSERT INTO research_operations(task_id,operation_key,kind,status,inputs_json,outputs_json,created_at,updated_at) "
+                    "VALUES(?,?,?,'success','{}','{}',?,?) ON CONFLICT(task_id,operation_key) DO UPDATE SET status='success'",
+                    (self.task_id, request_key, operation, db.now(), db.now()),
+                )
+            text = json.dumps(draft_obj, ensure_ascii=False)
+            return Reply(text, [], {"role": "assistant", "content": text})
+        raise AssertionError(f"Unexpected operation: {operation}")
+
+    async def fake_submit(run, payload, model, name, operation):
+        review_calls.append((operation, len(synth_calls)))
+        if model is EvidenceReview:
+            return EvidenceReview(
+                findings=[FindingReview(
+                    ref=item["ref"], verdict="supported", reason="原文直接支持该说法内容",
+                    existing_knowledge_id=None, change_type="new", dedup_reason="新发现的事实记录",
+                    revalidated=False, supported_statement="", in_scope=True,
+                ) for item in payload["draft"]["findings"]],
+                points=[PointReview(index=index, verdict="supported", reason="要点与原文内容完全一致")
+                        for index in payload["allowed_point_indices"]],
+                updates=[],
+            )
+        if model is CompletionReview:
+            # First run ends as partial (review_round_limit); retry run completes cleanly.
+            complete = len(synth_calls) >= 2
+            return CompletionReview(
+                complete=complete,
+                notes="首轮尚需复核修订以补充条件。" if not complete else "修订后已完全满足本次核验标准。",
+                uncertainties=[] if complete else ["需补充接口核验"],
+            )
+        raise AssertionError(f"Unexpected review model: {model}")
+
+    monkeypatch.setattr(research_engine.Gateway, "complete", fake_complete)
+    monkeypatch.setattr(research_review, "submit", fake_submit)
+
+    task_id = research.enqueue("question", {"main_question": "核实 Radxa AICore DX-M1M 主机接口规格"})
+    first = claim_task(True)
+    assert first["id"] == task_id
+    asyncio.run(run_task(first))
+
+    after_first = db.one("SELECT status,session_id,result_json FROM tasks WHERE id=?", (task_id,))
+    assert after_first["status"] == "partial"
+    assert station.decode(after_first["result_json"])["degraded_reason"] == "review_round_limit"
+    assert len(synth_calls) == 1
+
+    # User retries the completed partial task; it must restart the graph instead of hanging in running.
+    research.retry(task_id)
+    retried = claim_task(True)
+    assert retried["id"] == task_id
+    asyncio.run(run_task(retried))
+
+    after_retry = db.one("SELECT status,session_id,result_json FROM tasks WHERE id=?", (task_id,))
+    assert after_retry["status"] == "success"
+    assert len(synth_calls) == 2
+    assert synth_calls[1].endswith(":1")
+    assert db.one("SELECT status FROM research_sessions WHERE id=?", (after_retry["session_id"],))["status"] == "complete"
+    # Session is not blocked and accepts follow-up tasks.
+    followup_id = research.enqueue("interactive", {"main_question": "继续核实功耗条件"}, session_id=after_retry["session_id"])
+    assert followup_id != task_id
+
+
+def test_retry_partial_task_degraded_in_review_restarts_from_review(monkeypatch):
+    from researcher import research_engine, research_review
+    from researcher.providers import BudgetExceeded, Reply
+    from researcher.research_models import CompletionReview, EvidenceReview, PointReview
+    from researcher.worker import claim_task, run_task
+
+    _verified_profile()
+    doc_id, ver_id = station.save_document(
+        Source("Hailo-10H Specs", "https://hailo.ai/products/hailo-10h",
+               "Hailo-10H delivers up to 40 TOPS INT4 for edge generative AI."),
+        None,
+    )
+    with db.transaction() as con:
+        station.save_document_chunk(
+            con, ver_id, 0, 0, None, "Specs",
+            "Hailo-10H delivers up to 40 TOPS INT4 for edge generative AI.",
+        )
+        chunk_id = con.execute("SELECT id FROM document_chunks WHERE version_id=? LIMIT 1", (ver_id,)).fetchone()["id"]
+    chunk = {**knowledge.chunk_row(chunk_id), "chunk_id": chunk_id}
+
+    monkeypatch.setattr(knowledge, "search", lambda query, limit=None, include_history=False: [chunk])
+    monkeypatch.setattr(knowledge, "context", lambda query: {"knowledge": [], "judgments": [], "gaps": []})
+    monkeypatch.setattr(knowledge, "related_knowledge", lambda query, limit=8: [])
+    monkeypatch.setattr(knowledge, "event_candidates", lambda *args, **kwargs: [])
+
+    synth_calls = []
+    review_attempts = 0
+
+    async def fake_complete(self, messages, tools=None, structured=False, request_key=None, operation="chat", **kwargs):
+        if operation == "plan":
+            return Reply("结束检索", [], {"role": "assistant", "content": "结束检索"})
+        if operation == "synthesis":
+            synth_calls.append(request_key)
+            draft_obj = {
+                "draft": {
+                    "findings": [{
+                        "ref": "F1",
+                        "statement": "Hailo-10H 标称最高 40 TOPS INT4 算力。",
+                        "label": "厂商宣称",
+                        "chunk_ids": [chunk_id],
+                        "kind": "事实",
+                    }],
+                    "points": [{
+                        "category": "来源陈述",
+                        "text": "Hailo-10H 官方标称算力为 40 TOPS INT4。",
+                        "finding_refs": ["F1"],
+                    }],
+                    "completion_notes": "已提取官方算力宣称。",
+                    "complete": True,
+                }
+            }
+            if request_key:
+                db.execute(
+                    "INSERT INTO research_operations(task_id,operation_key,kind,status,inputs_json,outputs_json,created_at,updated_at) "
+                    "VALUES(?,?,?,'success','{}','{}',?,?) ON CONFLICT(task_id,operation_key) DO UPDATE SET status='success'",
+                    (self.task_id, request_key, operation, db.now(), db.now()),
+                )
+            text = json.dumps(draft_obj, ensure_ascii=False)
+            return Reply(text, [], {"role": "assistant", "content": text})
+        raise AssertionError(f"Unexpected operation: {operation}")
+
+    async def fake_submit(run, payload, model, name, operation):
+        nonlocal review_attempts
+        if model is EvidenceReview:
+            review_attempts += 1
+            if review_attempts == 1:
+                raise BudgetExceeded("已达到单次任务费用红线", "cost_safety_limit")
+            return EvidenceReview(
+                findings=[FindingReview(
+                    ref=item["ref"], verdict="supported", reason="原文明确支持该说法内容",
+                    existing_knowledge_id=None, change_type="new", dedup_reason="新发现的事实记录",
+                    revalidated=False, supported_statement="", in_scope=True,
+                ) for item in payload["draft"]["findings"]],
+                points=[PointReview(index=index, verdict="supported", reason="要点与原文内容完全一致")
+                        for index in payload["allowed_point_indices"]],
+                updates=[],
+            )
+        return CompletionReview(complete=True, notes="本次核验已全部完成并满足要求。", uncertainties=[])
+
+    monkeypatch.setattr(research_engine.Gateway, "complete", fake_complete)
+    monkeypatch.setattr(research_review, "submit", fake_submit)
+
+    task_id = research.enqueue("interactive", {"main_question": "核实 Hailo-10H INT4 标称算力"})
+    first = claim_task(True)
+    asyncio.run(run_task(first))
+    assert db.one("SELECT status FROM tasks WHERE id=?", (task_id,))["status"] == "partial"
+    assert len(synth_calls) == 1
+
+    research.retry(task_id)
+    retried = claim_task(True)
+    asyncio.run(run_task(retried))
+    assert db.one("SELECT status FROM tasks WHERE id=?", (task_id,))["status"] == "success"
+    # Restarted directly at review without re-running synthesis!
+    assert len(synth_calls) == 1
+    assert review_attempts == 3  # 1 failed finding batch + 1 finding batch + 1 point batch

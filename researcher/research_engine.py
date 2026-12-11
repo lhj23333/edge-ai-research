@@ -624,7 +624,7 @@ class ResearchRun:
                 ordered.append(item)
 
         # 修订轮次必须无条件保留前轮草稿引用的所有原文片段，防止上下文截断导致自我引用失效。
-        previous = Review.model_validate(state["review"]) if state.get("review_round") else None
+        previous = Review.model_validate(state["review"]) if state.get("review_round") and state.get("review") else None
         pinned_ids = set()
         if previous and state.get("draft"):
             for item in state["draft"].get("findings", []):
@@ -1051,6 +1051,86 @@ class ResearchRun:
                 db.execute("UPDATE research_experiences SET useful_count=useful_count+?,failure_count=failure_count+? WHERE id=?", (int(bool(result["knowledge_ids"])), int(not result["complete"]), experience["id"]))
         return True
 
+    def restart_completed_state(self, state):
+        review = state.get("review") or {}
+        draft = state.get("draft") or {}
+        degraded = state.get("degraded_reason") or ""
+        review_round = state.get("review_round") or 0
+        synthesis_key = "synthesis:json:" + self.prompt_version + (f":{review_round}" if review_round else "")
+        has_synthesis_op = bool(db.one(
+            "SELECT id FROM research_operations WHERE task_id=? AND operation_key=? AND status='success'",
+            (self.task["id"], synthesis_key),
+        ))
+        has_any_synthesis = has_synthesis_op or bool(db.one(
+            "SELECT id FROM research_operations WHERE task_id=? AND kind='synthesis' AND status='success' LIMIT 1",
+            (self.task["id"],),
+        )) or bool(db.one(
+            "SELECT id FROM task_steps WHERE task_id=? AND stage='研究结果草稿' LIMIT 1",
+            (self.task["id"],),
+        ))
+        has_real_draft = bool(draft.get("findings") or draft.get("points")) and has_any_synthesis
+        freshness_missing = self.refresh_required() and not db.one(
+            "SELECT id FROM research_operations WHERE task_id=? AND kind IN ('search_web','read_source') AND status='success' LIMIT 1",
+            (self.task["id"],),
+        )
+        needs_investigation = (
+            not state.get("chunks")
+            or bool(state.get("finish", {}).get("needs_input"))
+            or freshness_missing
+            or (not has_real_draft and not has_synthesis_op and not db.one(
+                "SELECT id FROM research_operations WHERE task_id=? AND kind='synthesis' LIMIT 1",
+                (self.task["id"],),
+            ))
+        )
+        if needs_investigation:
+            next_round = state.get("round", 0)
+            while db.one(
+                "SELECT id FROM research_operations WHERE task_id=? AND operation_key=? AND status='success'",
+                (self.task["id"], f"planner:{self.prompt_version}:{next_round}"),
+            ) and next_round < self.config.max_rounds:
+                next_round += 1
+            return "recall", {
+                "round": next_round,
+                "calls": [],
+                "no_progress": 0,
+                "errors": [],
+                "finish": {},
+                "draft": {},
+                "review": {},
+                "outcome": {},
+                "degraded_reason": "",
+                "degraded_detail": "",
+            }
+        if has_real_draft and review.get("deferred_refs") and degraded != "review_round_limit":
+            return "synthesize", {
+                "errors": [],
+                "review": {},
+                "outcome": {},
+                "degraded_reason": "",
+                "degraded_detail": "",
+            }
+        next_review_round = review_round
+        if has_synthesis_op:
+            next_review_round = max(1, review_round)
+            while db.one(
+                "SELECT id FROM research_operations WHERE task_id=? AND operation_key=? AND status='success'",
+                (self.task["id"], f"synthesis:json:{self.prompt_version}:{next_review_round}"),
+            ):
+                next_review_round += 1
+        patch = {
+            "calls": [],
+            "errors": [],
+            "finish": state.get("finish") or {"reason": "继续处理已保存资料", "complete": False},
+            "outcome": {},
+            "review_round": next_review_round,
+            "degraded_reason": "",
+            "degraded_detail": "",
+        }
+        if not has_real_draft:
+            patch["draft"] = {}
+            patch["review"] = {}
+        return "plan", patch
+
     def reusable_result(self):
         if self.task["kind"] not in {"interactive", "question"} or self.private or self.job.get("force_refresh") or any(word in self.goal for word in ("最新", "今日", "近期", "最近")):
             return None
@@ -1154,4 +1234,7 @@ async def perform(task):
         if snapshot.values and run.topic_archive is not None and snapshot.values.get("archive_evidence_hash") != run.evidence_hash:
             # 恢复的研究仍使用已保存的原文，不能为新召回的归档证据写入缓存。
             run.evidence_hash = None
+        if snapshot.values and not snapshot.next:
+            as_node, patch = run.restart_completed_state(snapshot.values)
+            await graph.aupdate_state(config, patch, as_node=as_node)
         await graph.ainvoke(None if snapshot.values else {}, config, durability="sync")

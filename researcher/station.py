@@ -270,7 +270,26 @@ def merge_entity(connection, duplicate_id, target_id):
               ("knowledge_items", "entity_id"), ("knowledge_facets", "entity_id"), ("entity_aliases", "entity_id"),
               ("entities", "canonical_entity_id")]
     if "adoption_cases" in tables:
-        relink += [("adoption_cases", "vendor_entity_id"), ("adoption_cases", "product_entity_id")]
+        connection.execute("""
+            WITH moved AS (
+              SELECT topic_id,
+                     CASE WHEN vendor_entity_id=:old THEN :target ELSE vendor_entity_id END AS vendor_id,
+                     CASE WHEN product_entity_id=:old THEN :target ELSE product_entity_id END AS product_id,
+                     partner_name, partner_role, scenario, stage, evaluation_criteria, evidence_grade,
+                     summary, claim_id, created_at, updated_at
+              FROM adoption_cases
+              WHERE vendor_entity_id=:old OR product_entity_id=:old
+            )
+            INSERT INTO adoption_cases(topic_id,vendor_entity_id,product_entity_id,partner_name,partner_role,scenario,stage,evaluation_criteria,evidence_grade,summary,claim_id,created_at,updated_at)
+            SELECT topic_id,vendor_id,product_id,partner_name,partner_role,scenario,stage,evaluation_criteria,evidence_grade,summary,claim_id,created_at,updated_at FROM moved WHERE true
+            ON CONFLICT(coalesce(vendor_entity_id, 0), coalesce(product_entity_id, 0), partner_name, scenario, stage) DO UPDATE SET
+              topic_id=coalesce(adoption_cases.topic_id,excluded.topic_id),
+              partner_role=CASE WHEN adoption_cases.partner_role!='' THEN adoption_cases.partner_role ELSE excluded.partner_role END,
+              evaluation_criteria=CASE WHEN adoption_cases.evaluation_criteria!='' THEN adoption_cases.evaluation_criteria ELSE excluded.evaluation_criteria END,
+              claim_id=coalesce(adoption_cases.claim_id,excluded.claim_id),
+              updated_at=max(adoption_cases.updated_at,excluded.updated_at)
+        """, {"old": duplicate_id, "target": target_id})
+        connection.execute("DELETE FROM adoption_cases WHERE vendor_entity_id=? OR product_entity_id=?", (duplicate_id, duplicate_id))
     for table, column in relink:
         connection.execute(f"UPDATE {table} SET {column}=? WHERE {column}=?", (target_id, duplicate_id))
     connection.execute("UPDATE annotations SET target_id=? WHERE target_kind='entity' AND target_id=?", (target_id, duplicate_id))
@@ -383,10 +402,8 @@ def save_adoption_case(*, partner_name, scenario, stage, evidence_grade, summary
         connection.execute("""
             INSERT INTO adoption_cases(topic_id,vendor_entity_id,product_entity_id,partner_name,partner_role,scenario,stage,evaluation_criteria,evidence_grade,summary,claim_id,created_at,updated_at)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(partner_name,scenario,stage) DO UPDATE SET
+            ON CONFLICT(coalesce(vendor_entity_id, 0), coalesce(product_entity_id, 0), partner_name, scenario, stage) DO UPDATE SET
               topic_id=coalesce(excluded.topic_id,adoption_cases.topic_id),
-              vendor_entity_id=coalesce(excluded.vendor_entity_id,adoption_cases.vendor_entity_id),
-              product_entity_id=coalesce(excluded.product_entity_id,adoption_cases.product_entity_id),
               partner_role=CASE WHEN excluded.partner_role!='' THEN excluded.partner_role ELSE adoption_cases.partner_role END,
               evaluation_criteria=CASE WHEN excluded.evaluation_criteria!='' THEN excluded.evaluation_criteria ELSE adoption_cases.evaluation_criteria END,
               evidence_grade=excluded.evidence_grade,
