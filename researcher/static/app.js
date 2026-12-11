@@ -1,11 +1,34 @@
 document.addEventListener("DOMContentLoaded", () => {
   document.querySelectorAll("[data-provider-select]").forEach((select) => {
-    select.addEventListener("change", () => {
+    const syncTransport = (resetDefaults) => {
       const option = select.selectedOptions[0];
       const form = select.closest("form");
-      form.elements.base_url.value = option.dataset.base;
-      form.elements.model.value = option.dataset.model;
-    });
+      const isCli = option.dataset.transport === "cli";
+      const isEdit = Boolean(form.elements.id && form.elements.id.value);
+      form.querySelectorAll("[data-api-only]").forEach((el) => {
+        el.hidden = isCli;
+      });
+      form.querySelectorAll("[data-cli-only]").forEach((el) => {
+        el.hidden = !isCli;
+      });
+      if (form.elements.base_url) {
+        form.elements.base_url.required = !isCli;
+        if (resetDefaults) form.elements.base_url.value = option.dataset.base || "";
+      }
+      if (form.elements.api_key) {
+        form.elements.api_key.required = !isCli && !isEdit;
+      }
+      if (form.elements.model) {
+        form.elements.model.required = !isCli;
+        form.elements.model.placeholder = isCli ? "留空使用本机 CLI 默认模型" : "填写账户中已开通的模型名称";
+        if (resetDefaults) form.elements.model.value = option.dataset.model || "";
+      }
+      if (form.elements.cli_path && option.dataset.cliPath) {
+        form.elements.cli_path.placeholder = `自动探测：${option.dataset.cliPath}`;
+      }
+    };
+    syncTransport(false);
+    select.addEventListener("change", () => syncTransport(true));
   });
   document.querySelectorAll("form[method='post']").forEach((form) => {
     form.addEventListener("submit", (event) => {

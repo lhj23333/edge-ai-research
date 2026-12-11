@@ -3,14 +3,14 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 
 from . import continuity, db, station
-from .config import EffectiveRoute, ResearchSettings, fingerprint, get_profile, research_routes, routes_fingerprint, settings
+from .config import CLI_PRESETS, EffectiveRoute, ResearchSettings, fingerprint, get_profile, research_routes, routes_fingerprint, settings
 from .industry import selection
 from .research_models import PROMPT_VERSION
 from .providers import ResearchError
 
 
 TASK_KINDS = {"interactive", "onboard", "question", "revise", "followup", "event_research"}
-TOOL_PROVIDERS = {"deepseek", "qwen", "zhipu", "moonshot", "compatible"}
+TOOL_PROVIDERS = {"deepseek", "qwen", "zhipu", "moonshot", "compatible", *CLI_PRESETS.keys()}
 SEARCH_PROVIDERS = TOOL_PROVIDERS - {"compatible"}
 CONTEXT_POLICY_VERSION = 1
 GAP_CONTINUATION_REQUIRED = """

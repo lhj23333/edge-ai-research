@@ -46,7 +46,7 @@ async def test_connection(task):
     if fingerprint(profile) != signature:
         raise ResearchError("排队期间模型配置发生变化，请重新创建任务")
     gateway = Gateway(profile, task["id"])
-    gateway.checkpoint("正在连接云端服务")
+    gateway.checkpoint("正在调用本机 CLI 服务" if profile.transport == "cli" else "正在连接云端服务")
     mode = task["kind"]
     sources = []
     if mode == "test_chat":

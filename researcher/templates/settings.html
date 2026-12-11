@@ -2,17 +2,26 @@
 {% from 'macros.html' import token with context %}
 {% from 'ui.html' import icon, page_header, bar, empty %}
 {% macro profile_fields(profile=None) %}
+{% set is_cli = profile and profile.transport == 'cli' %}
 {% if profile %}<input type="hidden" name="id" value="{{ profile.id }}">{% endif %}
 <div class="field-row">
-  <label>配置名称<input name="name" value="{{ profile.name if profile else '' }}" required maxlength="80" placeholder="例如：我的研究模型"></label>
-  <label>服务商<select name="provider" data-provider-select>{% for key,preset in presets.items() %}<option value="{{ key }}" data-base="{{ preset.base_url }}" data-model="{{ preset.model }}" {{ 'selected' if profile and profile.provider==key else '' }}>{{ preset.name }}</option>{% endfor %}</select></label>
+  <label>配置名称<input name="name" value="{{ profile.name if profile else '' }}" required maxlength="80" placeholder="例如：我的研究模型或 Codex CLI"></label>
+  <label>服务商<select name="provider" data-provider-select>
+    <optgroup label="API 服务商">
+      {% for key,preset in api_presets.items() %}<option value="{{ key }}" data-transport="api" data-base="{{ preset.base_url }}" data-model="{{ preset.model }}" {{ 'selected' if profile and profile.provider==key else '' }}>{{ preset.name }}</option>{% endfor %}
+    </optgroup>
+    <optgroup label="本机 CLI Agent（使用本机已登录账户）">
+      {% for key,preset in cli_presets.items() %}{% set info = (cli_status|default({})).get(key, {}) %}<option value="{{ key }}" data-transport="cli" data-base="" data-model="{{ preset.model }}" data-cli-path="{{ info.get('path', '') }}" {{ 'selected' if profile and profile.provider==key else '' }}>{{ preset.name }}{% if info.get('available') %}（已检测 {{ info.get('version') or '可用' }}）{% endif %}</option>{% endfor %}
+    </optgroup>
+  </select></label>
 </div>
-<label>API 基础地址<input class="mono" type="url" name="base_url" value="{{ profile.base_url if profile else presets.qwen.base_url }}" required maxlength="500" placeholder="https://…"></label>
-<label>模型或推理接入点名称<input class="mono" name="model" value="{{ profile.model if profile else presets.qwen.model }}" required maxlength="120" placeholder="填写账户中已开通的模型名称"></label>
-<label>模型层级<select name="tier">{% for key,label in model_tiers.items() %}<option value="{{ key }}" {{ 'selected' if key == (profile.tier if profile else 'primary') }}>{{ label }}</option>{% endfor %}</select></label>
+<label data-api-only {{ 'hidden' if is_cli else '' }}>API 基础地址<input class="mono" type="url" name="base_url" value="{{ profile.base_url if profile and profile.base_url else ('' if is_cli else presets.qwen.base_url) }}" {{ '' if is_cli else 'required' }} maxlength="500" placeholder="https://…"></label>
+<label data-cli-only {{ '' if is_cli else 'hidden' }}>CLI 可执行文件路径（可选，留空自动探测）<input class="mono" name="cli_path" value="{{ profile.cli_path if profile else '' }}" maxlength="500" placeholder="留空自动从本机 PATH / ~/.local/bin / nvm 探测"><small>默认使用本机该 CLI 当前已登录的账户；启用后全部 6 个研究槽位统一走该 CLI。</small></label>
+<label>模型或推理接入点名称<input class="mono" name="model" value="{{ profile.model if profile else presets.qwen.model }}" {{ '' if is_cli else 'required' }} maxlength="120" placeholder="{{ '留空使用本机 CLI 默认模型' if is_cli else '填写账户中已开通的模型名称' }}"></label>
+<label data-api-only {{ 'hidden' if is_cli else '' }}>模型层级<select name="tier">{% for key,label in model_tiers.items() %}<option value="{{ key }}" {{ 'selected' if key == (profile.tier if profile else 'primary') }}>{{ label }}</option>{% endfor %}</select></label>
 <label>连接测试的默认思考强度<select name="reasoning_effort">{% for value,label in [('low','低（默认）'),('high','高'),('max','最高'),('disabled','关闭思考'),('default','服务商默认')] %}<option value="{{ value }}" {{ 'selected' if (profile.reasoning_effort if profile else 'low')==value else '' }}>{{ label }}</option>{% endfor %}</select><small>可在步骤路由中指定各步骤的思考强度。</small></label>
-<label>API 密钥{% if profile %}<small>留空保留已有密钥</small>{% endif %}<input type="password" name="api_key" autocomplete="new-password" maxlength="2000" {{ 'required' if not profile else '' }} placeholder="仅保存在本机服务端"></label>
-<details><summary>token 费用估算（可选）</summary><p class="muted">以人民币填写输入、输出和搜索单价。联网生成同时计入两类费用。</p><div class="field-row"><label>输入单价 / 百万 token<input name="input_price" type="number" step="any" min="0" value="{{ profile.input_price if profile and profile.input_price is not none else '' }}"></label><label>输出单价 / 百万 token<input name="output_price" type="number" step="any" min="0" value="{{ profile.output_price if profile and profile.output_price is not none else '' }}"></label></div><label>搜索单价 / 次<input name="search_price" type="number" step="any" min="0" value="{{ profile.search_price if profile and profile.search_price is not none else '' }}"></label><label>价格来源及确认日期<input name="price_note" maxlength="300" value="{{ profile.price_note if profile else '' }}" placeholder="服务商价格页链接、确认日期"></label></details>
+<label data-api-only {{ 'hidden' if is_cli else '' }}>API 密钥{% if profile and not is_cli %}<small>留空保留已有密钥</small>{% endif %}<input type="password" name="api_key" autocomplete="new-password" maxlength="2000" {{ 'required' if (not profile and not is_cli) else '' }} placeholder="仅保存在本机服务端"></label>
+<details><summary>token 费用估算（可选）</summary><p class="muted">以人民币填写输入、输出和搜索单价。CLI 订阅配置留空默认按 0 计费，不触发费用红线阻断。</p><div class="field-row"><label>输入单价 / 百万 token<input name="input_price" type="number" step="any" min="0" value="{{ profile.input_price if profile and profile.input_price is not none else '' }}"></label><label>输出单价 / 百万 token<input name="output_price" type="number" step="any" min="0" value="{{ profile.output_price if profile and profile.output_price is not none else '' }}"></label></div><label>搜索单价 / 次<input name="search_price" type="number" step="any" min="0" value="{{ profile.search_price if profile and profile.search_price is not none else '' }}"></label><label>价格来源及确认日期<input name="price_note" maxlength="300" value="{{ profile.price_note if profile else '' }}" placeholder="服务商价格页链接、确认日期"></label></details>
 <div class="form-actions"><button type="submit" class="button primary">{{ icon('check') }}保存模型配置</button></div>
 {% endmacro %}
 {% block content %}
@@ -38,9 +47,13 @@
         {% for profile in config.profiles %}
         <article class="profile-card {{ 'is-active' if config.active_profile==profile.id else '' }}">
           <div class="profile-head">
-            <div><h3>{{ profile.name }}</h3><span class="mono muted">{{ presets[profile.provider].name }} · {{ profile.model }}</span></div>
-            {% if config.active_profile==profile.id %}<span class="badge dot tone-success">当前使用</span>{% else %}<form action="/settings/active" method="post">{{ token() }}<input type="hidden" name="profile_id" value="{{ profile.id }}"><button class="button small" type="submit">设为当前模型</button></form>{% endif %}
+            <div><h3>{{ profile.name }}</h3><span class="mono muted">{{ presets[profile.provider].name }} · {{ profile.model or ('CLI 默认模型' if profile.transport == 'cli' else '') }}</span>{% if profile.transport == 'cli' %} <span class="badge">CLI</span>{% endif %}</div>
+            {% if config.active_profile==profile.id %}<span class="badge dot tone-success">{{ '当前使用（单 CLI 统一 6 槽位）' if profile.transport == 'cli' else '当前使用' }}</span>{% else %}<form action="/settings/active" method="post">{{ token() }}<input type="hidden" name="profile_id" value="{{ profile.id }}"><button class="button small" type="submit">设为当前模型</button></form>{% endif %}
           </div>
+          {% if profile.transport == 'cli' %}
+          {% set cli_info = (cli_status|default({})).get(profile.provider, {}) %}
+          <p class="muted">本机命令：<span class="mono">{{ profile.cli_path or cli_info.get('path') or '未检测到可执行文件' }}</span>{% if cli_info.get('version') %} · {{ cli_info.get('version') }}{% endif %}</p>
+          {% endif %}
           <div class="verification-row">
             <span class="verification tone-{{ 'success' if profile.chat_verified else 'neutral' }}">{{ icon('check-circle' if profile.chat_verified else 'clock') }}{{ '连接已验证' if profile.chat_verified else '连接尚未验证' }}</span>
             <span class="verification tone-{{ 'success' if profile.search_verified else 'neutral' }}">{{ icon('check-circle' if profile.search_verified else 'clock') }}{{ '联网已验证' if profile.search_verified else '联网尚未验证' }}</span>
@@ -97,13 +110,21 @@
       </form>
       <form action="/settings" method="post" class="stack-form section-space">{{ token() }}<input type="hidden" name="section" value="routes">
         <h3>模型槽位覆盖</h3>
+        {% if active_cli %}
+        <p class="field-help">当前已启用单 CLI 统一驱动模式（<strong>{{ active_cli.name }}</strong> · {{ presets[active_cli.provider].name }}），全部 6 个槽位统一通过该 CLI 入口执行。各槽位的思考强度与输出上限仍可分别调整；切回 API 模型后将恢复多模型分层与槽位覆盖。</p>
+        {% endif %}
         <input type="hidden" name="override_switches" value="yes">
         {% set efforts=[('disabled','关闭'),('low','低'),('high','高'),('max','最高'),('default','服务商默认')] %}
         {% for route in routes %}<div class="form-section">
           <label class="check-row"><input type="checkbox" name="{{ route.step }}_enabled" value="yes" {{ 'checked' if route['values'].get('enabled', route['values']|length > 0) }}>
             覆盖{{ step_labels[route.step] }}（{{ route.step }}）</label>
           <div class="field-row">
-            <label>模型配置<select name="{{ route.step }}_profile_id"><option value="">档位默认（{{ route.tier }}）</option>{% for profile in config.profiles %}<option value="{{ profile.id }}" {{ 'selected' if route['values'].get('profile_id')==profile.id }}>{{ profile.name }} · {{ profile.model }}</option>{% endfor %}</select></label>
+            {% if active_cli %}
+            <input type="hidden" name="{{ route.step }}_profile_id" value="{{ route['values'].get('profile_id') or '' }}">
+            <label>模型配置<select disabled><option selected>单 CLI 统一：{{ active_cli.name }} · {{ active_cli.model or 'CLI 默认模型' }}</option></select></label>
+            {% else %}
+            <label>模型配置<select name="{{ route.step }}_profile_id"><option value="">档位默认（{{ route.tier }}）</option>{% for profile in config.profiles %}<option value="{{ profile.id }}" {{ 'selected' if route['values'].get('profile_id')==profile.id }}>{{ profile.name }} · {{ profile.model or 'CLI 默认模型' }}</option>{% endfor %}</select></label>
+            {% endif %}
             <label>思考强度<select name="{{ route.step }}_reasoning_effort"><option value="">步骤默认（{{ dict(efforts)[route.effort] }}）</option>{% for key,label in efforts %}<option value="{{ key }}" {{ 'selected' if route['values'].get('reasoning_effort')==key }}>{{ label }}</option>{% endfor %}</select></label>
             <label>输出 token 上限<input name="{{ route.step }}_output_tokens" type="number" min="128" max="32768" value="{{ route['values'].get('output_tokens','') }}" placeholder="{{ route.tokens }}"></label>
           </div>

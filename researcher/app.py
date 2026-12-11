@@ -21,7 +21,8 @@ from sse_starlette.sse import EventSourceResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import __version__, db, research
-from .config import COST_PROFILES, MODEL_STEPS, MODEL_TIERS, PRESETS, STEP_LABELS, CostSettings, Limits, Profile, config_lock, describe_routes, get_profile, model_routes, save_profile, settings, write_json
+from .cli_providers import CliUnavailableError, detect_all_clis, resolve_cli_binary
+from .config import API_PRESETS, CLI_PRESETS, COST_PROFILES, MODEL_STEPS, MODEL_TIERS, PRESETS, STEP_LABELS, CostSettings, Limits, Profile, active_cli_profile, config_lock, describe_routes, get_profile, is_cli_provider, model_routes, save_profile, settings, write_json
 from .service import KINDS, STATES, enqueue_test, save_artifact, task_documents, usage_summary
 from .scheduler import next_topic_run, pause_topic_schedule
 from .web_ids import RecordId, parse_record_id
@@ -139,7 +140,7 @@ templates.env.filters["markdown"] = render_markdown
 templates.env.filters["localtime"] = local_time
 templates.env.filters["tone"] = lambda value: TONES.get(value, "neutral")
 templates.env.filters["kind_key"] = lambda value: KIND_KEYS.get(value, "other")
-templates.env.globals.update(states=STATES, kinds=KINDS, presets=PRESETS, asset_version=asset_version())
+templates.env.globals.update(states=STATES, kinds=KINDS, presets=PRESETS, api_presets=API_PRESETS, cli_presets=CLI_PRESETS, asset_version=asset_version())
 
 
 @asynccontextmanager
@@ -461,22 +462,55 @@ def settings_page(request: Request):
     config = settings()
     return page(request, "settings.html", title="模型与运行设置", config=config, usage=usage_summary(),
                 cost_profiles=COST_PROFILES, model_tiers=MODEL_TIERS, step_labels=STEP_LABELS,
-                routes=list(describe_routes(config)), route_usage={row["route"]: row for row in usage_summary(by_route=True)})
+                routes=list(describe_routes(config)), route_usage={row["route"]: row for row in usage_summary(by_route=True)},
+                cli_status=detect_all_clis(), active_cli=active_cli_profile(config))
 
 
 @app.post("/settings/profiles")
 def profile_save(form=Depends(form_data)):
     try:
         profile_id = str(form.get("id") or secrets.token_hex(8))
-        profile = Profile(id=profile_id, name=text(form, "name", 80), provider=text(form, "provider", 30), base_url=text(form, "base_url", 500), model=text(form, "model", 120), tier=form.get("tier", "primary"), reasoning_effort=str(form.get("reasoning_effort", "low")), input_price=float(form["input_price"]) if form.get("input_price") else None, output_price=float(form["output_price"]) if form.get("output_price") else None, price_note=str(form.get("price_note", "")), search_price=float(form["search_price"]) if form.get("search_price") else None)
-        key = str(form.get("api_key", "")).strip()
-        if len(key) > 2000 or "\n" in key or "\r" in key:
-            raise ValueError("API 密钥格式无效")
+        provider = text(form, "provider", 30)
+        cli_mode = is_cli_provider(provider)
+        if cli_mode:
+            cli_path = str(form.get("cli_path", "")).strip()
+            if len(cli_path) > 500:
+                raise ValueError("CLI 可执行文件路径不能超过 500 个字符")
+            if cli_path:
+                resolve_cli_binary(provider, cli_path)
+            model = str(form.get("model", "")).strip()
+            if len(model) > 120:
+                raise ValueError("模型名称不能超过 120 个字符")
+            base_url = None
+            key = ""
+        else:
+            cli_path = ""
+            base_url = text(form, "base_url", 500)
+            model = text(form, "model", 120)
+            key = str(form.get("api_key", "")).strip()
+            if len(key) > 2000 or "\n" in key or "\r" in key:
+                raise ValueError("API 密钥格式无效")
+        profile = Profile(
+            id=profile_id,
+            name=text(form, "name", 80),
+            provider=provider,
+            transport="cli" if cli_mode else "api",
+            base_url=base_url,
+            model=model,
+            cli_path=cli_path,
+            tier=form.get("tier", "primary"),
+            reasoning_effort=str(form.get("reasoning_effort", "low")),
+            input_price=float(form["input_price"]) if form.get("input_price") else None,
+            output_price=float(form["output_price"]) if form.get("output_price") else None,
+            price_note=str(form.get("price_note", "")),
+            search_price=float(form["search_price"]) if form.get("search_price") else None,
+        )
         save_profile(profile, key)
-        return redirect("/settings", "模型配置已保存；修改模型、地址或密钥后需要重新测试")
+        notice = "CLI 配置已保存；修改 CLI、路径或模型后需要重新测试" if cli_mode else "模型配置已保存；修改模型、地址或密钥后需要重新测试"
+        return redirect("/settings", notice)
     except ValidationError:
-        return redirect("/settings", error="配置格式无效，请检查名称、HTTPS 地址、模型和价格设置")
-    except ValueError as error:
+        return redirect("/settings", error="配置格式无效，请检查名称、地址、CLI 路径、模型和价格设置")
+    except (ValueError, CliUnavailableError) as error:
         return redirect("/settings", error=str(error))
 
 

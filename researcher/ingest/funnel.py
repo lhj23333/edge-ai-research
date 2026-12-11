@@ -154,7 +154,7 @@ async def write_summary(item, content, topics, policy, call):
     payload = {"content": content[:DOCUMENT_CHARS], "tier": item["tier"], "event_types": policy.event_types, "topics": topics}
     route, version, _ = model_request("write", payload, Writeup)
     model = resolve_route(route)
-    namespace = "summary:" + continuity.digest([version, model.profile.provider, str(model.profile.base_url),
+    namespace = "summary:" + continuity.digest([version, model.profile.provider, str(model.profile.base_url or model.profile.cli_path or ""),
                                                   model.profile.model, model.reasoning_effort, model.output_tokens,
                                                   {key: value for key, value in payload.items() if key != "content"}])
     content_hash = continuity.text_hash(content)
