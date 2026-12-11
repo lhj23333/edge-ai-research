@@ -29,7 +29,7 @@
     <section class="panel">
       <div class="panel-head"><h2>{{ icon('bars') }}对比维度覆盖</h2><span class="coverage-score mono">{{ covered }}/{{ dimensions|length }}</span></div>
       {{ bar(covered, dimensions|length, 'success' if covered == dimensions|length else 'accent') }}
-      <ul class="coverage-list">{% for name in dimensions %}<li class="{{ 'is-covered' if name in recorded else '' }}">{{ icon('check' if name in recorded else 'x') }}<span>{{ name }}</span></li>{% endfor %}</ul>
+      <ul class="coverage-list">{% for name in dimensions %}<li class="{{ 'is-covered' if name in recorded else '' }}">{{ icon('check' if name in recorded else 'x') }}<span>{{ name }}</span>{% if name not in recorded %} <a class="text-link" href="/questions?target_kind=entity&target_id={{ item.id }}&field={{ name|urlencode }}">补研</a>{% endif %}</li>{% endfor %}</ul>
       <p class="field-help">缺失的维度可通过定向研究补充；测试条件缺失时，产品对比不提供性能与功耗排名。</p>
       {% if aliases %}<p class="meta">型号别名：{{ aliases|map(attribute='name')|join('、') }}</p>{% endif %}
     </section>
@@ -56,8 +56,59 @@
         </article>
         {% endfor %}
       </div>
-      {% else %}<p class="muted">目前还没有带来源的业务或产品字段。查看下方行业事件了解现有进展。</p>{% endif %}
+      {% else %}<p class="muted">目前还没有带来源的业务或产品字段。可点击右侧「提出具体研究问题」定向补充。</p>{% endif %}
     </section>
+
+    {% if sdk_releases %}
+    <section class="panel">
+      <div class="panel-head"><h2>{{ icon('layers') }}SDK 版本与算子适配记录</h2><span class="panel-note mono">{{ sdk_releases|length }} 项</span></div>
+      <div class="list">
+        {% for rel in sdk_releases %}
+        <article class="list-item">
+          <strong>{{ rel.software_name }} · {{ rel.version }}{% if rel.released_at %} <span class="mono muted">({{ rel.released_at[:10] }})</span>{% endif %}</strong>
+          {% if rel.target_chips %}<small>适用芯片：{{ rel.target_chips }}</small>{% endif %}
+          {% if rel.compiler_runtime %}<small>编译器/运行时：{{ rel.compiler_runtime }}</small>{% endif %}
+          {% if rel.operator_changes %}<small>算子与修复：{{ rel.operator_changes }}</small>{% endif %}
+          {% if rel.quantization_support %}<small>量化支持：{{ rel.quantization_support }}</small>{% endif %}
+          {% if rel.model_coverage %}<small>模型覆盖：{{ rel.model_coverage }}</small>{% endif %}
+          {% if rel.performance_notes %}<small>性能说明：{{ rel.performance_notes }}</small>{% endif %}
+          {% if rel.url %}<small><a href="{{ rel.url }}" target="_blank" rel="noopener noreferrer">{{ rel.document_title or '原文来源' }}{{ icon('external') }}</a></small>{% endif %}
+        </article>
+        {% endfor %}
+      </div>
+    </section>
+    {% endif %}
+
+    {% if adoption_cases %}
+    <section class="panel">
+      <div class="panel-head"><h2>{{ icon('target') }}下游生态与客户采用案例</h2><span class="panel-note mono">{{ adoption_cases|length }} 项</span></div>
+      <div class="list">
+        {% for case in adoption_cases %}
+        <article class="list-item">
+          <strong>{{ case.partner_name }}{% if case.partner_role %}（{{ case.partner_role }}）{% endif %} · {{ case.scenario }}</strong>
+          <div class="meta"><span class="badge tone-accent">{{ case.stage }}</span><span class="badge">{{ case.evidence_grade }}</span>{% if case.product_name %}<span>{{ case.product_name }}</span>{% endif %}</div>
+          <p>{{ case.summary }}</p>
+          {% if case.evaluation_criteria %}<small>客户选型与验收条件：{{ case.evaluation_criteria }}</small>{% endif %}
+          {% if case.url %}<small><a href="{{ case.url }}" target="_blank" rel="noopener noreferrer">{{ case.document_title or '原文来源' }}{{ icon('external') }}</a></small>{% endif %}
+        </article>
+        {% endfor %}
+      </div>
+    </section>
+    {% endif %}
+
+    {% if knowledge_items %}
+    <section class="panel">
+      <div class="panel-head"><h2>{{ icon('database') }}已核验关联知识</h2><span class="panel-note mono">{{ knowledge_items|length }} 条</span></div>
+      <div class="list">
+        {% for k in knowledge_items %}
+        <article class="list-item">
+          <strong>{{ k.body }}</strong>
+          <small><span class="badge">{{ k.kind }}</span> · {{ k.status }} · <span class="mono">{{ k.updated_at|localtime }}</span></small>
+        </article>
+        {% endfor %}
+      </div>
+    </section>
+    {% endif %}
 
     <section class="panel">
       <div class="panel-head"><h2>{{ icon('pulse') }}相关事件</h2><span class="panel-note mono">{{ events|length }} 项</span></div>
@@ -69,13 +120,20 @@
   </div>
 
   <aside class="stack">
-    {% if merge_targets %}<details class="panel"><summary>归并重复产品</summary>
+    {% if merge_targets %}<details class="panel"><summary>归并重复对象（同类别）</summary>
       <form class="stack-form section-space" action="/entities/{{ item.id }}/merge" method="post">{{ token() }}
-        <label>保留的产品<select name="target_id" required><option value="">请选择同一型号的产品档案</option>{% for target in merge_targets %}<option value="{{ target.id }}">{{ target.name }}</option>{% endfor %}</select></label>
-        <p class="field-help">当前名称会作为别名，相关事件、属性和证据会归入所选档案。</p>
-        <button type="submit" class="button">归并到所选产品</button>
+        <label>保留的目标档案<select name="target_id" required><option value="">请选择要并入的{{ item.kind }}档案</option>{% for target in merge_targets %}<option value="{{ target.id }}">{{ target.name }}{% if target.preview %}（将迁入 {{ target.preview.fields }} 字段 / {{ target.preview.relations }} 关系 / {{ target.preview.events }} 事件 / {{ target.preview.knowledge }} 知识）{% endif %}</option>{% endfor %}</select></label>
+        <p class="field-help">当前名称会作为别名保留，所有字段、关系、SDK 版本、案例、事件与证据都会合并到目标档案。</p>
+        <button type="submit" class="button">归并到所选档案</button>
       </form>
     </details>{% endif %}
+    <details class="panel"><summary>调整对象类别</summary>
+      <form class="stack-form section-space" action="/entities/{{ item.id }}/reclassify" method="post">{{ token() }}
+        <label>对象类别<select name="kind">{% for k in entity_kinds %}<option value="{{ k }}" {{ 'selected' if k == item.kind else '' }}>{{ k }}</option>{% endfor %}</select></label>
+        <p class="field-help">例如把误标为「产品」的 SDK 或运行时（如 AXCL、ax-llm）更正为「软件生态」。</p>
+        <button type="submit" class="button">保存类别</button>
+      </form>
+    </details>
     {% if official_sources %}<section class="panel"><div class="panel-head"><h2>{{ icon('link') }}T1 官方信源</h2></div><div class="list">{% for source in official_sources %}<a class="list-item" href="{{ source.url or ('/admin/sources?edit=' ~ source.id) }}"><strong>{{ source.name }}</strong><small>{{ '已启用采集' if source.enabled else '暂未启用' }}</small></a>{% endfor %}</div></section>{% endif %}
     <section class="panel">
       <div class="panel-head"><h2>{{ icon('link') }}关联关系</h2></div>

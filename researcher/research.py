@@ -3,28 +3,56 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 
 from . import continuity, db, station
-from .config import EffectiveRoute, ResearchSettings, fingerprint, get_profile, legacy_research_parameters, research_routes, routes_fingerprint, settings
+from .config import EffectiveRoute, ResearchSettings, fingerprint, get_profile, research_routes, routes_fingerprint, settings
 from .industry import selection
 from .research_models import PROMPT_VERSION
 from .providers import ResearchError
 
 
 TASK_KINDS = {"interactive", "onboard", "question", "revise", "followup", "event_research"}
-TOOL_PROVIDERS = {"deepseek", "zhipu", "moonshot", "compatible"}
+TOOL_PROVIDERS = {"deepseek", "qwen", "zhipu", "moonshot", "compatible"}
 SEARCH_PROVIDERS = TOOL_PROVIDERS - {"compatible"}
 CONTEXT_POLICY_VERSION = 1
+GAP_CONTINUATION_REQUIRED = """
+    EXISTS (SELECT 1 FROM tasks t WHERE t.id=g.task_id AND (
+        (t.status IN ('running','interrupted') AND EXISTS (
+            SELECT 1 FROM usage u WHERE u.task_id=t.id AND u.status!='network_error'
+        )) OR (t.status IN ('failed','cancelled','interrupted') AND EXISTS (
+            SELECT 1 FROM research_operations o WHERE o.task_id=t.id AND o.status='unknown'
+        ))
+    ))
+"""
 
 
-def enqueue(kind, job=None, schedule_key=None, session_id=None, automatic=False, *, connection=None, brief_id=None):
-    if kind not in TASK_KINDS:
-        raise ValueError("研究任务类型无效")
-    config = settings()
+def task_request_limit(kind, automatic, config):
+    limits = ResearchSettings(**config["research"])
+    if automatic and kind == "event_research":
+        return limits.followup_requests
+    if kind in {"interactive", "event_research"}:
+        return limits.question_requests
+    return getattr(limits, kind + "_requests")
+
+
+def serialized_routes(routes):
+    return [{"step": route.step, "id": route.profile.id, "effort": route.reasoning_effort, "tokens": route.output_tokens} for route in routes]
+
+
+def verified_routes(config=None):
+    config = config if config is not None else settings()
     plan, review, write = research_routes(config)
     for route in (plan, review, write):
         if not route.profile.chat_verified:
             raise ValueError("请先完成深度研究步骤所绑定模型的连接测试")
         if route.step != "deep_write" and route.profile.provider not in TOOL_PROVIDERS:
             raise ValueError("深度研究步骤需要支持原生工具调用的服务商")
+    return plan, review, write
+
+
+def enqueue(kind, job=None, schedule_key=None, session_id=None, automatic=False, *, connection=None, brief_id=None):
+    if kind not in TASK_KINDS:
+        raise ValueError("研究任务类型无效")
+    config = settings()
+    plan, review, write = verified_routes(config)
     signature = fingerprint(plan.profile)
     job = dict(job or {})
     scope = job.get("scope") or station.station_scope()
@@ -41,10 +69,8 @@ def enqueue(kind, job=None, schedule_key=None, session_id=None, automatic=False,
         raise ValueError("请填写具体的研究目标")
     job.update(main_question=goal, prompt_version=PROMPT_VERSION, context_policy_version=CONTEXT_POLICY_VERSION,
                cost_profile=config["cost_profile"], routes_fingerprint=routes_fingerprint((plan, review, write)),
-               routes=[{"step": route.step, "id": route.profile.id, "effort": route.reasoning_effort,
-                        "tokens": route.output_tokens} for route in (plan, review, write)])
-    limits = ResearchSettings(**config["research"])
-    limit = limits.followup_requests if automatic and kind == "event_research" else limits.question_requests if kind in {"interactive", "event_research"} else getattr(limits, kind + "_requests")
+               routes=serialized_routes((plan, review, write)))
+    limit = task_request_limit(kind, automatic, config)
     profile = plan.profile
     with (db.transaction() if connection is None else nullcontext(connection)) as connection:
         if kind == "event_research" and not session_id:
@@ -96,19 +122,27 @@ def enqueue_gap(gap, connection, *, automatic=False):
     identifier = enqueue("followup", job, automatic=automatic, connection=connection,
                          schedule_key=f"gap:{gap['id']}:{gap['attempts']}" if automatic else None)
     connection.execute("UPDATE research_gaps SET task_id=?,status='running',attempts=attempts+1,updated_at=? WHERE id=?",
-                       (identifier, db.now(), gap["id"]))
+                       (identifier, db.now(timespec="microseconds"), gap["id"]))
     return identifier
 
 
 def retry(task_id):
     task = db.one("SELECT * FROM tasks WHERE id=?", (task_id,))
-    if not task or not task["session_id"] or task["kind"] not in TASK_KINDS or task["status"] not in {"failed", "interrupted", "cancelled"}:
+    if not task or not task["session_id"] or task["kind"] not in TASK_KINDS or task["status"] not in {"failed", "interrupted", "cancelled", "partial"}:
         raise ValueError("该任务当前不能继续处理")
     if db.one("SELECT task_id FROM topic_retry_quotas WHERE task_id=? AND (status='expired' OR auto_released_at<=?)", (task_id, db.now())):
         raise ValueError("本次定时研究已超时，请从专题页发起手动研究")
-    check_routes(task)
-    if db.one("SELECT count(*) AS n FROM usage WHERE task_id=?", (task_id,))["n"] >= (task["request_limit"] or settings()["limits"]["task_requests"]):
+    config = settings()
+    plan, review, write = verified_routes(config)
+    effective_limit = max(task["request_limit"] or 0, task_request_limit(task["kind"], bool(task["automatic"]), config))
+    if db.one("SELECT count(*) AS n FROM usage WHERE task_id=? AND status NOT IN ('network_error','retry')", (task_id,))["n"] >= effective_limit:
         raise ValueError("本任务的请求额度已经用尽")
+    job = station.decode(task["job_json"])
+    job.update(
+        cost_profile=config["cost_profile"],
+        routes_fingerprint=routes_fingerprint((plan, review, write)),
+        routes=serialized_routes((plan, review, write)),
+    )
     with db.transaction() as connection:
         active = connection.execute("SELECT id FROM tasks WHERE status IN ('queued','running') AND (session_id=? OR topic_id=?) LIMIT 1", (task["session_id"], task["topic_id"])).fetchone()
         if active:
@@ -117,14 +151,22 @@ def retry(task_id):
             if any(marker in operation["operation_key"] for marker in (":truncated:", ":invalid:")):
                 continue
             response = station.decode(operation["outputs_json"])
-            truncated = bool(response.get("choices") and response["choices"][0].get("finish_reason") == "length")
+            output = response.get("output")
+            choices = (output if isinstance(output, dict) else response).get("choices")
+            truncated = bool(choices and choices[0].get("finish_reason") == "length")
             if truncated or operation["status"] in {"invalid", "truncated"}:
                 status = "truncated" if truncated or operation["status"] == "truncated" else "invalid"
                 connection.execute("INSERT OR IGNORE INTO research_operations(task_id,operation_key,kind,status,inputs_json,outputs_json,error,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)", (task_id, operation["operation_key"] + f":{status}:" + str(operation["id"]), operation["kind"], status, operation["inputs_json"], operation["outputs_json"], operation["error"], operation["created_at"], db.now()))
                 connection.execute("UPDATE research_operations SET status='retry_authorized',updated_at=? WHERE id=?", (db.now(), operation["id"]))
-        connection.execute("UPDATE research_operations SET status='retry_authorized',updated_at=? WHERE task_id=? AND status IN ('running','unknown','truncated') AND operation_key NOT LIKE '%:truncated:%'", (db.now(), task_id))
+        connection.execute("UPDATE research_operations SET status='retry_authorized',updated_at=? WHERE task_id=? AND status IN ('running','unknown','truncated','failed','blocked') AND operation_key NOT LIKE '%:truncated:%' AND operation_key NOT LIKE '%:invalid:%'", (db.now(), task_id))
         connection.execute("UPDATE research_cache SET status='retry_authorized',updated_at=? WHERE task_id=? AND status IN ('running','unknown','failed')", (db.now(), task_id))
-        connection.execute("UPDATE tasks SET status='queued',cancel_requested=0,error='',finished_at=NULL,progress='等待继续处理已保存资料' WHERE id=?", (task_id,))
+        connection.execute(
+            "UPDATE tasks SET status='queued',cancel_requested=0,error='',started_at=NULL,finished_at=NULL,progress='等待继续处理已保存资料',"
+            "profile_id=?,profile_fingerprint=?,provider=?,model=?,job_json=?,request_limit=? WHERE id=?",
+            (plan.profile.id, fingerprint(plan.profile), plan.profile.provider, plan.profile.model, station.encode(job), effective_limit, task_id),
+        )
+        if task["kind"] == "followup":
+            connection.execute("UPDATE research_gaps SET status='running' WHERE task_id=? AND status IN ('open','deferred')", (task_id,))
         connection.execute("UPDATE topic_retry_quotas SET status='active' WHERE task_id=? AND status='finished'", (task_id,))
         connection.execute("UPDATE research_sessions SET status='running',updated_at=? WHERE id=?", (db.now(), task["session_id"]))
     return task_id
@@ -136,42 +178,40 @@ def save_gap(gap, task, evidence_ids):
         if not existing:
             raise ResearchError("后续问题引用了不存在或对象不同的既有问题")
         combined = list(dict.fromkeys(station.decode(existing["evidence_json"]) + evidence_ids))
-        db.execute("UPDATE research_gaps SET evidence_json=?,updated_at=? WHERE id=?", (station.encode(combined), db.now(), existing["id"]))
+        db.execute("UPDATE research_gaps SET evidence_json=?,updated_at=? WHERE id=?",
+                   (station.encode(combined), db.now(timespec="microseconds"), existing["id"]))
         return existing["id"]
     identity = hashlib.sha256(station.encode([station.normalized(gap.question), gap.target_kind, gap.target_id]).encode()).hexdigest()
     with db.transaction() as connection:
         previous = connection.execute("SELECT evidence_json FROM research_gaps WHERE identity_key=?", (identity,)).fetchone()
         combined = list(dict.fromkeys((station.decode(previous[0]) if previous else []) + evidence_ids))
-        connection.execute("INSERT INTO research_gaps(identity_key,question,reason,completion,priority,target_kind,target_id,origin_task_id,evidence_json,next_check_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(identity_key) DO UPDATE SET reason=excluded.reason,priority=max(priority,excluded.priority),evidence_json=excluded.evidence_json,updated_at=excluded.updated_at", (identity, gap.question, gap.reason, gap.completion, gap.priority, gap.target_kind, gap.target_id, task["id"], station.encode(combined), db.now(), db.now(), db.now()))
+        timestamp = db.now()
+        connection.execute("INSERT INTO research_gaps(identity_key,question,reason,completion,priority,target_kind,target_id,origin_task_id,evidence_json,next_check_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(identity_key) DO UPDATE SET reason=excluded.reason,priority=max(priority,excluded.priority),evidence_json=excluded.evidence_json,updated_at=excluded.updated_at",
+                           (identity, gap.question, gap.reason, gap.completion, gap.priority, gap.target_kind, gap.target_id,
+                            task["id"], station.encode(combined), timestamp, timestamp, db.now(timespec="microseconds")))
         return connection.execute("SELECT id FROM research_gaps WHERE identity_key=?", (identity,)).fetchone()[0]
 
 
 def check_routes(task, config=None):
     job = station.decode(task["job_json"])
     config = config if config is not None else settings()
-    if job.get("routes") and "routes_fingerprint" in job:
-        routes = tuple(EffectiveRoute(row["step"], get_profile(row["id"], config), row["effort"], row["tokens"]) for row in job["routes"])
-    else:
-        parameters = legacy_research_parameters(config)
-        legacy = "routes_fingerprint" not in job
+    if job.get("routes"):
         routes = []
-        for step, prefix in (("deep_plan", "planning"), ("deep_review", "review"), ("deep_plan", "synthesis")):
-            override = {} if legacy else config["model_routes"][step]
-            profile = get_profile(override.get("profile_id") or (task["profile_id"] if legacy else None), config)
-            routes.append(EffectiveRoute(step, profile, override.get("reasoning_effort", parameters[prefix + "_effort"]),
-                                         override.get("output_tokens", parameters[prefix + "_output_tokens"])))
-    if fingerprint(routes[0].profile) != task["profile_fingerprint"]:
-        raise ValueError("研究规划使用的模型配置已经变更，请创建新任务")
-    if "routes_fingerprint" in job and routes_fingerprint(routes) != job["routes_fingerprint"]:
-        raise ValueError("研究步骤的模型、思考强度或输出上限已变更，请创建新任务")
-    return routes
+        for row in job["routes"]:
+            try:
+                profile = get_profile(row["id"], config)
+                routes.append(EffectiveRoute(row["step"], profile, row["effort"], row["tokens"]))
+            except ValueError:
+                return verified_routes(config)
+        return tuple(routes)
+    return verified_routes(config)
 
 
 def event_schedule_key(connection, event_id):
     return f"event-research:{event_id}:{continuity.evidence_hash(connection, 'event', event_id)}"
 
 
-def enqueue_event(event_id, *, automatic=False, schedule_key=None):
+def enqueue_event(event_id, *, automatic=False, schedule_key=None, connection=None):
     event = db.one("SELECT id,title FROM events WHERE id=? AND state='active' AND canonical_event_id IS NULL", (event_id,))
     if not event:
         raise ValueError("事件不存在或已归档")
@@ -184,9 +224,30 @@ def enqueue_event(event_id, *, automatic=False, schedule_key=None):
            "main_question": f"核验事件《{event['title']}》，说明已经确认的进展、适用条件和仍缺少的依据。",
            "completion": "把关键说法关联到一手原文及其他可用资料，区分厂商陈述、独立证据、分析判断和待核实信息。"}
     if automatic and schedule_key is None:
-        with db.open_database() as connection:
-            schedule_key = event_schedule_key(connection, event_id)
-    return enqueue("event_research", job, schedule_key=schedule_key, automatic=automatic)
+        with (db.open_database() if connection is None else nullcontext(connection)) as key_connection:
+            schedule_key = event_schedule_key(key_connection, event_id)
+    return enqueue("event_research", job, schedule_key=schedule_key, automatic=automatic, connection=connection)
+
+
+def pause_gap(gap, connection, timestamp):
+    connection.execute("UPDATE research_gaps SET status='paused',automatic_allowed=0,updated_at=? WHERE id=?",
+                       (db.now(timespec="microseconds"), gap["id"]))
+    task = connection.execute("UPDATE tasks SET cancel_requested=1,"
+                              "status=CASE WHEN status='queued' THEN 'cancelled' ELSE status END,"
+                              "finished_at=CASE WHEN status='queued' THEN ? ELSE finished_at END,"
+                              "progress=CASE WHEN status='queued' THEN '已暂停' ELSE progress END "
+                              "WHERE id=? AND status IN ('queued','running') RETURNING status,session_id",
+                              (timestamp, gap["task_id"])).fetchone()
+    if task and task["status"] == "cancelled":
+        connection.execute("UPDATE research_sessions SET status='cancelled',updated_at=? WHERE id=?",
+                           (timestamp, task["session_id"]))
+
+
+def reopen_interrupted_gap(task, connection):
+    gap_id = station.decode(task["job_json"]).get("gap_id")
+    if gap_id:
+        connection.execute("UPDATE research_gaps SET status='open' WHERE id=? AND task_id=? AND status NOT IN ('paused','resolved')",
+                           (gap_id, task["id"]))
 
 
 def finish_gap(task, complete):
@@ -194,7 +255,8 @@ def finish_gap(task, complete):
     if job.get("gap_id"):
         next_check = datetime.now(timezone.utc) + timedelta(days=7 if not complete else 365)
         db.execute("UPDATE research_gaps SET status=?,next_check_at=?,updated_at=? WHERE id=? AND task_id=? AND status!='paused'",
-                   ("resolved" if complete else "deferred", next_check.isoformat(timespec="seconds"), db.now(), job["gap_id"], task["id"]))
+                   ("resolved" if complete else "deferred", next_check.isoformat(timespec="seconds"),
+                    db.now(timespec="microseconds"), job["gap_id"], task["id"]))
 
 
 def feedback(session_id, task_id, kind, body="", item_id=None):
@@ -241,5 +303,6 @@ def feedback(session_id, task_id, kind, body="", item_id=None):
             target_id = job.get("target_id") or topic_id
             connection.execute("DELETE FROM research_evidence_versions WHERE task_id=? OR (target_kind=? AND target_id=?)",
                                (task_id, target_kind, target_id))
+            updated_at = db.now(timespec="microseconds")
             connection.executemany("UPDATE research_gaps SET status='open',next_check_at=?,updated_at=? WHERE id=? AND status!='paused'",
-                                   ((timestamp, timestamp, gap_id) for gap_id in result.get("gap_ids") or []))
+                                   ((timestamp, updated_at, gap_id) for gap_id in result.get("gap_ids") or []))

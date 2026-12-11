@@ -1,16 +1,23 @@
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
 from . import db
 from .config import fingerprint, get_profile, settings
+from .providers import usage_day_bounds
 
-STATES = {"queued": "排队中", "running": "正在研究", "success": "已完成", "failed": "执行失败", "cancelled": "已取消", "interrupted": "已中断"}
+STATES = {"queued": "排队中", "running": "正在研究", "success": "已完成", "partial": "部分完成", "failed": "执行失败", "cancelled": "已取消", "interrupted": "已中断"}
 KINDS = {"research": "历史联网研究", "chat": "历史讨论", "summary": "整理成果", "test_chat": "连接测试", "test_search": "联网测试", "onboard": "提出关注名单", "scan": "历史行业检查", "feed": "受控信源采集", "event_research": "事件深度核验", "selectbench": "SelectBench 评测", "question": "定向研究", "revise": "根据已有证据修订专题", "interactive": "探索研究", "followup": "后续问题研究"}
 KINDS["test_tools"] = "研究工具调用测试"
 KINDS["briefing"] = "今日简报"
+KINDS["event_index"] = "事件向量索引更新"
 
 
 def enqueue_test(kind, profile_id):
     profile = get_profile(profile_id)
     if kind == "test_search" and profile.provider == "compatible":
         raise ValueError("该配置未提供独立联网搜索")
+    if kind == "test_tools" and profile.provider == "volcengine":
+        raise ValueError("火山方舟暂不支持深研工具调用")
     return db.execute("INSERT INTO tasks(kind,profile_id,profile_fingerprint,provider,model,created_at,priority) VALUES(?,?,?,?,?,?,10)",
                       (kind, profile.id, fingerprint(profile), profile.provider, profile.model, db.now()))
 
@@ -32,10 +39,12 @@ def save_artifact(topic_id, title, body, origin_task=None):
 
 
 def usage_summary(by_route=False):
-    from datetime import datetime
-    from zoneinfo import ZoneInfo
-    day = datetime.now(ZoneInfo(settings()["limits"]["timezone"])).date().isoformat()
-    aggregates = "count(*) AS requests,coalesce(sum(input_tokens),0) AS input_tokens,coalesce(sum(output_tokens),0) AS output_tokens,sum(estimate) AS estimate,sum(CASE WHEN input_tokens IS NULL AND output_tokens IS NULL THEN 1 ELSE 0 END) AS unknown"
+    zone = ZoneInfo(settings()["limits"]["timezone"])
+    bounds = usage_day_bounds(datetime.now(zone).date(), zone)
+    aggregates = ("count(*) AS requests,coalesce(sum(input_tokens),0) AS input_tokens,coalesce(sum(output_tokens),0) AS output_tokens,"
+                  "sum(estimate) AS estimate,coalesce(sum(coalesce(estimate,reserved_estimate)),0) AS ledger_cost,"
+                  "count(*) FILTER (WHERE input_tokens IS NULL AND output_tokens IS NULL) AS unknown")
+    today = " FROM usage WHERE created_at>=? AND created_at<? AND status NOT IN ('network_error','retry')"
     if by_route:
-        return db.query("SELECT route," + aggregates + " FROM usage WHERE day=? GROUP BY route ORDER BY route", (day,))
-    return db.one("SELECT " + aggregates + " FROM usage WHERE day=?", (day,))
+        return db.query("SELECT route," + aggregates + today + " GROUP BY route ORDER BY route", bounds)
+    return db.one("SELECT " + aggregates + today, bounds)

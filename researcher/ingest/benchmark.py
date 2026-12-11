@@ -6,7 +6,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .. import continuity, db, knowledge, station
-from ..config import COST_PROFILES, MODEL_STEPS, EffectiveRoute, get_profile, model_routes, resolve_route, routes_fingerprint, settings
+from ..config import COST_PROFILES, STEP_LABELS, EffectiveRoute, get_profile, model_routes, resolve_route, routes_fingerprint, settings
 from ..industry import INDUSTRY, Tier, selection
 from ..providers import BudgetExceeded, Gateway, ResearchError, structured_json
 from .funnel import ITEM_ERRORS, Prefilter, assessment_payload, dual_score, model_request
@@ -15,6 +15,8 @@ from .jobs import task_checkpoint
 
 SPLITS = {"development": "开发集", "holdout": "留出集"}
 VARIANTS = {**{key: value.label for key, value in COST_PROFILES.items()}, "custom": "自定义"}
+STEPS = ("prefilter", "score")
+TEXT_CACHE = "selectbench_text"
 
 
 class GoldSample(BaseModel):
@@ -67,19 +69,25 @@ def summarize(samples, rows, errors):
     return {"rows": rows, "errors": errors, "metrics": metrics(rows, len(samples)), "by_tier": by_tier}
 
 
-def configurations(names, overrides):
+def configurations(names, overrides, *, require_verified=False):
     config = settings()
+    if require_verified and not config["profiles"]:
+        raise ValueError("请先添加评测模型并完成连接测试")
     result = {}
     for name in names:
         if name not in VARIANTS:
             raise ValueError("请选择有效的评测档位")
-        routes = model_routes({step: {"profile_id": overrides[step]} if overrides.get(step) else config["model_routes"][step]
-                               for step in MODEL_STEPS}) if name == "custom" else model_routes({})
+        routes = model_routes({**config["model_routes"], **{step: {"profile_id": overrides[step]}
+                              for step in STEPS if overrides.get(step)}}) if name == "custom" else model_routes({})
         run = {**config, "cost_profile": config["cost_profile"] if name == "custom" else name, "model_routes": routes}
-        effective = [resolve_route(step, config=run) for step in MODEL_STEPS]
+        effective = [resolve_route(step, config=run) for step in STEPS]
+        if require_verified:
+            for route in effective:
+                if not route.profile.chat_verified:
+                    raise ValueError(f"请先完成{VARIANTS[name]}档位{STEP_LABELS[route.step]}所用模型的连接测试")
         result[name] = {"routes": [{"step": route.step, "id": route.profile.id, "effort": route.reasoning_effort,
                                     "tokens": route.output_tokens, "model": route.profile.model} for route in effective],
-                        "fingerprint": routes_fingerprint(effective[:2])}
+                        "fingerprint": routes_fingerprint(effective)}
     return result
 
 
@@ -89,7 +97,7 @@ def enqueue(split, names=("custom",), overrides=None):
     values = [row for row in samples() if row["split"] == split]
     if not values:
         raise ValueError("该样本集为空")
-    runs = configurations(names, overrides or {})
+    runs = configurations(names, overrides or {}, require_verified=True)
     if not runs:
         raise ValueError("请至少选择一组评测配置")
     signature = continuity.digest(runs)
@@ -110,7 +118,7 @@ def enqueue(split, names=("custom",), overrides=None):
 
 def run_routes(spec):
     config = settings()
-    routes = [EffectiveRoute(row["step"], get_profile(row["id"], config), row["effort"], row["tokens"]) for row in spec["routes"][:2]]
+    routes = [EffectiveRoute(row["step"], get_profile(row["id"], config), row["effort"], row["tokens"]) for row in spec["routes"][:len(STEPS)]]
     if routes_fingerprint(routes) != spec["fingerprint"]:
         raise ResearchError("评测模型配置已变化，请重新发起评测")
     return {route.step: route for route in routes}
@@ -128,13 +136,30 @@ def run_usage(task_id, name=None):
     """, (task_id, pattern, pattern))
 
 
+async def sample_text(client, url):
+    document = continuity.document_for_url(url)
+    if document and "原文" in document["extent"] and document["content"].strip():
+        return document["content"]
+    key = continuity.text_hash(url)
+    cached = continuity.cache_get(TEXT_CACHE, key)
+    if cached is not None:
+        if not body_gate(cached):
+            return cached
+        db.execute("DELETE FROM content_cache WHERE namespace=? AND content_hash=? AND value=?", (TEXT_CACHE, key, cached))
+    resource = await knowledge.get_resource(client, url)
+    content, _, _, _ = await asyncio.to_thread(
+        knowledge.extract_resource, resource.body, resource.headers.get("content-type", "text/html"), resource.url)
+    if not body_gate(content):
+        continuity.cache_put(TEXT_CACHE, key, content)
+    return content
+
+
 async def perform(task):
     job = station.decode(task["job_json"])
     policy = selection()
     task_id = task["id"]
     semaphore = asyncio.Semaphore(2)
-    legacy = not job.get("runs")
-    specifications = job.get("runs") or configurations(("custom",), {})
+    specifications = job["runs"]
     routes = {name: run_routes(spec) for name, spec in specifications.items()}
     blocked = {}
     async with httpx.AsyncClient(timeout=httpx.Timeout(30, connect=8), trust_env=False) as client:
@@ -142,7 +167,7 @@ async def perform(task):
             content = None
             fetch_error = None
             for name, slots in routes.items():
-                step = f"样本 {index + 1}" if legacy else f"{name} 样本 {index + 1}"
+                step = f"{name} 样本 {index + 1}"
                 if (name in blocked and sample.get("published_at") is not None) or db.one(
                     "SELECT id FROM task_steps WHERE task_id=? AND stage=?", (task_id, step),
                 ):
@@ -156,8 +181,7 @@ async def perform(task):
                     async with semaphore:
                         route = slots[slot]
                         gateway = Gateway(route.profile, task_id, route)
-                        prefix = "bench" if legacy else f"bench:{name}"
-                        key = f"{prefix}:{index}:{stage}:{version}"
+                        key = f"bench:{name}:{index}:{stage}:{version}"
                         reply = await gateway.complete(messages, structured=True, request_key=key, operation=stage, stream=False)
                         with gateway.validate_result(key):
                             return model.model_validate(structured_json(reply.text))
@@ -172,9 +196,7 @@ async def perform(task):
                     if keep:
                         if content is None and fetch_error is None:
                             try:
-                                resource = await knowledge.get_resource(client, sample["url"])
-                                content, _, _, _ = await asyncio.to_thread(
-                                    knowledge.extract_resource, resource.body, resource.headers.get("content-type", "text/html"), resource.url)
+                                content = await sample_text(client, sample["url"])
                             except knowledge.EmptyBody:
                                 content = ""
                             except ITEM_ERRORS as error:
@@ -197,9 +219,9 @@ async def perform(task):
     errors = [station.decode(row["outputs_json"]) for row in outcomes if row["status"] == "failed"]
     comparison = {}
     for name, spec in specifications.items():
-        comparison[name] = {**summarize(job["samples"], [row for row in rows if legacy or row.get("variant") == name],
-                                       [error for error in errors if legacy or error.get("variant") == name]),
-                            "routes": spec["routes"], "usage": run_usage(task_id, None if legacy else name), "blocked": blocked.get(name)}
+        comparison[name] = {**summarize(job["samples"], [row for row in rows if row.get("variant") == name],
+                                       [error for error in errors if error.get("variant") == name]),
+                            "routes": spec["routes"], "usage": run_usage(task_id, name), "blocked": blocked.get(name)}
     report = {"comparison": comparison}
     if len(comparison) == 1:
         report.update(next(iter(comparison.values())))

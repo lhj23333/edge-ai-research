@@ -8,9 +8,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validat
 from pypdf.errors import PdfReadError
 
 from .. import continuity, db, knowledge, station
-from ..config import resolve_route
+from ..config import resolve_route, settings
 from ..industry import prompt
-from ..providers import BudgetExceeded, Gateway, ResearchError, UnknownOutcome, completion_choice, structured_json, yield_to_manual
+from ..providers import BudgetExceeded, Gateway, ResearchError, UnknownOutcome, completion_choice, completion_text, structured_json, yield_to_manual
 from .collectors import article, article_date, detail_date, matches_prefix, parse_date, source_config, stamp
 from .gate import body_gate, existing_item, known_document, processing_source, publication_state, publisher_for, publishers
 
@@ -43,6 +43,7 @@ class Writeup(BaseModel):
     summary: str = Field(min_length=2, max_length=700)
     importance_reason: str = Field(min_length=1, max_length=700)
     event_type: str = Field(min_length=1, max_length=80)
+    tags: list[str] = Field(default_factory=list, max_length=3)
     version: str = Field(default="", max_length=80)
     entities: list[NamedEntity] = Field(default_factory=list, max_length=8)
     topic_ids: list[int] = Field(default_factory=list, max_length=5)
@@ -51,12 +52,27 @@ class Writeup(BaseModel):
     def validate_category(self, info: ValidationInfo):
         if info.context and self.event_type not in info.context["event_types"]:
             raise ValueError("模型返回了行业配置中不存在的事件类别")
+        if info.context:
+            allowed = set(info.context["event_types"])
+            self.tags = [tag for tag in dict.fromkeys(self.tags) if tag in allowed and tag != self.event_type]
         return self
 
 
+def cluster_review_slot():
+    config = settings()
+    if not config["profiles"]:
+        return "cluster"
+    try:
+        route = resolve_route("deep_write", config=config)
+    except ValueError:
+        return "cluster"
+    return "deep_write" if route.profile.chat_verified else "cluster"
+
+
 def model_request(stage, payload, result_model):
-    route = "score" if stage in SCORE_STAGES else "cluster" if stage in {"write", "cluster_review"} else stage
-    instruction = prompt("write" if stage == "write" else route)
+    prompt_name = "score" if stage in SCORE_STAGES else "cluster" if stage == "cluster_review" else stage
+    route = cluster_review_slot() if stage == "cluster_review" else "cluster" if stage == "write" else prompt_name
+    instruction = prompt(prompt_name)
     schema = result_model.model_json_schema()
     version = continuity.digest([instruction, schema, "正文摘要"] if stage == "write" else [instruction, schema])[:20]
     messages = [{"role": "system", "content": instruction},
@@ -86,7 +102,7 @@ def stored_response(row, result_model):
         choice = completion_choice(station.decode(previous["outputs_json"]))
         if choice.get("finish_reason") == "length":
             raise ResearchError("模型输出达到上限，需要人工继续处理")
-        return parse_assessment(row, result_model, choice["message"]["content"])
+        return parse_assessment(row, result_model, completion_text(choice["message"]) or "")
     if previous["status"] in {"unknown", "running"}:
         raise UnknownOutcome("此前评分请求的结果未知，需要人工继续处理")
     raise ResearchError("此前模型结果未通过校验或请求失败，需要人工继续处理")
@@ -119,7 +135,7 @@ async def evaluate(task_id, item_id, stage, payload, result_model, semaphore):
         effective = resolve_route(route)
         gateway = Gateway(effective.profile, task_id, effective, row["id"])
         key = f"feed:{row['id']}"
-        db.execute("UPDATE item_evaluations SET task_id=?,updated_at=? WHERE id=?", (task_id, db.now(), row["id"]))
+        db.execute("UPDATE item_evaluations SET task_id=?,route=?,updated_at=? WHERE id=?", (task_id, route, db.now(), row["id"]))
         try:
             reply = await gateway.complete(station.decode(row["request_json"]), structured=True, request_key=key, operation=stage)
             with gateway.validate_result(key):
@@ -190,9 +206,11 @@ async def resolve_publication(item, source, client, policy):
             return
         published = parse_date(current["published_at"]) or published
         state, reason = publication_state(connection, current, published, checked, policy)
-        update = {"published_at": stamp(published) if published else None, "state": state, "gate_reason": reason}
-        connection.execute("UPDATE feed_items SET published_at=?,state=?,gate_reason=?,error='',next_attempt_at=?,updated_at=? WHERE id=?",
-                           (*update.values(), stamp(checked + timedelta(hours=6)) if state == "pending_date" else None, stamp(checked), item["id"]))
+        update = {"published_at": stamp(published) if published else None, "state": state, "gate_reason": reason,
+                  "track_mode": "history" if reason == "history_track" else current["track_mode"]}
+        connection.execute("UPDATE feed_items SET published_at=?,state=?,gate_reason=?,track_mode=?,error='',next_attempt_at=?,updated_at=? WHERE id=?",
+                           (update["published_at"], update["state"], update["gate_reason"], update["track_mode"],
+                            stamp(checked + timedelta(hours=6)) if state == "pending_date" else None, stamp(checked), item["id"]))
     item.update(update)
 
 
@@ -219,9 +237,10 @@ async def save_original(item, source, task_id, client, resource, policy):
                 state, reason = publication_state(connection, current, declared, datetime.now(timezone.utc), policy)
                 if state == "discovered" and item["state"] == "selected":
                     state = "selected"
-                item.update(published_at=stamp(declared), state=state, gate_reason=reason)
-                connection.execute("UPDATE feed_items SET published_at=?,state=?,gate_reason=?,updated_at=? WHERE id=?",
-                                   (item["published_at"], state, reason, db.now(), item["id"]))
+                track_mode = "history" if reason == "history_track" else current["track_mode"]
+                item.update(published_at=stamp(declared), state=state, gate_reason=reason, track_mode=track_mode)
+                connection.execute("UPDATE feed_items SET published_at=?,state=?,gate_reason=?,track_mode=?,updated_at=? WHERE id=?",
+                                   (item["published_at"], state, reason, track_mode, db.now(), item["id"]))
             if state not in {"discovered", "selected"}:
                 return None
     canonical = continuity.canonical_url(resource.url)

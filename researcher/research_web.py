@@ -13,7 +13,9 @@ def register(app, page, form_data, redirect, required, text):
     @router.get("/research", response_class=HTMLResponse)
     def research_home(request: Request, q: str = ""):
         sessions = db.query("SELECT s.*,(SELECT id FROM tasks WHERE session_id=s.id ORDER BY id DESC LIMIT 1) AS task_id FROM research_sessions s WHERE s.title LIKE ? ORDER BY s.updated_at DESC LIMIT 60", ("%" + q[:200] + "%",))
-        return page(request, "research.html", title="探索研究", sessions=sessions, q=q, notes=db.query("SELECT id,body FROM annotations WHERE archived=0 ORDER BY id DESC LIMIT 50"), gaps=db.query("SELECT * FROM research_gaps WHERE status!='resolved' ORDER BY priority DESC,updated_at DESC LIMIT 30"), knowledge_count=db.one("SELECT count(*) AS n FROM knowledge_items WHERE status='supported'")["n"])
+        gaps = db.query(f"SELECT g.*,{research.GAP_CONTINUATION_REQUIRED} AS continuation_required FROM research_gaps g "
+                        "WHERE g.status!='resolved' ORDER BY g.priority DESC,g.updated_at DESC LIMIT 30")
+        return page(request, "research.html", title="探索研究", sessions=sessions, q=q, notes=db.query("SELECT id,body FROM annotations WHERE archived=0 ORDER BY id DESC LIMIT 50"), gaps=gaps, knowledge_count=db.one("SELECT count(*) AS n FROM knowledge_items WHERE status='supported'")["n"])
 
     def job_from_form(form):
         purpose = str(form.get("purpose", "行业竞争"))
@@ -88,26 +90,43 @@ def register(app, page, form_data, redirect, required, text):
         required("SELECT id FROM research_gaps WHERE id=?", (gap_id,))
         try:
             with db.transaction() as connection:
-                gap = connection.execute("SELECT * FROM research_gaps WHERE id=?", (gap_id,)).fetchone()
+                gap = connection.execute(f"SELECT g.*,{research.GAP_CONTINUATION_REQUIRED} AS continuation_required "
+                                         "FROM research_gaps g WHERE g.id=?", (gap_id,)).fetchone()
+                if gap["continuation_required"]:
+                    return redirect(f"/tasks/{gap['task_id']}")
                 task_id = research.enqueue_gap(gap, connection)
             task = db.one("SELECT session_id FROM tasks WHERE id=?", (task_id,))
             return redirect(f"/research/{task['session_id']}")
         except ValueError as error:
             return redirect("/research", error=str(error))
 
+    def set_gap_automation(gap_id, action):
+        required("SELECT id FROM research_gaps WHERE id=?", (gap_id,))
+        if action not in ("enable", "pause"):
+            return redirect("/research", error="请选择允许或暂停自动跟进")
+        with db.transaction() as connection:
+            gap = connection.execute("SELECT id,task_id,status FROM research_gaps WHERE id=?", (gap_id,)).fetchone()
+            if gap["status"] == "resolved":
+                return redirect("/research", error="该后续问题已解决")
+            timestamp = db.now()
+            if action == "pause":
+                research.pause_gap(gap, connection, timestamp)
+                return redirect("/research", "已暂停自动跟进")
+            if gap["status"] in {"paused", "deferred"}:
+                connection.execute("UPDATE research_gaps AS g SET automatic_allowed=1,status='open',next_check_at=?,updated_at=?,"
+                                   f"task_id=CASE WHEN status='paused' AND NOT {research.GAP_CONTINUATION_REQUIRED} THEN NULL ELSE task_id END WHERE id=?",
+                                   (timestamp, db.now(timespec="microseconds"), gap_id))
+            else:
+                connection.execute("UPDATE research_gaps SET automatic_allowed=1 WHERE id=?", (gap_id,))
+        return redirect("/research", "已授权自动跟进")
+
+    @router.post("/research/gaps/{gap_id}/automation")
+    def gap_automation(gap_id: RecordId, form=Depends(form_data)):
+        return set_gap_automation(gap_id, form.get("action"))
+
     @router.post("/research/gaps/{gap_id}/pause")
     def pause_gap(gap_id: RecordId, form=Depends(form_data)):
-        required("SELECT id FROM research_gaps WHERE id=?", (gap_id,))
-        with db.transaction() as connection:
-            gap = connection.execute("SELECT task_id FROM research_gaps WHERE id=?", (gap_id,)).fetchone()
-            connection.execute("UPDATE research_gaps SET status='paused',updated_at=? WHERE id=?", (db.now(), gap_id))
-            task = connection.execute("SELECT status,session_id FROM tasks WHERE id=?", (gap["task_id"],)).fetchone()
-            if task and task["status"] == "running":
-                connection.execute("UPDATE tasks SET cancel_requested=1 WHERE id=?", (gap["task_id"],))
-            elif task and task["status"] == "queued":
-                connection.execute("UPDATE tasks SET status='cancelled',finished_at=?,progress='已暂停' WHERE id=?", (db.now(), gap["task_id"]))
-                connection.execute("UPDATE research_sessions SET status='cancelled',updated_at=? WHERE id=?", (db.now(), task["session_id"]))
-        return redirect("/research", "该后续问题已暂停")
+        return set_gap_automation(gap_id, "pause")
 
     @router.post("/settings/research")
     def save_research_settings(form=Depends(form_data)):

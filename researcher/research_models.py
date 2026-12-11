@@ -10,7 +10,6 @@ PLANNING = RULES + "\n" + prompt("deep_plan")
 SYNTHESIS = RULES + "\n" + prompt("deep_write")
 REVIEW = RULES + "\n" + prompt("deep_review")
 PROMPT_VERSION = "research-" + digest([PLANNING, SYNTHESIS, REVIEW])[:16]
-LEGACY_PROMPT_VERSION = "research-2026-11-06-v4"
 
 
 class StrictModel(BaseModel):
@@ -27,6 +26,7 @@ class ExtractEvent(StrictModel):
     existing_event_id: int | None = Field(default=None, ge=1)
     version: str = Field(default="", max_length=80, description="资料明确提到的产品或软件版本")
     event_type: str = Field(min_length=1, max_length=80)
+    tags: list[str] = Field(default_factory=list, max_length=3, description="附加事件分类标签，如同时属于产品发布与合作伙伴")
     title: str = Field(min_length=8, max_length=180)
     what_happened: str = Field(min_length=12, max_length=700)
     why_important: str = Field(min_length=12, max_length=700)
@@ -71,9 +71,20 @@ class JudgmentProposal(StrictModel):
     opposing_refs: list[str] = Field(default_factory=list, max_length=12)
 
 
+ENTITY_FIELD_NAMES = Literal[
+    "业务定位", "目标客户", "渠道", "伙伴", "商业进展", "竞争观察",
+    "产品形态", "算力与精度", "实测性能", "测试条件", "主机与模组接口",
+    "内存与带宽", "功耗与散热", "SDK与算子支持", "上市与量产状态", "定价与供货", "生态与案例",
+]
+
+RELATION_TYPES = Literal[
+    "提供产品", "搭载芯片", "分销代理", "面向场景", "采用技术", "依赖软件", "竞争于", "合作于", "客户采用",
+]
+
+
 class FieldProposal(StrictModel):
     entity: ExtractEntity
-    field_name: Literal["业务定位", "目标客户", "收费", "渠道", "伙伴", "商业进展", "竞争观察", "性能", "模型覆盖", "功耗成本", "软件迁移", "测试条件"]
+    field_name: ENTITY_FIELD_NAMES
     value: str = Field(min_length=2, max_length=800)
     finding_ref: str
 
@@ -81,8 +92,35 @@ class FieldProposal(StrictModel):
 class RelationProposal(StrictModel):
     source: ExtractEntity
     target: ExtractEntity
-    relation_type: Literal["提供产品", "面向场景", "采用技术", "依赖软件", "竞争于", "合作于"]
+    relation_type: RELATION_TYPES
     explanation: str = Field(min_length=8, max_length=500)
+    finding_ref: str
+
+
+class SdkReleaseProposal(StrictModel):
+    software: ExtractEntity
+    version: str = Field(min_length=1, max_length=80)
+    released_at: str | None = None
+    target_chips: str = Field(default="", max_length=300)
+    compiler_runtime: str = Field(default="", max_length=400)
+    operator_changes: str = Field(default="", max_length=500)
+    quantization_support: str = Field(default="", max_length=300)
+    model_coverage: str = Field(default="", max_length=500)
+    performance_notes: str = Field(default="", max_length=500)
+    finding_ref: str
+
+
+class AdoptionCaseProposal(StrictModel):
+    vendor: ExtractEntity | None = None
+    product: ExtractEntity | None = None
+    topic_id: int | None = None
+    partner_name: str = Field(min_length=2, max_length=160)
+    partner_role: str = Field(default="", max_length=80)
+    scenario: str = Field(min_length=2, max_length=120)
+    stage: Literal["演示Demo", "开发套件", "模组板卡集成", "客户试点", "批量量产", "待核实"]
+    evaluation_criteria: str = Field(default="", max_length=600)
+    evidence_grade: Literal["一手官方", "合作方确认", "独立实测", "媒体转述", "待核实"]
+    summary: str = Field(min_length=8, max_length=700)
     finding_ref: str
 
 
@@ -110,8 +148,10 @@ class Draft(StrictModel):
     points: list[Point] = Field(default_factory=list, max_length=12)
     events: list[ExtractEvent] = Field(default_factory=list, max_length=12)
     judgments: list[JudgmentProposal] = Field(default_factory=list, max_length=12)
-    fields: list[FieldProposal] = Field(default_factory=list, max_length=20)
-    relations: list[RelationProposal] = Field(default_factory=list, max_length=20)
+    fields: list[FieldProposal] = Field(default_factory=list, max_length=30)
+    relations: list[RelationProposal] = Field(default_factory=list, max_length=30)
+    sdk_releases: list[SdkReleaseProposal] = Field(default_factory=list, max_length=12)
+    adoption_cases: list[AdoptionCaseProposal] = Field(default_factory=list, max_length=12)
     proposals: list[WatchProposal] = Field(default_factory=list, max_length=9)
     gaps: list[Gap] = Field(default_factory=list, max_length=8)
     uncertainties: list[str] = Field(default_factory=list, max_length=20)
@@ -138,7 +178,9 @@ class FindingReview(StrictModel):
     change_type: Literal["new", "existing", "updated", "conflict"] = "new"
     dedup_reason: str = Field(default="", max_length=600)
     revalidated: bool = False
+    in_scope: bool = True
     supported_statement: str = Field(default="", max_length=800)
+    supported_chunk_ids: list[int] = Field(default_factory=list, max_length=6)
 
 
 class PointReview(StrictModel):
@@ -149,7 +191,7 @@ class PointReview(StrictModel):
 
 
 class UpdateReview(StrictModel):
-    category: Literal["events", "judgments", "fields", "relations", "proposals", "gaps"]
+    category: Literal["events", "judgments", "fields", "relations", "sdk_releases", "adoption_cases", "proposals", "gaps"]
     index: int = Field(ge=0)
     verdict: Literal["supported", "partial", "contradicted", "insufficient"]
     reason: str = Field(min_length=5, max_length=600)
@@ -187,10 +229,6 @@ class KnowledgeQuery(StrictModel):
 class WebQuery(StrictModel):
     query: str = Field(min_length=2, max_length=128)
     reuse_query_key: str | None = None
-
-
-class LegacyWebQuery(WebQuery):
-    targets: list[str] = Field(default_factory=list, max_length=20)
 
 
 class ReadSource(StrictModel):

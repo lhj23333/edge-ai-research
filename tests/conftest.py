@@ -1,9 +1,13 @@
+import json
 import os
+import ssl
+import subprocess
 import tempfile
 import threading
 from functools import partial
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 from lxml import etree
@@ -27,7 +31,8 @@ def clean_database():
         connection.execute("PRAGMA defer_foreign_keys=ON")
         connection.execute("DELETE FROM feed_source_lifecycle")
         for table in ("feed_manual_reviews", "document_fetch_failures", "entity_aliases", "entity_claims",
-                      "topic_retry_quotas", "content_cache", "research_evidence_versions"):
+                      "topic_retry_quotas", "content_cache", "research_evidence_versions",
+                      "adoption_cases", "sdk_releases", "event_tags"):
             connection.execute(f"DELETE FROM {table}")
         for table in ("daily_briefings", "event_cluster_decisions", "item_evaluations", "feed_observations", "feed_items", "feed_runs", "feed_sources", "evidence_processing", "knowledge_changes", "knowledge_facets", "research_cache", "source_checks", "source_aliases", "research_feedback", "knowledge_evidence", "knowledge_versions", "knowledge_items", "claim_evidence", "research_gaps", "research_experiences", "research_operations", "research_messages", "source_snapshots", "ingestion_queue", "document_chunks", "annotation_versions", "annotations", "judgment_evidence", "judgment_versions", "judgments", "event_topics", "event_entities", "event_claims", "event_aliases", "relations", "entity_fields", "coverage_checks", "daily_issues", "collection_runs", "task_steps", "research_questions", "watchlist_proposals", "claims", "document_versions", "document_task_links", "documents", "events", "briefs", "messages", "artifacts", "usage", "tasks", "research_sessions", "entities", "topics", "runtime"):
             connection.execute(f"DELETE FROM {table}")
@@ -59,7 +64,13 @@ def topic(client, csrf):
 
 @pytest.fixture
 def served_folder(tmp_path):
-    handler = partial(SimpleHTTPRequestHandler, directory=tmp_path)
+    class FileHandler(SimpleHTTPRequestHandler):
+        def do_GET(self):
+            if urlsplit(self.path).netloc:
+                self.path = urlsplit(self.path).path
+            super().do_GET()
+
+    handler = partial(FileHandler, directory=tmp_path)
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
         worker = threading.Thread(target=server.serve_forever)
         worker.start()
@@ -72,6 +83,43 @@ def served_folder(tmp_path):
                 os.environ["PRIVATE_FEED_HOSTS"] = previous
             else:
                 os.environ.pop("PRIVATE_FEED_HOSTS")
+            server.shutdown()
+            worker.join()
+
+
+@pytest.fixture
+def local_gateway(tmp_path, monkeypatch):
+    certificate, private_key = tmp_path / "localhost.pem", tmp_path / "localhost.key"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+                    "-keyout", str(private_key), "-out", str(certificate)], check=True, capture_output=True)
+    monkeypatch.setenv("SSL_CERT_FILE", str(certificate))
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(certificate, private_key)
+    received = []
+    endpoints = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            received.append(self.path)
+            status, result = endpoints[self.path](request)
+            content_type = "text/event-stream" if isinstance(result, bytes) else "application/json"
+            body = result if isinstance(result, bytes) else json.dumps(result).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            yield f"https://127.0.0.1:{server.server_port}", endpoints, received
+        finally:
             server.shutdown()
             worker.join()
 

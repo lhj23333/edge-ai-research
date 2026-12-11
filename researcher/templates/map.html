@@ -13,6 +13,10 @@
   <p class="field-help">关系仅在有资料摘录时出现。下方文字列表可直接阅读每项解释。</p>
 </section>
 
+{% if duplicates %}
+<div class="alert tone-warning section-space">{{ icon('alert') }}<div><strong>发现 {{ duplicates|length }} 组疑似重复对象</strong>：{% for pair in duplicates[:6] %}<a href="/entities/{{ pair.right.id }}">{{ pair.right.name }}</a> 与 <a href="/entities/{{ pair.left.id }}">{{ pair.left.name }}</a>（{{ pair.reason }}）{% if not loop.last %}；{% endif %}{% endfor %}</div></div>
+{% endif %}
+
 <div class="layout-split section-space">
   <div class="stack">
     <section class="panel">

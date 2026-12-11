@@ -59,8 +59,38 @@ def test_claim_excerpt_and_judgment_history(client, csrf, topic):
     response = client.post(f"/claims/{second_claim}/verify", data={"csrf": csrf, "verification": "人工核对发现不符"})
     assert response.status_code == 200
     assert db.one("SELECT verification,verified_at FROM claims WHERE id=?", (second_claim,))["verified_at"]
-    assert db.one("SELECT status FROM judgments WHERE topic_id=? AND purpose='行业竞争'", (topic["id"],))["status"] == "存在争议"
+    judgment = db.one("SELECT status,current_version_id FROM judgments WHERE topic_id=? AND purpose='行业竞争'", (topic["id"],))
+    assert judgment["status"] == "需要修正"
     assert db.one("SELECT count(*) AS n FROM judgment_versions")["n"] == 3
+    assert db.query("SELECT claim_id,stance FROM judgment_evidence WHERE version_id=?", (judgment["current_version_id"],)) == [
+        {"claim_id": first_claim, "stance": "反对"}]
+
+
+@pytest.mark.parametrize("other_label", ["公开披露", None, "分析判断", "待核实"])
+def test_mismatched_excerpt_revises_only_with_other_factual_evidence(client, csrf, topic, other_label):
+    source = Source("Hailo 公司资料", "https://hailo.ai/files/hailo-company-brochure-zhs/", "超300个客户项目\n第二代批量生产", "网页内容（服务商提取）")
+    document_id, version_id = station.save_document(source, None)
+    bad_claim = station.save_claim(document_id, version_id, "Hailo 公司资料提及第二代批量生产", "第二代批量生产", "厂商宣称")
+    support = [bad_claim]
+    if other_label:
+        other_claim = station.save_claim(document_id, version_id, "Hailo 公司资料记录超过 300 个客户项目", "超300个客户项目", other_label)
+        support.append(other_claim)
+    previous, _ = station.revise(topic["id"], "行业竞争", "已有资料记录 Hailo 的客户项目和批量生产进展。",
+                                 "初步判断", "限于公司资料", "实际出货时间待核实", "记录公司资料涉及的商业进展", None, support, [])
+    response = client.post(f"/claims/{bad_claim}/verify", data={"csrf": csrf, "verification": "人工核对发现不符"}, follow_redirects=False)
+    assert response.status_code == 303
+    assert db.one("SELECT verification FROM claims WHERE id=?", (bad_claim,))["verification"] == "人工核对发现不符"
+    judgment = db.one("SELECT status,current_version_id FROM judgments WHERE topic_id=?", (topic["id"],))
+    if other_label == "公开披露":
+        assert judgment["status"] == "需要修正" and judgment["current_version_id"] != previous
+        version_id = judgment["current_version_id"]
+        assert db.one("SELECT status,unresolved,reason FROM judgment_versions WHERE id=?", (version_id,)) == {
+            "status": "需要修正", "unresolved": "实际出货时间待核实；原支持依据经人工核验与原网页不符，已剔除",
+            "reason": "人工核验发现原有支持证据与原网页不符，已剔除失真引文"}
+        assert db.query("SELECT claim_id,stance FROM judgment_evidence WHERE version_id=?", (version_id,)) == [{"claim_id": other_claim, "stance": "支持"}]
+    else:
+        assert judgment == {"status": "待核实", "current_version_id": previous}
+        assert "核验状态已更新；受影响的专题判断缺少其他有效事实依据，已标记为待核实" in client.get(response.headers["location"]).text
 
 
 def test_manual_update_binds_claim_to_saved_excerpt_and_preserves_legacy_claim(client, csrf):
@@ -134,6 +164,29 @@ def test_comparison_rejects_more_than_three_products(client):
     assert "一次最多选择三款产品" in response.text
 
 
+def test_map_excludes_relationships_at_both_ends_of_archived_entity(client, csrf):
+    hailo = station.entity("厂商", "Hailo")
+    accelerator = station.entity("产品", "Hailo-10H")
+    raspberry = station.entity("厂商", "Raspberry Pi")
+    hat = station.entity("产品", "Raspberry Pi AI HAT+ 2")
+    edges = ((hailo, accelerator, "产品", "Hailo 发布 Hailo-10H"),
+             (accelerator, hat, "组件", "Hailo-10H 用于 Raspberry Pi AI HAT+ 2"),
+             (raspberry, hat, "产品", "Raspberry Pi 发布 AI HAT+ 2"))
+    for source, target, relation, explanation in edges:
+        db.execute("INSERT INTO relations(from_entity_id,to_entity_id,relation_type,explanation,created_at) VALUES(?,?,?,?,?)",
+                   (source, target, relation, explanation, db.now()))
+
+    assert len(client.get("/map/data").json()["relations"]) == 3
+    assert len(html.fromstring(client.get("/map").content).xpath("//div[contains(@class, 'relation-item')]")) == 3
+    response = client.post(f"/entities/{accelerator}/archive", data={"csrf": csrf}, follow_redirects=False)
+    assert response.status_code == 303
+    data = client.get("/map/data").json()
+    assert {entity["id"] for entity in data["entities"]} == {hailo, raspberry, hat}
+    assert [(row["from_entity_id"], row["to_entity_id"]) for row in data["relations"]] == [(raspberry, hat)]
+    rendered = html.fromstring(client.get("/map").content)
+    assert rendered.xpath("//div[contains(@class, 'relation-item')]/strong/a/@href") == [f"/entities/{raspberry}", f"/entities/{hat}"]
+
+
 def test_comparison_excludes_non_products_archived_and_missing_ids(client):
     manufacturer = station.entity("厂商", "Hailo")
     first = station.entity("产品", "Hailo-8")
@@ -175,7 +228,7 @@ def test_product_aliases_merge_evidence_and_count_as_one_comparison_slot(client,
                                "VALUES(?,?,'提供产品',?,?,?)", (nxp, identifier, statement, claim_id, db.now()))
     event, _ = station.add_event({"identity_key": "nxp-ara240-availability", "event_type": "产品发布", "title": "NXP Ara240 上市",
                                   "what_happened": statement, "why_important": "新增可购买的部署候选。"}, [claim], [dupe, ara], [])
-    assert "归并重复产品" in client.get(f"/entities/{dupe}").text
+    assert "归并重复对象" in client.get(f"/entities/{dupe}").text
     response = client.post(f"/entities/{dupe}/merge", data={"csrf": csrf, "target_id": ara}, follow_redirects=False)
     assert response.headers["location"].startswith(f"/entities/{ara}?")
     assert client.get(f"/entities/{dupe}", follow_redirects=False).headers["location"].startswith(f"/entities/{ara}?")
@@ -193,11 +246,30 @@ def test_product_aliases_merge_evidence_and_count_as_one_comparison_slot(client,
     assert not html.fromstring(result.content).xpath(f"//input[@name='id'][@value='{dupe}']")
 
 
+RESNET_CONDITIONS = "模型 ResNet-50；INT8；批量 1；功耗 5W；设备 Raspberry Pi 5"
+
+
 @pytest.mark.parametrize(("first", "second", "comparable"), [
     ("典型", "典型", False),
     ("模型 ResNet-50；INT8；批量 1；设备 Raspberry Pi 5", "模型 ResNet-50；INT8；批量 1；设备 Raspberry Pi 5", False),
-    ("模型 ResNet-50；INT8；批量 1；功耗 5W；设备 Raspberry Pi 5", "模型 ResNet-50；INT8；批量 2；功耗 5W；设备 Raspberry Pi 5", False),
-    ("模型 ResNet-50；INT8；批量 1；功耗 5W；设备 Raspberry Pi 5", "模型 ResNet-50；INT8；批量 1；功耗 5W；设备 Raspberry Pi 5", True),
+    (RESNET_CONDITIONS, RESNET_CONDITIONS, True),
+    (RESNET_CONDITIONS, "设备: Raspberry Pi 5, batch=1, INT8, 功耗上限=5W, 模型: ResNet-50", True),
+    (RESNET_CONDITIONS.replace("5W", "2.5W"), "host Raspberry Pi 5; workload ResNet-50; batch_size=1; precision=int8; tdp=2500mW", True),
+    (RESNET_CONDITIONS, RESNET_CONDITIONS.replace("批量 1", "批量 2"), False),
+    (RESNET_CONDITIONS, RESNET_CONDITIONS.replace("5W", "2.5W"), False),
+    (RESNET_CONDITIONS, RESNET_CONDITIONS.replace("Pi 5", "Pi 4"), False),
+    (RESNET_CONDITIONS, RESNET_CONDITIONS.replace("INT8", "FP16"), False),
+    (RESNET_CONDITIONS, RESNET_CONDITIONS.replace("ResNet-50", "YOLOv8"), False),
+    (RESNET_CONDITIONS, RESNET_CONDITIONS.replace("ResNet-50", "默认模型"), False),
+    (RESNET_CONDITIONS, RESNET_CONDITIONS.replace("Raspberry Pi 5", "unknown"), False),
+    (RESNET_CONDITIONS, RESNET_CONDITIONS.replace("批量 1", "批量 1/2"), False),
+    (RESNET_CONDITIONS, RESNET_CONDITIONS.replace("INT8", "INT8；FP16"), False),
+    (RESNET_CONDITIONS.replace("Raspberry Pi 5", "Raspberry Pi 4 Model B"),
+     "设备 Raspberry Pi 4 Model B，负载 ResNet-50，功率 5 瓦，批量大小 1，精度 INT8", True),
+    (RESNET_CONDITIONS.replace("Raspberry Pi 5", "Raspberry Pi 4 Model B"),
+     RESNET_CONDITIONS.replace("Raspberry Pi 5", "Raspberry Pi 4 Model B+"), False),
+    *((RESNET_CONDITIONS, "；".join(part for index, part in enumerate(RESNET_CONDITIONS.split("；")) if index != missing), False)
+      for missing in range(5)),
 ])
 def test_comparison_requires_complete_and_matching_dimensions(client, first, second, comparable):
     products = [station.entity("产品", name) for name in ("Hailo-8", "Hailo-10H")]
@@ -207,6 +279,47 @@ def test_comparison_requires_complete_and_matching_dimensions(client, first, sec
     response = client.get("/compare", params=[("id", identifier) for identifier in products])
     assert response.context["comparable"] is comparable
     assert ("暂不能直接排名" in response.text) is not comparable
+
+
+def test_comparison_lists_multiple_workloads_with_their_evidence(client, csrf):
+    first = station.entity("产品", "Hailo-8")
+    second = station.entity("产品", "Hailo-10H")
+    yolo_conditions = RESNET_CONDITIONS.replace("ResNet-50", "YOLOv8")
+    reports = [
+        ("ResNet-50", RESNET_CONDITIONS, "https://docs.pytorch.org/vision/stable/models/generated/torchvision.models.resnet50.html"),
+        ("YOLOv8", yolo_conditions, "https://docs.ultralytics.com/models/yolov8/"),
+    ]
+    timestamp = db.now()
+    claims = []
+    for model, conditions, url in reports:
+        statement = f"{model} 的性能测试记录"
+        document_id, version_id = station.save_document(Source(model, url, model), None)
+        claim_id = station.save_claim(document_id, version_id, statement, model, "公开披露")
+        claims.append(claim_id)
+        for field, value in (("实测性能", statement), ("测试条件", conditions)):
+            db.execute("INSERT INTO entity_fields(entity_id,field_name,value,claim_id,updated_at) VALUES(?,?,?,?,?)",
+                       (first, field, value, claim_id, timestamp))
+    db.execute("INSERT INTO entity_fields(entity_id,field_name,value,updated_at) VALUES(?,'测试条件',?,?)",
+               (second, RESNET_CONDITIONS, timestamp))
+
+    response = client.get("/compare", params=[("id", first), ("id", second)])
+    assert response.context["comparable"] is True
+    assert len(response.context["matched_conditions"]) == 1
+    assert "已匹配到一致的五要素测试条件" in response.text and "请结合原始来源核对版本与测量方法" in response.text
+    page = html.fromstring(response.content)
+    for field, values in (("实测性能", [f"{model} 的性能测试记录" for model, _, _ in reports]),
+                          ("测试条件", [conditions for _, conditions, _ in reports])):
+        cell, = page.xpath(f"//tr[th='{field}']/td[2]")
+        assert cell.xpath(".//p[@class='compare-value']/text()") == values[::-1]
+        assert cell.xpath(".//a/@href") == [item[2] for item in reversed(reports)]
+        assert cell.xpath(".//span[starts-with(text(),'依据 #')]/text()") == [f"依据 #{claim_id}" for claim_id in reversed(claims)]
+        assert cell.xpath(".//span[contains(@class,'badge')]/text()") == ["公开披露", "公开披露"]
+
+    assert client.post(f"/claims/{claims[0]}/verify", data={"csrf": csrf, "verification": "人工核对发现不符"}, follow_redirects=False).status_code == 303
+    response = client.get("/compare", params=[("id", first), ("id", second)])
+    assert response.context["matched_conditions"] == []
+    assert response.context["comparable"] is False
+    assert "已匹配到一致的五要素测试条件" not in response.text
 
 
 def test_topic_update_requires_one_judgment_per_purpose():

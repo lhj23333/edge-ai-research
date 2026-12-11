@@ -622,7 +622,7 @@ def context(query):
     judgments = db.query("SELECT j.id,j.topic_id,j.purpose,j.status,v.conclusion,v.boundaries,v.unresolved FROM judgments j JOIN judgment_versions v ON v.id=j.current_version_id")
     for item in selected[:30]:
         item["evidence"] = db.query("SELECT c.id AS claim_id,c.label,c.verification,d.url,v.fetched_at,v.id AS version_id FROM knowledge_evidence ke JOIN claims c ON c.id=ke.claim_id JOIN document_versions v ON v.id=c.document_version_id JOIN documents d ON d.id=c.document_id WHERE ke.item_id=?", (item["id"],))
-    experiences = db.query("SELECT query,last_result,useful_count,failure_count,document_ids_json,last_used_at FROM research_experiences ORDER BY last_used_at DESC")
+    experiences = db.query("SELECT query,last_result,useful_count,failure_count,last_used_at FROM research_experiences ORDER BY last_used_at DESC")
     words = {word for word in tokenizer().cut(query) if len(word.strip()) > 1}
     experiences.sort(key=lambda item: sum(word.casefold() in item["query"].casefold() for word in words), reverse=True)
     return {"knowledge": selected[:30], "judgments": judgments, "gaps": db.query("SELECT id,question,reason,status,target_kind,target_id FROM research_gaps ORDER BY priority DESC,updated_at DESC LIMIT 30"), "experiences": experiences[:12]}

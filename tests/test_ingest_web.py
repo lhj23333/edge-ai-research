@@ -9,14 +9,14 @@ import httpx
 import pytest
 from lxml import html
 
-from researcher import db, knowledge, station
-from researcher.config import Profile, save_profile, settings, write_json
+from researcher import continuity, db, knowledge, station
+from researcher.config import ROOT, Profile, save_profile, settings, write_json
 from researcher.industry import selection
 from researcher.ingest import benchmark, jobs
 from researcher.ingest.cluster import Decision, commit
 from researcher.ingest.collectors import Entry, FeedConfig, save_source, stamp
 from researcher.ingest.funnel import NamedEntity, Writeup, save_original
-from researcher.ingest.gate import observe, processing_source
+from researcher.ingest.gate import body_gate, observe, processing_source
 from researcher.providers import ResearchError, Source
 from researcher.research_engine import ResearchRun
 from researcher.station_web import reading_snapshot
@@ -43,6 +43,23 @@ def test_preview_and_collect_endpoint_use_the_same_publication_rules(client, csr
     assert task["kind"] == "feed" and not task["session_id"] and task["priority"] < 0
     assert station.decode(task["job_json"])["source_ids"] == [db.one("SELECT id FROM feed_sources WHERE source_key='raspberry-pi'")["id"]]
     assert client.get(queued.headers["location"]).status_code == 200
+
+
+def test_collect_blocks_unverified_configured_slots_and_uses_verified_fallback(client, csrf, raspberry_feed):
+    save_source(FeedConfig(key="raspberry-pi", name="Raspberry Pi", kind="rss", tier="T1.5", url=raspberry_feed,
+                           publisher="raspberry-pi", enabled=True))
+    active = Profile(id="qwen", name="通义千问", provider="qwen", model="qwen-plus", base_url="https://dashscope.aliyuncs.com/api/v1")
+    save_profile(active, secrets.token_urlsafe())
+    rejected = client.post("/updates/collect", data={"csrf": csrf})
+    assert "请先完成条目预筛所用模型的连接测试" in rejected.text
+    assert jobs.enqueue(automatic=True) is None
+    assert not db.query("SELECT id FROM tasks")
+    verified = Profile(id="deepseek", name="DeepSeek", provider="deepseek", model="deepseek-chat", base_url="https://api.deepseek.com/v1",
+                       tier="reasoning", chat_verified=db.now())
+    save_profile(verified, secrets.token_urlsafe())
+    assert settings()["active_profile"] == active.id
+    response = client.post("/updates/collect", data={"csrf": csrf}, follow_redirects=False)
+    assert response.headers["location"].startswith("/tasks/")
 
 
 def test_web_list_preview_reports_individual_detail_results_and_listing_failure(client, csrf, served_folder, tmp_path):
@@ -243,24 +260,42 @@ def test_event_page_requires_multiple_distinct_high_score_events_since_topic_rev
     assert "刷新相关专题判断" not in client.get(page).text
 
 
-def test_manual_score_over_threshold_requires_retry_to_restore_public_event(client, csrf):
+@pytest.mark.parametrize(("locked", "has_claim"), [(False, False), (True, False), (True, True)])
+def test_manual_score_over_threshold_requires_retry_to_restore_public_event(client, csrf, locked, has_claim):
     source = {"url": "https://hailo.ai/products/ai-accelerators/hailo-10h-ai-accelerator/", "tier": "T1", "publisher": "hailo"}
     publisher = save_source(FeedConfig(key="hailo", name="Hailo", kind="external", tier="T1", publisher="hailo", enabled=True))
     report = Writeup(title="Hailo-10H AI Accelerator", summary="Hailo-10H supports edge generative AI applications.", importance_reason="公开边缘推理规格", event_type="产品发布")
-    item, event = commit_feed_report(publisher, source, report, datetime.now(timezone.utc), 88, category="开发者更新")
+    item, event = commit_feed_report(publisher, source, report, datetime.now(timezone.utc), 88)
     action = f"/admin/funnel/{item['id']}"
     public_path = f"/events/{event}"
+    candidate_path = f"/documents/{item['document_id']}?version={item['version_id']}"
+    if locked:
+        response = client.post(f"{action}/assign", data={"csrf": csrf, "event_id": event, "reason": "确认原始发布资料归属"})
+        assert response.context["notice"] and not response.context["error"]
+    if has_claim:
+        claim_id = station.save_claim(item["document_id"], item["version_id"], report.summary, report.summary, "公开披露")
+        db.execute("INSERT INTO event_claims(event_id,claim_id) VALUES(?,?)", (event, claim_id))
+        client.post(f"/claims/{claim_id}/verify", data={"csrf": csrf, "verification": "人工核对原网页摘录"})
+        db.execute("UPDATE events SET title=?,product_version=? WHERE id=?", ("Hailo-10H 边缘生成式 AI 加速器", "Hailo-10H", event))
+    event_fields = db.one("SELECT title,product_version FROM events WHERE id=?", (event,))
     assert public_path in html.fromstring(client.get("/updates").content).xpath("//a/@href")
-    policy = selection()
-    minimum = policy.threshold(item["tier"], item["category"])
-    for score in (10, minimum - 1, minimum):
+    assert selection().threshold(item["tier"], item["category"]) == 55
+    assert client.get("/").context["metrics"]["events"] == 1
+    for score in (10, 50, 85):
         response = client.post(f"{action}/score", data={"csrf": csrf, "score": score, "reason": "重新核对归档资料"}, follow_redirects=False)
         assert response.status_code == 303
         assert db.one("SELECT state,manual_score,event_id FROM feed_items WHERE id=?", (item["id"],)) == {"state": "scored_out", "manual_score": score, "event_id": event}
+        assert db.one("SELECT state,representative_document_id,cluster_locked FROM events WHERE id=?", (event,)) == {
+            "state": "active" if has_claim else "archived", "representative_document_id": None, "cluster_locked": int(locked),
+        }
+        assert client.get("/").context["metrics"]["events"] == int(has_claim)
         assert public_path not in html.fromstring(client.get("/updates").content).xpath("//a/@href")
+        all_updates = html.fromstring(client.get("/updates?view=all").content)
+        candidates = all_updates.xpath("//section[.//h2[normalize-space()='达到浏览门槛的其他资料']]//a/@href")
+        assert (candidate_path in candidates) == (score >= 40)
         detail = client.get(response.headers["location"])
         forms = html.fromstring(detail.content).xpath(f"//form[@action='{action}/retry']")
-        assert bool(forms) == (score == minimum)
+        assert bool(forms) == (score == 85)
     assert "人工评分已保存，当前仍未公开展示为入选事件，请点击下方「继续处理」" in detail.text
     direct = client.get(f"/admin/funnel?item_id={item['id']}")
     assert "评分已达门槛，待继续处理" in direct.text
@@ -273,7 +308,38 @@ def test_manual_score_over_threshold_requires_retry_to_restore_public_event(clie
     asyncio.run(jobs.perform(task))
     assert db.one("SELECT status FROM tasks WHERE id=?", (task["id"],))["status"] == "success"
     assert db.one("SELECT state,event_id FROM feed_items WHERE id=?", (item["id"],)) == {"state": "clustered", "event_id": event}
+    assert db.one("SELECT state,representative_document_id FROM events WHERE id=?", (event,)) == {
+        "state": "active", "representative_document_id": item["document_id"],
+    }
+    assert db.one("SELECT title,product_version FROM events WHERE id=?", (event,)) == event_fields
+    assert client.get("/").context["metrics"]["events"] == 1
+    assert station.decode(db.one("SELECT event_ids_json FROM daily_briefings")["event_ids_json"]) == [event]
     assert public_path in html.fromstring(client.get("/updates").content).xpath("//a/@href")
+    assert candidate_path not in html.fromstring(client.get("/updates?view=all").content).xpath("//a/@href")
+
+
+def test_home_background_links_to_saved_event_document_or_source(client):
+    samples = [row for row in benchmark.samples() if row["group"] == "hailo-rpi5-examples"]
+    source = {"url": samples[0]["url"], "tier": "T1", "publisher": "hailo"}
+    publisher = save_source(FeedConfig(key="hailo", name="Hailo", kind="external", tier="T1", publisher="hailo", enabled=True))
+    now = datetime.now(timezone.utc)
+    old = now - timedelta(hours=selection().freshness_hours + 1)
+    report = Writeup(title=samples[0]["title"], summary=samples[0]["summary"], importance_reason=samples[0]["note"], event_type="软件更新")
+    _, event = commit_feed_report(publisher, source, report, old, 88)
+    saved = samples[1]
+    document, version = station.save_document(Source(saved["title"], saved["url"], saved["summary"], "用户提供摘录"), None)
+    external = next(row for row in benchmark.samples() if row["group"] == "sima-palette-3" and row["tier"] == "T1")
+    sima = save_source(FeedConfig(key="sima", name="SiMa.ai", kind="external", tier="T1", publisher="sima", enabled=True))
+    for sample, source_id, publisher_key, document_id, version_id in ((saved, publisher, "hailo", document, version), (external, sima, "sima", None, None)):
+        db.execute("INSERT INTO feed_items(source_id,canonical_url,original_url,title,published_at,discovered_at,tier,publisher_key,document_id,version_id,state,gate_reason,updated_at) "
+                   "VALUES(?,?,?,?,?,?,?,?,?,?,'gated_archive','expired',?)",
+                   (source_id, sample["url"], sample["url"], sample["title"], stamp(old), stamp(now), sample["tier"], publisher_key, document_id, version_id, stamp(now)))
+
+    rendered = html.fromstring(client.get("/").content)
+    links = rendered.xpath("//section[.//h2[normalize-space()='归档背景资料']]//a")
+    assert {link.findtext("strong"): (link.get("href"), link.get("target")) for link in links} == {
+        report.title: (f"/events/{event}", None), saved["title"]: (f"/documents/{document}", None), external["title"]: (external["url"], "_blank"),
+    }
 
 
 def test_legacy_event_context_renders_without_collection_metrics(client):
@@ -377,8 +443,79 @@ def test_selectbench_aggregates_tier_metrics_for_publication_date_baseline():
     assert report["by_tier"]["T2"]["f1"] == pytest.approx(1 / 2)
 
 
+def test_selectbench_custom_model_fields_only_cover_evaluated_steps(client):
+    rendered = html.fromstring(client.get("/admin/eval").content)
+    forms = rendered.xpath("//form[@action='/admin/eval']")
+    assert len(forms) == len(benchmark.SPLITS)
+    for form in forms:
+        assert form.xpath(".//details[summary='自定义模型槽位']//select/@name") == ["prefilter", "score"]
+
+
+def test_selectbench_reuses_cached_body_and_prefers_archived_original(served_folder, tmp_path, capsys):
+    readme = tmp_path / "README.md"
+    readme.write_bytes((ROOT / "README.md").read_bytes())
+    url = f"{served_folder}/{readme.name}"
+    key = continuity.text_hash(url)
+
+    async def exercise():
+        async with httpx.AsyncClient(trust_env=False) as client:
+            response = await client.get(url)
+            response.raise_for_status()
+            content, title, _, extent = knowledge.extract_resource(response.content, response.headers["content-type"], url)
+            cached = content.strip()
+            assert cached != content
+            readme.unlink()
+
+            station.save_document(Source(title, url, content.splitlines()[0], "用户提供摘录"), None)
+            continuity.cache_put("selectbench_text", key, cached)
+            assert await benchmark.sample_text(client, url) == cached
+
+            station.save_document(Source(title, url, content, extent), None)
+            assert await benchmark.sample_text(client, url) == content
+            db.execute("DELETE FROM content_cache WHERE namespace='selectbench_text' AND content_hash=?", (key,))
+            assert await benchmark.sample_text(client, url) == content
+            assert continuity.cache_get("selectbench_text", key) is None
+
+    asyncio.run(exercise())
+    assert capsys.readouterr().err.count('"GET /README.md HTTP/1.1"') == 1
+
+
+def test_selectbench_refetches_rejected_body(served_folder, tmp_path):
+    page = tmp_path / "README.md"
+    url = f"http://1.1.1.1/{page.name}"
+    key = continuity.text_hash(url)
+    readme = (ROOT / "README.md").read_text()
+    heading = readme.splitlines()[0]
+    page.write_text(heading)
+
+    async def exercise():
+        async with httpx.AsyncClient(proxy=served_folder, trust_env=False) as client:
+            rejected = await benchmark.sample_text(client, url)
+            assert body_gate(rejected) == "short_body"
+            assert continuity.cache_get(benchmark.TEXT_CACHE, key) is None
+            continuity.cache_put(benchmark.TEXT_CACHE, key, rejected)
+            page.write_text(readme)
+            accepted = await benchmark.sample_text(client, url)
+            assert not body_gate(accepted)
+            assert continuity.cache_get(benchmark.TEXT_CACHE, key) == accepted
+
+    asyncio.run(exercise())
+
+
+def test_eval_enqueue_requires_verified_routes_before_resolving_credentials(client, csrf):
+    def enqueue():
+        return client.post("/admin/eval", data={"csrf": csrf, "split": "development"})
+
+    assert "请先添加评测模型并完成连接测试" in enqueue().text
+    profile = Profile(id="glm", name="智谱", provider="zhipu", model="glm-5.2", base_url="https://open.bigmodel.cn/api/paas/v4")
+    save_profile(profile, secrets.token_urlsafe())
+    assert "自定义档位条目预筛所用模型的连接测试" in enqueue().text
+    assert not db.query("SELECT id FROM tasks")
+
+
 def test_eval_compares_profiles_and_keeps_partial_results_at_the_safety_limit(client, csrf):
-    profile = Profile(id="glm", name="智谱", provider="zhipu", model="glm-5.2", base_url="https://open.bigmodel.cn/api/paas/v4", input_price=10, output_price=10)
+    profile = Profile(id="glm", name="智谱", provider="zhipu", model="glm-5.2", base_url="https://open.bigmodel.cn/api/paas/v4",
+                      input_price=10, output_price=10, chat_verified=db.now())
     save_profile(profile, secrets.token_urlsafe())
     config = settings()
     config["limits"]["daily_cost"] = 0.001

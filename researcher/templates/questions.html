@@ -42,7 +42,7 @@
         <h3 class="form-section-title">完成标准</h3>
         <label>完成标准<textarea name="completion" rows="3" maxlength="500" required>{{ prefill.completion }}</textarea></label>
         {% if event_id %}<p class="field-help">{{ icon('link') }}本次问题将明确关联<a href="/events/{{ event_id }}">所选行业事件</a>的资料与证据。</p>{% endif %}
-        {% if notes %}<details class="note-picker"><summary>选择要带入本次研究的个人批注</summary><div class="stack-sm">{% for note in notes %}<label class="check-row"><input type="checkbox" name="note_id" value="{{ note.id }}"><span>{{ note.body[:140] }}</span></label>{% endfor %}</div></details>{% endif %}
+        {% if notes %}<details class="note-picker" {{ 'open' if notes|selectattr('target_kind','equalto',target_kind)|selectattr('target_id','equalto',target_id)|list else '' }}><summary>选择要带入本次研究的个人批注</summary><div class="stack-sm">{% for note in notes %}<label class="check-row"><input type="checkbox" name="note_id" value="{{ note.id }}"><span>{% if note.target_kind == target_kind and note.target_id == target_id %}<span class="badge tone-accent">当前对象</span> {% endif %}{{ note.body[:140] }}</span></label>{% endfor %}</div></details>{% endif %}
         <p class="field-help">个人批注只有勾选后才会进入本次研究背景，始终不作为事实证据。证据不足时保留缺口，不生成确定结论。</p>
       </div>
       <div class="form-actions"><button class="button primary" type="submit">开始定向研究{{ icon('arrow-right') }}</button></div>

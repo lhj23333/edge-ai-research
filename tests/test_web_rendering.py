@@ -50,6 +50,7 @@ def test_selectbench_displays_legacy_report_without_estimated_usage(client):
     sample = next(row for row in samples if row["published_at"] is None and not row["expected"])
     result = {**sample, "score": None, "selected": False, "gate_reason": "missing_date"}
     report = benchmark.summarize(samples, [result], [])
+    report["routes"] = [{"step": step, "model": step} for step in MODEL_STEPS]
     task = db.execute("INSERT INTO tasks(kind,status,profile_id,profile_fingerprint,provider,model,created_at,job_json,result_json) "
                       "VALUES('selectbench','success','','','','',?,?,?)",
                       (db.now(), station.encode({"split": "development"}), station.encode(report)))
@@ -59,40 +60,48 @@ def test_selectbench_displays_legacy_report_without_estimated_usage(client):
     assert document.xpath("//a[@href=$path]", path=f"/tasks/{task}")
     assert document.xpath("//th[normalize-space()='历史评测']")
     assert document.xpath("//td[normalize-space()='¥ 0']")
+    assert document.xpath("//details[summary='历史评测的模型配置与样本结果']/p[@class='meta']/text()") == ["条目预筛 prefilter · 条目评分 score"]
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-def test_settings_renders_default_and_legacy_config(client, csrf, legacy):
-    if legacy:
-        write_json("config.json", {
-            "profiles": [{"id": "glm", "name": "智谱", "provider": "zhipu", "model": "GLM-5.2",
-                          "base_url": "https://open.bigmodel.cn/api/paas/v4"}],
-            "active_profile": "glm", "limits": {"daily_requests": 100, "minute_cost": 2.2, "hour_cost": 4.5, "daily_cost": 6.5},
-            "model_routes": {"write": {"output_tokens": 2048}, "deep_plan": {"profile_id": "glm"}},
-            "research": {"planning_effort": "max", "planning_output_tokens": 3072},
-        })
+def test_advanced_settings_forms_save_limits_timezone_and_research_quotas(client, csrf):
+    limits = {"daily_requests": "72", "task_requests": "12", "output_tokens": "3072", "timezone": "Europe/London"}
+    quotas = {"ingest_requests": "32", "automatic_daily_requests": "52", "followups_per_day": "4", "question_requests": "28",
+              "revise_requests": "17", "followup_requests": "16", "query_cache_hours": "8", "max_rounds": "10",
+              "timeout_minutes": "42", "context_chunks": "20"}
+    document = html.fromstring(client.get("/settings").content)
+    limits_form, = document.xpath("//details[@id='routes']/form[input[@name='section'][@value='limits']]")
+    quota_form, = document.xpath("//details[@id='routes']/details[summary='采集与深研细粒度配额']/form")
+    assert not quota_form.xpath(".//input[@name='event_research_setting']")
+    for form, values in ((limits_form, limits), (quota_form, quotas)):
+        for name in values:
+            assert len(document.xpath("//input[@name=$name]", name=name)) == 1
+            assert form.xpath(".//input[@name=$name]", name=name)
+
+    response = client.post("/settings/research", data={"csrf": csrf, "event_research_setting": "yes", "automatic_event_research": "yes"})
+    assert response.context["notice"] and settings()["research"]["automatic_event_research"]
+    for form, values in ((limits_form, limits), (quota_form, quotas)):
+        response = client.post(form.action, data={**dict(form.form_values()), **values})
+        assert response.status_code == 200 and response.context["notice"] and not response.context["error"]
+
+    document = html.fromstring(client.get("/settings").content)
+    for name, value in {**limits, **quotas}.items():
+        assert document.xpath("//details[@id='routes']//input[@name=$name]/@value", name=name) == [value]
+    assert document.xpath("//aside[@id='sidebar']//small[starts-with(., '本机私有')]/text()") == ["本机私有 · Europe/London"]
+    region, = document.xpath("//section[@id='research']/form")
+    assert region.xpath(".//input[@name='automatic_event_research'][@checked]")
+    assert region.xpath(".//details[summary='本地知识检索模型']")
+
+
+def test_settings_renders_default_config(client, csrf):
     response = client.get("/settings")
     assert response.status_code == 200
     assert response.template.name == "settings.html"
     document = html.fromstring(response.content)
     assert document.xpath("//input[@name='cost_profile' and @checked]/@value") == ["balanced"]
-    assert document.xpath("//input[@name='daily_cost']/@value") == (["6.5"] if legacy else [""])
+    assert document.xpath("//input[@name='daily_cost']/@value") == [""]
     assert document.xpath("//input[@name='monthly_cost']/@value") == [""]
     assert {item["step"] for item in response.context["routes"]} == set(MODEL_STEPS)
-    if not legacy:
-        assert "尚未配置模型" in response.text
-        return
-
-    assert document.xpath("//select[@name='tier']/option[@selected]/@value") == ["primary", "primary"]
-    assert document.xpath("//input[@name='cluster_output_tokens']/@value") == ["2048"]
-    assert document.xpath("//select[@name='deep_write_profile_id']/option[@selected]/@value") == ["glm"]
-    profile = resolve_route("deep_plan").profile
-    write_json("secrets.json", {profile.id: secrets.token_urlsafe()})
-    task = {"job_json": "{}", "profile_id": profile.id, "profile_fingerprint": fingerprint(profile)}
-    settings_post(client, csrf, "cost", cost_profile="eco")
-    plan, _, _ = research.check_routes(task)
-    assert (plan.reasoning_effort, plan.output_tokens) == ("max", 3072)
-    assert settings()["limits"]["daily_requests"] == 100
+    assert "尚未配置模型" in response.text
 
 
 def test_setting_alias_preserves_query(client):

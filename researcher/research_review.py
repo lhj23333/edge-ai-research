@@ -7,16 +7,22 @@ from .providers import BudgetExceeded, ResearchError
 from .research_models import CompletionReview, Draft, EvidenceReview, FindingReview, PointReview, REVIEW, Review, UpdateReview
 
 
+FACT_LABELS = {"公开披露", "厂商宣称"}
+
+
 def accepted_findings(draft, finding_reviews):
     result = {}
     for finding in draft.findings:
         review = finding_reviews[finding.ref]
-        if finding.label not in {"公开披露", "厂商宣称"}:
+        if not review.in_scope:
             continue
         if review.verdict == "supported":
             result[finding.ref] = finding
         elif review.verdict == "partial" and review.supported_statement.strip():
-            result[finding.ref] = finding.model_copy(update={"statement": review.supported_statement.strip()})
+            result[finding.ref] = finding.model_copy(update={
+                "statement": review.supported_statement.strip(),
+                "chunk_ids": review.supported_chunk_ids or finding.chunk_ids,
+            })
     return result
 
 
@@ -48,7 +54,7 @@ def references(category, item):
     return {item.finding_ref}
 
 
-UPDATE_CATEGORIES = ("events", "judgments", "fields", "relations", "proposals", "gaps")
+UPDATE_CATEGORIES = ("events", "judgments", "fields", "relations", "sdk_releases", "adoption_cases", "proposals", "gaps")
 
 
 def partial_review(draft, detail, findings=None, points=None, updates=None):
@@ -89,14 +95,35 @@ async def submit(run, payload, model, name, operation):
         if not payload["allowed_update_indices"]:
             schema["properties"]["updates"]["maxItems"] = 0
     run.checkpoint("正在核验原文和完成标准")
-    reply = await run.reviewer.complete([{"role": "system", "content": REVIEW}, {"role": "user", "content": station.encode(payload)}], tools=[{"type": "function", "function": {"name": name, "description": "提交当前核验步骤的结构化结果", "parameters": schema}}], request_key=f"{operation}:{signature}", operation=operation)
-    with run.reviewer.validate_result(f"{operation}:{signature}"):
-        calls = reply.message.get("tool_calls") or []
+    messages = [{"role": "system", "content": REVIEW}, {"role": "user", "content": station.encode(payload)}]
+    tools = [{"type": "function", "function": {"name": name, "description": "提交当前核验步骤的结构化结果", "parameters": schema}}]
+    base_key = f"{operation}:{signature}"
+
+    def parse_reply(reply_obj):
+        calls = reply_obj.message.get("tool_calls") or []
         if len(calls) != 1 or calls[0]["function"]["name"] != name:
             raise ResearchError("模型没有提交当前步骤的结构化核验结果")
-        result = model.model_validate_json(calls[0]["function"]["arguments"])
-        if model is EvidenceReview and any(not {"existing_knowledge_id", "change_type", "dedup_reason", "revalidated"} <= item.model_fields_set for item in result.findings):
+        parsed = model.model_validate_json(calls[0]["function"]["arguments"])
+        if model is EvidenceReview and any(not {"existing_knowledge_id", "change_type", "dedup_reason", "revalidated"} <= item.model_fields_set for item in parsed.findings):
             raise ResearchError("原文核验缺少完整的事实去重判定，结果未保存为新知识")
+        return parsed
+
+    reply = await run.reviewer.complete(messages, tools=tools, request_key=base_key, operation=operation)
+    try:
+        with run.reviewer.validate_result(base_key):
+            result = parse_reply(reply)
+    except (ValueError, ResearchError) as first_error:
+        if run.gateway.remaining() <= 1 or run.gateway.reached_cost_redline() is not None:
+            raise
+        retry_key = f"{base_key}:repair"
+        repair_messages = messages + [
+            {"role": "user", "content": f"上一次调用 {name} 的参数未通过严格 JSON/Schema 校验（{str(first_error)[:240]}）。请仅修正格式或缺失字段后重新调用 {name} 提交合法 JSON。"},
+        ]
+        repaired_reply = await run.reviewer.complete(repair_messages, tools=tools, request_key=retry_key, operation=f"{operation}_repair")
+        with run.reviewer.validate_result(retry_key):
+            result = parse_reply(repaired_reply)
+        db.execute("UPDATE research_operations SET status='success',error='',updated_at=? WHERE task_id=? AND operation_key=?",
+                   (db.now(), run.task["id"], base_key))
     profile = run.reviewer.profile
     if not profile.tools_verified:
         mark_verified(profile, "tools", db.now(), fingerprint(profile))
@@ -124,7 +151,11 @@ async def review(run, state):
             raise ResearchError("待核验内容引用了不存在的研究发现")
         source_ids = {identifier for ref in refs for identifier in findings[ref].chunk_ids}
         payload = {"prompt_version": run.prompt_version, "goal": run.goal, "draft": {"findings": [item.model_dump() for item in facts], "points": [{**item.model_dump(), "index": index} for index, item in points]}, "context_findings": [findings[ref].model_dump() for ref in sorted(refs)], "evidence": [chunks[identifier] for identifier in sorted(source_ids)], "allowed_point_indices": [index for index, _ in points], "allowed_update_indices": [{"category": category, "index": index} for category, index, _ in updates], "instruction": "仅核验本批次给出的事实、回答要点和知识更新。points 和 updates 的 index 必须使用给定编号。其他批次不属于本次检查范围。只返回 findings、points、updates 三个数组，不包含整体完成标准的字段。调用 record_evidence_review 提交。"}
-        payload["existing_knowledge"] = {ref: await asyncio.to_thread(knowledge.related_knowledge, findings[ref].statement, 8) for ref in sorted(refs)}
+        payload["existing_knowledge"] = {
+            ref: await asyncio.to_thread(knowledge.related_knowledge, findings[ref].statement, 8)
+            if findings[ref].label in FACT_LABELS else []
+            for ref in sorted(refs)
+        }
         for ref, candidates in payload["existing_knowledge"].items():
             for candidate in candidates:
                 candidate["merge_compatible"] = continuity.item_compatible(candidate["id"], findings[ref].conditions, reviewed=True)
@@ -133,10 +164,11 @@ async def review(run, state):
         payload["verified_findings"] = [item.model_dump() for item in checked_findings.values() if item.ref in refs]
         payload["instruction"] += "分析回答已有语义相同的研究分析时，在 PointReview.existing_knowledge_id 引用 existing_point_knowledge 中的编号。专题判断只是改写当前结论、边界及未解决问题时，UpdateReview.has_change=false；有依据的认识变化才填写 true。已有知识 needs_review 时检查 review_history 和 feedback，只有当前原文及条件确实解决原核验问题时 revalidated=true；仅增加来源或改写表述不能恢复有效状态。"
         payload["instruction"] += "候选的 merge_compatible 是服务器对适用条件的检查结果；false 时禁止将该候选判为 existing。需要修订或记录冲突时使用 updated 或 conflict，没有相同事实时 existing_knowledge_id=null 且 change_type=new。"
-        payload["instruction"] += 'findings 只返回 draft.findings 的 ref，不重复返回 context_findings。原说法 partial 时，在 supported_statement 写出本批原文确实支持的完整表述，删除不成立或对象范围不同的部分；没有可保留的独立事实时填 JSON 空字符串 ""。其他 verdict 的 supported_statement 也填 ""。回答及更新依据 verified_findings 核验，不能重复使用已经被排除的部分。'
+        payload["instruction"] += 'findings 只返回 draft.findings 的 ref，不重复返回 context_findings。原说法 partial 时，在 supported_statement 写出本批原文确实支持的完整表述，删除不成立或对象范围不同的部分；没有可保留的独立表述时填 JSON 空字符串 ""。其他 verdict 的 supported_statement 也填 ""。回答及更新依据 verified_findings 核验，不能重复使用已经被排除的部分。'
+        payload["instruction"] += "partial 的 supported_statement 仅由部分片段支持时，在 supported_chunk_ids 填写 finding.chunk_ids 中确实支持该表述的非空子集。其他情况可省略此字段。分析判断和待核实说法可供本次回答引用，不得作为长期知识或事实更新的依据。"
+        payload["instruction"] += "若用户问题明确限定了来源范围或仅核实单一事实，超出该范围的无关第三方说法或未核对原文的二手指标必须将 in_scope 设为 false，避免写入知识库。"
         for category in UPDATE_CATEGORIES:
-            exclude = {"existing_event_id"} if run.legacy and category == "events" else None
-            payload["draft"][category] = [{**item.model_dump(exclude=exclude), "index": index} for kind, index, item in updates if kind == category]
+            payload["draft"][category] = [{**item.model_dump(), "index": index} for kind, index, item in updates if kind == category]
         identity = continuity.digest({key: payload[key] for key in ("draft", "context_findings", "evidence", "verified_findings")})
         payload = await prepare_payload(run, f"evidence_review:{run.prompt_version}:{identity}", payload)
         operation_key = "evidence_review:" + hashlib.sha256(station.encode(payload).encode()).hexdigest()[:24]
@@ -159,6 +191,8 @@ async def review(run, state):
         for item in result.findings:
             if item.supported_statement and (item.verdict != "partial" or len(item.supported_statement.strip()) < 8):
                 reject("部分支持的说法缺少有效的已核验表述")
+            if not set(item.supported_chunk_ids) <= set(findings[item.ref].chunk_ids):
+                reject("说法核验引用了原说法范围之外的片段编号")
             if item.existing_knowledge_id is not None:
                 candidates = {candidate["id"]: candidate for candidate in payload["existing_knowledge"][item.ref]}
                 candidate = candidates.get(item.existing_knowledge_id)
@@ -166,7 +200,8 @@ async def review(run, state):
                     reject("事实去重引用了候选范围之外的知识或缺少变化类型")
                 if item.change_type == "existing" and not continuity.item_compatible(candidate["id"], findings[item.ref].conditions, reviewed=True):
                     reject("事实去重的适用条件不同，不能合并为已有知识：已有条件 " + candidate["conditions_json"] + "；本次条件 " + station.encode(findings[item.ref].conditions))
-                if item.revalidated and any(knowledge.current_version(chunks[identifier]["document_id"]) != chunks[identifier]["version_id"] for identifier in findings[item.ref].chunk_ids):
+                chunk_ids = item.supported_chunk_ids if item.verdict == "partial" and item.supported_chunk_ids else findings[item.ref].chunk_ids
+                if item.revalidated and any(knowledge.current_version(chunks[identifier]["document_id"]) != chunks[identifier]["version_id"] for identifier in chunk_ids):
                     reject("重新核验引用了已经被替换的资料版本")
             elif item.change_type != "new":
                 reject("事实变化缺少对应的历史知识编号")
@@ -183,7 +218,7 @@ async def review(run, state):
         run.record("原文核验 " + hashlib.sha256(station.encode(payload).encode()).hexdigest()[:12], outputs=result.model_dump())
 
     for finding in draft.findings:
-        if finding.ref in checked_findings:
+        if finding.ref in checked_findings or finding.label not in FACT_LABELS:
             continue
         evidence = [db.one("SELECT e.reason,c.id FROM claim_evidence e JOIN claims c ON c.id=e.claim_id WHERE e.chunk_id=? AND c.document_version_id=? AND c.statement=? AND c.label=? AND e.verdict='supported' AND c.verification!='人工核对发现不符'", (identifier, chunks[identifier]["version_id"], finding.statement, finding.label)) for identifier in finding.chunk_ids]
         existing = next((item for item in state.get("memory", {}).get("knowledge", []) if item["status"] == "supported" and continuity.content_identity(item["body"]) == continuity.content_identity(finding.statement) and continuity.compatible_conditions(station.decode(item["conditions_json"]), finding.conditions)), None)

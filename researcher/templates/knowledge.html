@@ -31,6 +31,23 @@
       </div>
     </section>
 
+    {% if adoption_cases %}
+    <section class="panel">
+      <div class="panel-head"><h2>{{ icon('target') }}下游采用与客户选型案例</h2><span class="panel-note mono">{{ adoption_cases|length }} 条</span></div>
+      <div class="list">
+        {% for case in adoption_cases %}
+        <article class="list-item">
+          <strong>{{ case.partner_name }}{% if case.partner_role %}（{{ case.partner_role }}）{% endif %} · {{ case.scenario }}</strong>
+          <div class="meta"><span class="badge tone-accent">{{ case.stage }}</span><span class="badge">{{ case.evidence_grade }}</span>{% if case.vendor_name %}<span>{{ case.vendor_name }}</span>{% endif %}{% if case.product_name %}<span>{{ case.product_name }}</span>{% endif %}</div>
+          <p>{{ case.summary }}</p>
+          {% if case.evaluation_criteria %}<small>客户选型与验收条件：{{ case.evaluation_criteria }}</small>{% endif %}
+          {% if case.url %}<small><a href="{{ case.url }}" target="_blank" rel="noopener noreferrer">{{ case.document_title or '原文来源' }}{{ icon('external') }}</a></small>{% endif %}
+        </article>
+        {% endfor %}
+      </div>
+    </section>
+    {% endif %}
+
     <section class="panel">
       <div class="panel-head"><h2>{{ icon('evidence') }}当前支持与反对证据</h2><span class="panel-note mono">{{ current_evidence|length }} 条</span></div>
       <div class="evidence-list">
