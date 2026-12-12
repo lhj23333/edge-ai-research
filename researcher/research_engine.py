@@ -178,7 +178,7 @@ def validate_and_salvage_draft(raw_text, allowed_chunk_ids, scope):
         refs = set(item.supporting_refs + item.opposing_refs)
         if refs and not refs <= seen_refs:
             return f"引用了不存在的发现 {sorted(refs - seen_refs)}"
-        if scope_topic_ids and item.topic_id not in scope_topic_ids:
+        if item.topic_id not in scope_topic_ids:
             return f"topic_id={item.topic_id} 不在当前研究范围内"
         return None
 
@@ -810,10 +810,15 @@ class ResearchRun:
             )
             knowledge_ids.append(identifier)
 
-        default_claim_id = next((ids[0] for ids in fact_references.values() if ids), None) or next((ids[0] for ids in references.values() if ids), None)
+        default_fact_claim_id = next((ids[0] for ids in fact_references.values() if ids), None)
+        default_claim_id = default_fact_claim_id or next((ids[0] for ids in references.values() if ids), None)
 
         def resolve_claims(refs):
             ids = [cid for r in refs for cid in (fact_references.get(r) or references.get(r) or [])]
+            return list(dict.fromkeys(ids))
+
+        def resolve_fact_claims(refs):
+            ids = [cid for r in refs for cid in (fact_references.get(r) or [])]
             return list(dict.fromkeys(ids))
 
         event_ids, revision_ids = [], []
@@ -842,21 +847,27 @@ class ResearchRun:
 
         scope_topic_ids = {item["id"] for item in self.scope.get("topics", [])}
         for proposal in draft.judgments:
-            if scope_topic_ids and proposal.topic_id not in scope_topic_ids:
+            if proposal.topic_id not in scope_topic_ids:
                 continue
-            supports = resolve_claims(proposal.supporting_refs)
-            opposes = resolve_claims(proposal.opposing_refs)
-            if not supports and not opposes and default_claim_id:
-                supports = [default_claim_id]
+            supports = resolve_fact_claims(proposal.supporting_refs)
+            opposes = resolve_fact_claims(proposal.opposing_refs)
+            if not proposal.supporting_refs and not proposal.opposing_refs and default_fact_claim_id:
+                supports = [default_fact_claim_id]
             if not supports and not opposes:
+                if proposal.supporting_refs or proposal.opposing_refs:
+                    update_errors.append("专题判断缺少公开披露或厂商宣称依据，未保存：" + proposal.conclusion[:80])
                 continue
             revision_event_id = self.job.get("trigger_event_id") or (event_ids[0] if event_ids else None)
-            identifier, created = station.revise(
-                proposal.topic_id, proposal.purpose, proposal.conclusion, proposal.status,
-                proposal.boundaries, proposal.unresolved,
-                ("整理已有证据：" if self.task["kind"] == "revise" else "研究证据更新：") + proposal.reason,
-                revision_event_id, supports, opposes,
-            )
+            try:
+                identifier, created = station.revise(
+                    proposal.topic_id, proposal.purpose, proposal.conclusion, proposal.status,
+                    proposal.boundaries, proposal.unresolved,
+                    ("整理已有证据：" if self.task["kind"] == "revise" else "研究证据更新：") + proposal.reason,
+                    revision_event_id, supports, opposes,
+                )
+            except (ResearchError, ValueError) as error:
+                update_errors.append("专题判断未保存：" + str(error))
+                continue
             if created:
                 revision_ids.append(identifier)
             knowledge_ids.append(knowledge.put_knowledge(
@@ -1008,7 +1019,7 @@ class ResearchRun:
         uncertainties = list(dict.fromkeys(draft.uncertainties))
         degraded_reason = state.get("degraded_reason")
         has_content = bool(points or draft.answer or accepted)
-        complete = has_content and not state["finish"].get("needs_input") and not degraded_reason
+        complete = bool(draft.complete) and has_content and not state["finish"].get("needs_input") and not degraded_reason
 
         output = ["## 研究结论"]
         if draft.answer:

@@ -903,3 +903,138 @@ def test_perform_resumes_pre_upgrade_checkpoint_at_removed_review_node():
     finished = db.one("SELECT status,result_text FROM tasks WHERE id=?", (task_id,))
     assert finished["status"] == "success"
     assert "Hailo-10H 官方规格整理完成。" in finished["result_text"]
+
+
+def test_commit_honors_draft_complete_false_and_keeps_gap_unresolved():
+    cost_profile_for_research()
+    source, _, _, chunk = archived_hailo()
+    gap_id = research.save_gap(
+        Gap(question="核查 Hailo-10H 量产交期与功耗口径", priority=3, reason="仍缺实测口径", completion="找到官方完整测试条件"),
+        {"id": None},
+        [],
+    )
+    with db.transaction() as connection:
+        gap = connection.execute("SELECT * FROM research_gaps WHERE id=?", (gap_id,)).fetchone()
+        task_id = research.enqueue_gap(gap, connection)
+    task = claim_task(True)
+    assert task["id"] == task_id
+    run = ResearchRun(task)
+    draft = Draft(
+        answer="已收集初步规格，但量产交期尚待进一步核实。",
+        findings=[Finding(ref="f1", statement=source.content[:200], label="公开披露", chunk_ids=[chunk["chunk_id"]])],
+        complete=False,
+        completion_notes="仍缺官方量产时间表。",
+    )
+    outcome = asyncio.run(run.commit({"draft": draft.model_dump(), "chunks": [chunk], "memory": {}, "finish": {}, "round": 1, "errors": []}))["outcome"]
+    assert outcome["complete"] is False
+    assert outcome["outcome"] == "partial"
+    assert db.one("SELECT status FROM tasks WHERE id=?", (task_id,))["status"] == "partial"
+    assert db.one("SELECT status FROM research_gaps WHERE id=?", (gap_id,))["status"] != "resolved"
+
+
+def test_empty_topic_scope_rejects_judgments_in_salvage_and_publish(topic):
+    from researcher.research_engine import validate_and_salvage_draft
+    from researcher.research_models import JudgmentProposal
+
+    cost_profile_for_research()
+    source, _, _, chunk = archived_hailo()
+    raw = station.encode({
+        "draft": {
+            "findings": [{"ref": "f1", "statement": source.content[:200], "label": "公开披露", "chunk_ids": [chunk["chunk_id"]]}],
+            "judgments": [{
+                "topic_id": topic["id"],
+                "purpose": "行业竞争",
+                "conclusion": "不应写入越权专题的判断",
+                "status": "初步判断",
+                "supporting_refs": ["f1"],
+            }],
+            "complete": True,
+        }
+    })
+    salvaged, errors, _ = validate_and_salvage_draft(raw, {chunk["chunk_id"]}, {"topics": [], "entities": []})
+    assert salvaged.judgments == []
+    assert any("不在当前研究范围内" in err for err in errors)
+
+    entity_id = station.entity("厂商", "Hailo")
+    task_id = research.enqueue("interactive", {
+        "main_question": "仅研究 Hailo 厂商资料",
+        "target_kind": "entity",
+        "target_id": entity_id,
+        "scope": {"topics": [], "entities": [{"id": entity_id, "kind": "厂商", "name": "Hailo"}]},
+    })
+    run = ResearchRun(claim_task(True))
+    assert run.task["id"] == task_id
+    draft = Draft(
+        answer="Hailo 厂商梳理完成。",
+        findings=[Finding(ref="f1", statement=source.content[:200], label="公开披露", chunk_ids=[chunk["chunk_id"]])],
+        judgments=[JudgmentProposal(topic_id=topic["id"], purpose="行业竞争", conclusion="越权专题判断", supporting_refs=["f1"])],
+        complete=True,
+    )
+    outcome = asyncio.run(run.commit({"draft": draft.model_dump(), "chunks": [chunk], "memory": {}, "finish": {}, "round": 1, "errors": []}))["outcome"]
+    assert outcome["complete"] is True
+    assert outcome["revision_ids"] == []
+    assert not db.query("SELECT id FROM judgments WHERE topic_id=?", (topic["id"],))
+
+
+def test_non_factual_judgment_evidence_is_filtered_without_failing_commit(topic):
+    from researcher.research_models import JudgmentProposal
+
+    cost_profile_for_research()
+    source, _, _, chunk = archived_hailo()
+    task_id = research.enqueue("interactive", {
+        "main_question": "核查专题判断依据过滤",
+        "topic_id": topic["id"],
+        "target_kind": "topic",
+        "target_id": topic["id"],
+        "scope": {"topics": [{"id": topic["id"], "title": topic["title"], "question": topic["question"]}], "entities": []},
+    })
+    run = ResearchRun(claim_task(True))
+    assert run.task["id"] == task_id
+    # 1. 仅有非事实说法（分析判断 / 待核实）时，跳过该判断且不导致整次任务失败。
+    draft_non_fact = Draft(
+        answer="整理完成。",
+        findings=[
+            Finding(ref="f_ana", statement="推测该方案在边缘端具备一定竞争力。", label="分析判断", chunk_ids=[chunk["chunk_id"]]),
+            Finding(ref="f_tbd", statement="具体供货节奏尚待官方确认。", label="待核实", chunk_ids=[chunk["chunk_id"]]),
+        ],
+        judgments=[
+            JudgmentProposal(topic_id=topic["id"], purpose="行业竞争", conclusion="仅基于推测的竞争判断", supporting_refs=["f_ana", "f_tbd"]),
+            JudgmentProposal(topic_id=topic["id"], purpose="部署决策", conclusion="空引用但无任何事实说法的部署判断", supporting_refs=[]),
+        ],
+        complete=True,
+    )
+    outcome = asyncio.run(run.commit({"draft": draft_non_fact.model_dump(), "chunks": [chunk], "memory": {}, "finish": {}, "round": 1, "errors": []}))["outcome"]
+    assert outcome["complete"] is True
+    assert outcome["revision_ids"] == []
+    assert "未采纳的条目" in outcome["answer"]
+    assert not db.query("SELECT id FROM judgments WHERE topic_id=?", (topic["id"],))
+
+    # 2. 混合事实与非事实时，仅保留事实依据写入 station.revise()。
+    task_id2 = research.enqueue("interactive", {
+        "main_question": "混合证据专题判断测试",
+        "topic_id": topic["id"],
+        "target_kind": "topic",
+        "target_id": topic["id"],
+        "scope": {"topics": [{"id": topic["id"], "title": topic["title"], "question": topic["question"]}], "entities": []},
+    })
+    run2 = ResearchRun(claim_task(True))
+    assert run2.task["id"] == task_id2
+    draft_mixed = Draft(
+        answer="混合依据整理完成。",
+        findings=[
+            Finding(ref="f_fact", statement=source.content[:200], label="公开披露", chunk_ids=[chunk["chunk_id"]]),
+            Finding(ref="f_ana", statement="补充分析观点。", label="分析判断", chunk_ids=[chunk["chunk_id"]]),
+        ],
+        judgments=[
+            JudgmentProposal(topic_id=topic["id"], purpose="行业竞争", conclusion="结合公开披露更新竞争判断", supporting_refs=["f_fact", "f_ana"]),
+        ],
+        complete=True,
+    )
+    outcome2 = asyncio.run(run2.commit({"draft": draft_mixed.model_dump(), "chunks": [chunk], "memory": {}, "finish": {}, "round": 1, "errors": []}))["outcome"]
+    assert outcome2["complete"] is True
+    assert len(outcome2["revision_ids"]) == 1
+    labels = [
+        row["label"]
+        for row in db.query("SELECT c.label FROM judgment_evidence je JOIN claims c ON c.id=je.claim_id WHERE je.version_id=?", (outcome2["revision_ids"][0],))
+    ]
+    assert labels == ["公开披露"]
