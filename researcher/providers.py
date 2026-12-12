@@ -617,10 +617,18 @@ class Gateway:
                 db.execute("UPDATE usage SET status='interrupted' WHERE id=?", (usage_id,))
                 self.failed_operation(request_key, "unknown", "请求期间任务中断")
                 raise
+            except OSError as error:
+                db.execute("UPDATE usage SET status='failed' WHERE id=?", (usage_id,))
+                self.failed_operation(request_key, "failed", str(error)[:400] or type(error).__name__)
+                raise ResearchError(f"本机 CLI 进程启动失败：{error}") from None
             except (ValueError, ResearchError) as error:
                 amounts = self.settled_usage(operation, result, payload, failed=True)
                 db.execute("UPDATE usage SET status='failed',input_tokens=?,output_tokens=?,estimate=? WHERE id=?", (*amounts, usage_id))
                 self.failed_operation(request_key, "failed", str(error)[:400] or "请求未成功")
+                raise
+            except Exception as error:
+                db.execute("UPDATE usage SET status='failed' WHERE id=?", (usage_id,))
+                self.failed_operation(request_key, "failed", str(error)[:400] or type(error).__name__)
                 raise
         raise ResearchError("CLI 请求未完成")
 

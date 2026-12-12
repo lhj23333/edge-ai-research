@@ -93,7 +93,7 @@
           {% endif %}
         </div>
       </div>
-      <script type="application/json" id="cli-workbench-data">{{ cli_workbench_json|safe }}</script>
+      <script type="application/json" id="cli-workbench-data">{{ cli_workbench_data|tojson }}</script>
     </section>
 
     <section class="panel" id="api-providers">

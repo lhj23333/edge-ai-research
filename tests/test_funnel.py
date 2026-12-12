@@ -567,3 +567,62 @@ def test_gap_schedules_independently_of_feed_and_yields_to_manual_work(client, c
     assert claim_task(True)["id"] == manual
     with pytest.raises(YieldResearch):
         asyncio.run(run.recall({}))
+
+
+def test_inferred_date_backfills_future_and_pending_items_and_cluster_tolerates_null(tmp_path, served_folder):
+    from researcher.ingest.cluster import update_event
+    from researcher.ingest.funnel import resolve_publication
+
+    (tmp_path / "undated.html").write_text("<html><head><title>Undated</title></head><body><p>No date here.</p></body></html>", encoding="utf-8")
+    source_id = save_source(FeedConfig(key="test-inferred", name="Test Inferred", kind="rss", tier="T1", url=served_folder + "/feed.xml", publisher="test-inferred", enabled=True))
+    now = datetime.fromisoformat("2026-11-23T11:00:00+00:00")
+    future = now + timedelta(days=365)
+    policy = selection()
+
+    with db.transaction() as connection:
+        row = connection.execute("SELECT * FROM feed_sources WHERE id=?", (source_id,)).fetchone()
+        observe(connection, row, [Entry(url=served_folder + "/future.html", title="Future Post", summary="summary", published_at=future)], now, policy)
+    future_item = db.one("SELECT state,gate_reason,published_at,discovered_at FROM feed_items WHERE canonical_url=?", (served_folder + "/future.html",))
+    assert future_item["state"] == "discovered" and future_item["gate_reason"] == "inferred_date"
+    assert future_item["published_at"] == future_item["discovered_at"] == stamp(now)
+
+    # 模拟升级前遗留的 pending_date + published_at IS NULL 条目，重新观察与 resolve_publication 都必须回填发布时间。
+    pending_reobs_url = served_folder + "/legacy-pending.html"
+    pending_resolve_url = served_folder + "/undated.html"
+    discovered_str = stamp(now - timedelta(hours=1))
+    with db.transaction() as connection:
+        for url in (pending_reobs_url, pending_resolve_url):
+            item_id = connection.execute(
+                "INSERT INTO feed_items(source_id,canonical_url,original_url,title,summary,published_at,discovered_at,is_backfill,state,gate_reason,tier,category,publisher_key,updated_at) "
+                "VALUES(?,?,?,?,?,NULL,?,0,'pending_date','missing_date','T1','','test-inferred',?)",
+                (source_id, url, url, "Legacy Undated", "summary", discovered_str, discovered_str),
+            ).lastrowid
+            connection.execute("INSERT INTO feed_observations(source_id,item_id,seen_at) VALUES(?,?,?)", (source_id, item_id, discovered_str))
+        row = connection.execute("SELECT * FROM feed_sources WHERE id=?", (source_id,)).fetchone()
+        observe(connection, row, [Entry(url=pending_reobs_url, title="Legacy Undated", summary="summary", published_at=None)], now, policy)
+    reobs = db.one("SELECT state,gate_reason,published_at FROM feed_items WHERE canonical_url=?", (pending_reobs_url,))
+    assert reobs == {"state": "discovered", "gate_reason": "inferred_date", "published_at": discovered_str}
+
+    source_row = db.one("SELECT * FROM feed_sources WHERE id=?", (source_id,))
+    pending_item = db.one("SELECT * FROM feed_items WHERE canonical_url=?", (pending_resolve_url,))
+    async def run_resolve():
+        async with httpx.AsyncClient(trust_env=False) as client:
+            await resolve_publication(pending_item, source_row, client, policy)
+    asyncio.run(run_resolve())
+    resolved = db.one("SELECT state,gate_reason,published_at FROM feed_items WHERE canonical_url=?", (pending_resolve_url,))
+    assert resolved == {"state": "discovered", "gate_reason": "inferred_date", "published_at": discovered_str}
+
+    # 即使历史库中已存在 published_at IS NULL 的 clustered 条目，update_event 也不得抛出 TypeError。
+    with db.transaction() as connection:
+        event_id = connection.execute(
+            "INSERT INTO events(identity_key,event_type,title,what_happened,why_important,published_at,importance,created_at,updated_at) VALUES('feed:null-safe','其他','T','W','Y',?,3,?,?) RETURNING id",
+            (stamp(now), stamp(now), stamp(now)),
+        ).fetchone()[0]
+        output_json = station.encode(Writeup(title="T", summary="W", importance_reason="Y", event_type="其他").model_dump())
+        connection.execute(
+            "INSERT INTO feed_items(source_id,canonical_url,original_url,title,summary,published_at,discovered_at,is_backfill,state,tier,category,publisher_key,event_id,score,output_json,updated_at) "
+            "VALUES(?,?,?,?,?,NULL,?,0,'clustered','T1','','test-inferred',?,80,?,?)",
+            (source_id, served_folder + "/null-clustered.html", served_folder + "/null-clustered.html", "Null Clustered", "s", discovered_str, event_id, output_json, discovered_str),
+        )
+        update_event(connection, event_id, now, policy)
+    assert db.one("SELECT published_at FROM events WHERE id=?", (event_id,))["published_at"] == stamp(now)

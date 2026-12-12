@@ -859,3 +859,47 @@ def test_tick_preserves_topic_due_time_and_event_key_at_cost_redline(client, csr
 def test_source_reader_rejects_private_network(url):
     with pytest.raises(ResearchError):
         asyncio.run(public_url(url))
+
+
+def test_perform_resumes_pre_upgrade_checkpoint_at_removed_review_node():
+    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+    from langgraph.graph import END, START, StateGraph
+    from researcher.research_engine import DATA, State
+
+    cost_profile_for_research()
+    source, _, _, chunk = archived_hailo()
+    task_id = research.enqueue("interactive", {"main_question": "核查 Hailo-10H 规格"})
+    task = claim_task(True)
+    assert task["id"] == task_id
+
+    draft = Draft(
+        answer="Hailo-10H 官方规格整理完成。",
+        findings=[Finding(ref="f1", statement=source.content[:200], label="公开披露", chunk_ids=[chunk["chunk_id"]])],
+        complete=True,
+    )
+
+    async def seed_legacy_checkpoint():
+        legacy = StateGraph(State)
+        legacy.add_node("synthesize", lambda s: s)
+        legacy.add_node("review", lambda s: s)
+        legacy.add_node("commit", lambda s: s)
+        legacy.add_edge(START, "synthesize")
+        legacy.add_edge("synthesize", "review")
+        legacy.add_edge("review", "commit")
+        legacy.add_edge("commit", END)
+        async with AsyncSqliteSaver.from_conn_string(str(DATA / "researcher.sqlite3")) as saver:
+            graph = legacy.compile(checkpointer=saver)
+            cfg = {"configurable": {"thread_id": f"research:{task['id']}:{task['created_at']}"}}
+            await graph.aupdate_state(
+                cfg,
+                {"draft": draft.model_dump(), "chunks": [chunk], "memory": {}, "finish": {"reason": "done", "complete": True}, "round": 1, "errors": []},
+                as_node="synthesize",
+            )
+            snap = await graph.aget_state(cfg)
+            assert snap.next == ("review",)
+
+    asyncio.run(seed_legacy_checkpoint())
+    asyncio.run(perform(task))
+    finished = db.one("SELECT status,result_text FROM tasks WHERE id=?", (task_id,))
+    assert finished["status"] == "success"
+    assert "Hailo-10H 官方规格整理完成。" in finished["result_text"]

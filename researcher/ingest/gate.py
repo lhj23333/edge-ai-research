@@ -149,7 +149,7 @@ def observe(connection, source, entries, checked, policy):
             else:
                 state, reason = gate_date(entry.published_at, checked, checked, parse_date(source["published_after"]), first, policy,
                                           tier=owner["tier"], category=owner["category"])
-                if reason == "inferred_date" and not published:
+                if reason == "inferred_date":
                     published = timestamp
             track_mode = "history" if reason == "history_track" else "briefing"
             item_id = connection.execute(
@@ -166,7 +166,7 @@ def observe(connection, source, entries, checked, policy):
                          (existing["state"] == "gated_archive" and existing["gate_reason"] == "published_after")):
             published = parse_date(existing["published_at"]) or entry.published_at
             state, reason = publication_state(connection, existing, published, checked, policy)
-            published_at = stamp(published) if published else None
+            published_at = (existing["discovered_at"] or timestamp) if reason == "inferred_date" else (stamp(published) if published else None)
             if (published_at, state, reason) != (existing["published_at"], existing["state"], existing["gate_reason"]):
                 track_mode = "history" if reason == "history_track" else existing["track_mode"]
                 connection.execute("UPDATE feed_items SET published_at=?,state=?,gate_reason=?,track_mode=?,error='',next_attempt_at=NULL,updated_at=? WHERE id=?",

@@ -193,7 +193,9 @@ async def resolve_publication(item, source, client, policy):
             return
         published = parse_date(current["published_at"]) or published
         state, reason = publication_state(connection, current, published, checked, policy)
-        update = {"published_at": stamp(published) if published else None, "state": state, "gate_reason": reason,
+        inferred = current["discovered_at"] or stamp(checked)
+        published_at = inferred if reason == "inferred_date" else (stamp(published) if published else None)
+        update = {"published_at": published_at, "state": state, "gate_reason": reason,
                   "track_mode": "history" if reason == "history_track" else current["track_mode"]}
         connection.execute("UPDATE feed_items SET published_at=?,state=?,gate_reason=?,track_mode=?,error='',next_attempt_at=?,updated_at=? WHERE id=?",
                            (update["published_at"], update["state"], update["gate_reason"], update["track_mode"],

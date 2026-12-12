@@ -1133,6 +1133,12 @@ class ResearchRun:
                 "round": next_round, "calls": [], "no_progress": 0, "errors": [],
                 "finish": {}, "draft": {}, "outcome": {}, "degraded_reason": "", "degraded_detail": "",
             }
+        # 兼容升级前停在已移除 review 节点的旧断点：已有草稿且尚未 commit 时，直接进入 commit。
+        if state.get("draft") and not state.get("outcome") and not state.get("degraded_reason"):
+            return "synthesize", {
+                "draft": state["draft"],
+                "errors": [], "degraded_reason": "", "degraded_detail": "",
+            }
         return "plan", {
             "calls": [], "errors": [],
             "finish": state.get("finish") or {"reason": "继续整理已保存资料", "complete": True},
@@ -1234,7 +1240,7 @@ async def perform(task):
                 raise ResearchError("已有研究进度可能包含个人批注，请在会话中发起新一轮研究")
         if snapshot.values and run.topic_archive is not None and snapshot.values.get("archive_evidence_hash") != run.evidence_hash:
             run.evidence_hash = None
-        if snapshot.values and not snapshot.next:
+        if snapshot.values and (not snapshot.next or any(node not in graph.nodes for node in snapshot.next)):
             as_node, patch = run.restart_completed_state(snapshot.values)
             await graph.aupdate_state(config, patch, as_node=as_node)
         await graph.ainvoke(None if snapshot.values else {}, config, durability="sync")

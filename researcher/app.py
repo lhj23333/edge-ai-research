@@ -457,10 +457,22 @@ def setting_alias(request: Request):
     return RedirectResponse(request.url.replace(path="/settings"), status_code=308)
 
 
+def _saved_cli_profiles(config):
+    cli_profiles = {}
+    for item in config["profiles"]:
+        if item.get("transport") == "cli":
+            # 若存在多个同 provider 的历史 CLI 配置，优先展示当前激活项或最后一项。
+            if item["provider"] not in cli_profiles or item["id"] == config["active_profile"]:
+                cli_profiles[item["provider"]] = item
+    return cli_profiles
+
+
 @app.get("/api/cli/catalog")
 def cli_catalog_api(refresh: int = 0):
+    cli_profiles = _saved_cli_profiles(settings())
+    cli_paths = {provider: item.get("cli_path", "") for provider, item in cli_profiles.items()}
     return {
-        "catalogs": discover_all_cli_catalogs(force_refresh=bool(refresh)),
+        "catalogs": discover_all_cli_catalogs(cli_paths=cli_paths, force_refresh=bool(refresh)),
         "effort_labels": EFFORT_LABELS,
     }
 
@@ -469,27 +481,23 @@ def cli_catalog_api(refresh: int = 0):
 def settings_page(request: Request):
     config = settings()
     api_profiles = [item for item in config["profiles"] if item.get("transport", "api") != "cli"]
-    cli_profiles = {}
-    for item in config["profiles"]:
-        if item.get("transport") == "cli":
-            # 若存在多个同 provider 的历史 CLI 配置，优先展示当前激活项或最后一项。
-            if item["provider"] not in cli_profiles or item["id"] == config["active_profile"]:
-                cli_profiles[item["provider"]] = item
+    cli_profiles = _saved_cli_profiles(config)
     active_cli = active_cli_profile(config)
-    catalogs = discover_all_cli_catalogs()
-    workbench_payload = json.dumps({
+    cli_paths = {provider: item.get("cli_path", "") for provider, item in cli_profiles.items()}
+    catalogs = discover_all_cli_catalogs(cli_paths=cli_paths)
+    workbench_data = {
         "catalogs": catalogs,
         "profiles": cli_profiles,
         "active_profile_id": config["active_profile"],
         "active_cli_provider": active_cli.provider if active_cli else (next(iter(cli_profiles), "cli_codex")),
         "effort_labels": EFFORT_LABELS,
-    }, ensure_ascii=False)
+    }
     return page(request, "settings.html", title="模型与运行设置", config=config, usage=usage_summary(),
                 cost_profiles=COST_PROFILES, model_tiers=MODEL_TIERS, step_labels=STEP_LABELS,
                 effort_labels=EFFORT_LABELS,
                 routes=list(describe_routes(config)), route_usage={row["route"]: row for row in usage_summary(by_route=True)},
                 api_profiles=api_profiles, cli_profiles=cli_profiles, cli_catalogs=catalogs,
-                active_cli=active_cli, cli_workbench_json=workbench_payload)
+                active_cli=active_cli, cli_workbench_data=workbench_data)
 
 
 @app.post("/settings/cli")

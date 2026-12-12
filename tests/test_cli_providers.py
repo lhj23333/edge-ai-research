@@ -9,7 +9,17 @@ from pathlib import Path
 import pytest
 
 from researcher import db, research
-from researcher.cli_providers import CliUnavailableError, detect_cli, extract_json_text, resolve_cli_binary
+from researcher.cli_providers import (
+    AGY_ARG_LIMIT_BYTES,
+    CliTransientError,
+    CliUnavailableError,
+    _build_command,
+    _parse_codebuddy_output,
+    detect_cli,
+    extract_json_text,
+    resolve_cli_binary,
+    run_cli_prompt,
+)
 from researcher.config import (
     MODEL_STEPS,
     Profile,
@@ -372,3 +382,130 @@ def test_settings_web_form_saves_and_activates_cli_profile(client, csrf, tmp_pat
     dsml_raw = '<｜DSML｜ calls>\n<｜DSML｜ invoke name="StructuredOutput">\n<｜DSML｜ parameter name="keep" string="false">false</｜DSML｜ parameter>\n<｜DSML｜ parameter name="reason" string="true">无有效摘要</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>'
     assert json.loads(extract_json_text(dsml_raw)) == {"keep": False, "reason": "无有效摘要"}
     assert json.loads(extract_json_text('{"a": 1, "b": [2, 3,],}')) == {"a": 1, "b": [2, 3]}
+
+
+def test_antigravity_command_never_uses_auto_or_skip_permissions(tmp_path):
+    agy_bin = _write_agy_fixture(tmp_path)
+    profile = Profile(id="agy_safe", name="Agy", provider="cli_antigravity", cli_path=str(agy_bin))
+    for search, prompt in [(True, "Hailo-10H"), (False, "x" * (AGY_ARG_LIMIT_BYTES + 1024))]:
+        cmd, _, _ = _build_command(profile, str(agy_bin), prompt, tmp_path, search=search)
+        assert "--mode" in cmd and cmd[cmd.index("--mode") + 1] == "plan"
+        assert "auto" not in cmd
+        assert "--dangerously-skip-permissions" not in cmd
+
+
+def test_codebuddy_is_error_raises_or_avoids_returning_error_as_text():
+    # 即使前置存在 assistant 消息，is_error=true 的限流/普通错误也必须抛出异常而非当作模型正文返回。
+    rate_limit_envelope = json.dumps([
+        {"type": "message", "role": "assistant", "content": "准备检索..."},
+        {"type": "result", "is_error": True, "result": "Error: 429 rate limit exceeded"},
+    ])
+    with pytest.raises(CliTransientError):
+        _parse_codebuddy_output(rate_limit_envelope)
+
+    generic_err_envelope = json.dumps([
+        {"type": "message", "role": "assistant", "content": "正在分析..."},
+        {"type": "result", "is_error": True, "result": "Internal execution failure"},
+    ])
+    with pytest.raises(CliUnavailableError):
+        _parse_codebuddy_output(generic_err_envelope)
+
+    # 联网检索已采集 raw_sources 后若触达 max_turns，保留 sources 且不把错误字符串当作正文。
+    partial_search_envelope = json.dumps([
+        {"type": "tool_result", "content": {"url": "https://hailo.ai/products/", "title": "Hailo"}},
+        {"type": "result", "is_error": True, "result": "Reached max turns"},
+    ])
+    parsed = _parse_codebuddy_output(partial_search_envelope)
+    assert parsed.raw_sources and parsed.text == ""
+
+
+def test_settings_custom_cli_path_discovery_and_script_escape(client, csrf, tmp_path, monkeypatch):
+    import re
+
+    custom_dir = tmp_path / "isolated_bin"
+    custom_dir.mkdir()
+    codex_bin = _write_codex_fixture(custom_dir)
+    monkeypatch.setenv("PATH", str(tmp_path / "empty_path"))
+
+    xss_model = "gpt-5</script><img src=x onerror=alert(1)>"
+    resp = client.post(
+        "/settings/cli",
+        data={
+            "csrf": csrf,
+            "provider": "cli_codex",
+            "cli_path": str(codex_bin),
+            "model": xss_model,
+            "reasoning_effort": "high",
+            "activate": "yes",
+        },
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303
+
+    catalog_resp = client.get("/api/cli/catalog?refresh=1")
+    assert catalog_resp.status_code == 200
+    codex_cat = catalog_resp.json()["catalogs"]["cli_codex"]
+    assert codex_cat["available"] is True
+    assert codex_cat["path"] == str(codex_bin)
+
+    page = client.get("/settings")
+    assert page.status_code == 200
+    assert "</script><img" not in page.text
+    match = re.search(r'<script type="application/json" id="cli-workbench-data">(.*?)</script>', page.text, flags=re.DOTALL)
+    assert match is not None
+    embedded = json.loads(match.group(1))
+    assert embedded["profiles"]["cli_codex"]["model"] == xss_model
+    assert embedded["catalogs"]["cli_codex"]["available"] is True
+
+
+def test_execute_cli_oserror_marks_usage_and_operation_failed(tmp_path):
+    codex_bin = _write_codex_fixture(tmp_path)
+    profile = Profile(id="codex_oserr", name="Codex", provider="cli_codex", cli_path=str(codex_bin))
+    save_profile(profile)
+    task_id = db.execute(
+        "INSERT INTO tasks(kind,status,profile_id,profile_fingerprint,provider,model,created_at) VALUES('interactive','running',?,?,?,?,?)",
+        (profile.id, fingerprint(profile), profile.provider, profile.model, db.now()),
+    )
+    gw = Gateway(profile, task_id)
+
+    async def failing_invoker(_timeout):
+        raise OSError("Argument list too long")
+
+    with pytest.raises(ResearchError, match="进程启动失败"):
+        asyncio.run(gw.execute_cli("cli://cli_codex/complete", {"messages": []}, "chat", "oserr:0", failing_invoker))
+
+    assert db.one("SELECT status FROM usage WHERE task_id=?", (task_id,))["status"] == "failed"
+    assert db.one("SELECT status FROM research_operations WHERE task_id=? AND operation_key=?", (task_id, "oserr:0"))["status"] == "failed"
+
+
+def test_run_cli_prompt_offloads_build_command_off_event_loop(tmp_path, monkeypatch):
+    import time as time_mod
+    from researcher import cli_providers
+
+    codex_bin = _write_codex_fixture(tmp_path)
+    profile = Profile(id="codex_async", name="Codex", provider="cli_codex", cli_path=str(codex_bin))
+    orig_build = cli_providers._build_command
+
+    def slow_build(*args, **kwargs):
+        time_mod.sleep(0.15)
+        return orig_build(*args, **kwargs)
+
+    monkeypatch.setattr(cli_providers, "_build_command", slow_build)
+
+    async def scenario():
+        ticks = 0
+
+        async def ticker():
+            nonlocal ticks
+            for _ in range(5):
+                await asyncio.sleep(0.02)
+                ticks += 1
+
+        tick_task = asyncio.create_task(ticker())
+        result = await run_cli_prompt(profile, "hello", timeout=15.0)
+        await tick_task
+        return result, ticks
+
+    result, ticks = asyncio.run(scenario())
+    assert "连接成功" in result.text
+    assert ticks == 5

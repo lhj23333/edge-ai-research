@@ -434,8 +434,16 @@ def discover_cli_catalog(provider: str, cli_path: str = "", *, force_refresh: bo
     return catalog
 
 
-def discover_all_cli_catalogs(*, force_refresh: bool = False) -> dict[str, dict]:
-    return {provider: discover_cli_catalog(provider, force_refresh=force_refresh) for provider in CLI_PRESETS}
+def discover_all_cli_catalogs(
+    *,
+    cli_paths: dict[str, str] | None = None,
+    force_refresh: bool = False,
+) -> dict[str, dict]:
+    paths = cli_paths or {}
+    return {
+        provider: discover_cli_catalog(provider, paths.get(provider, ""), force_refresh=force_refresh)
+        for provider in CLI_PRESETS
+    }
 
 
 def resolve_cli_model_and_effort(provider: str, model: str, effort: str | None, cli_path: str = "") -> tuple[str, str | None]:
@@ -1006,17 +1014,22 @@ def _parse_codebuddy_output(stdout: str) -> CliInvocationResult:
         result_obj = data
     assistant_text = next((t for t in reversed(assistant_texts) if t), "")
     if isinstance(result_obj, dict):
-        if result_obj.get("is_error") and not (assistant_text or raw_sources):
+        is_error = bool(result_obj.get("is_error"))
+        if is_error:
             err_text = str(result_obj.get("result") or result_obj.get("error") or "CodeBuddy 返回错误")
             lower = err_text.lower()
             if any(p in lower for p in AUTH_PATTERNS):
                 raise CliUnavailableError(f"CodeBuddy CLI 尚未登录或会话已过期：{err_text[:200]}")
             if any(p in lower for p in TRANSIENT_PATTERNS):
                 raise CliTransientError(f"CodeBuddy CLI 暂时受限：{err_text[:200]}")
-            raise CliUnavailableError(f"CodeBuddy CLI 执行失败：{err_text[:240]}")
+            if not raw_sources:
+                raise CliUnavailableError(f"CodeBuddy CLI 执行失败：{err_text[:240]}")
         structured_out = result_obj.get("structured_output")
         if structured_out is not None:
             text = json.dumps(structured_out, ensure_ascii=False) if isinstance(structured_out, (dict, list)) else str(structured_out).strip()
+        elif is_error:
+            # 仅当联网检索已收集到 raw_sources 时允许降级返回，且不将错误消息当作模型正文。
+            text = assistant_text
         else:
             text = str(result_obj.get("result") or assistant_text or "").strip()
         u = result_obj.get("usage") if isinstance(result_obj.get("usage"), dict) else {}
@@ -1096,11 +1109,9 @@ def _build_command(
     if provider == "cli_antigravity":
         prompt_bytes = prompt.encode("utf-8")
         use_file_prompt = len(prompt_bytes) > AGY_ARG_LIMIT_BYTES
-        cmd = [binary, "--output-format", "json", "--sandbox", "--disable-slash-commands"]
-        if search or use_file_prompt:
-            cmd += ["--mode", "auto", "--dangerously-skip-permissions"]
-        else:
-            cmd += ["--mode", "plan"]
+        # 始终使用只读 plan 模式 + sandbox，禁止 --mode auto / --dangerously-skip-permissions，
+        # 防止超长提示词或检索网页中的提示词注入执行未授权工具。
+        cmd = [binary, "--output-format", "json", "--sandbox", "--disable-slash-commands", "--mode", "plan"]
         if resolved_model:
             cmd += ["--model", resolved_model]
         if mapped_effort:
@@ -1205,7 +1216,8 @@ async def run_cli_prompt(
         with tempfile.TemporaryDirectory(prefix=f"{profile.provider}-", dir=tmp_root) as raw_dir:
             tmpdir = Path(raw_dir)
             tmpdir.chmod(0o700)
-            cmd, stdin_bytes, out_file = _build_command(
+            cmd, stdin_bytes, out_file = await asyncio.to_thread(
+                _build_command,
                 profile,
                 binary,
                 prompt,

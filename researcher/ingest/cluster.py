@@ -119,9 +119,10 @@ def update_event(connection, event_id, now, policy, *, manual_assignment=False):
         connection.execute("UPDATE events SET representative_document_id=? WHERE id=?", (top["document_id"], event_id))
         return
     summary = station.decode(top["output_json"])
-    first = min(row["published_at"] for row in items)
+    dated = [row["published_at"] for row in items if row["published_at"]]
     if event["published_at"]:
-        first = min(first, event["published_at"])
+        dated.append(event["published_at"])
+    first = min(dated) if dated else None
     connection.execute("UPDATE events SET representative_document_id=?,title=?,what_happened=?,why_important=?,event_type=?,product_version=?,published_at=? WHERE id=?",
                        (top["document_id"], summary["title"], summary["summary"], summary["importance_reason"], summary["event_type"], summary["version"], first, event_id))
     station.sync_event_tags(connection, event_id, summary["event_type"], summary.get("tags"))
