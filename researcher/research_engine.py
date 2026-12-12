@@ -248,6 +248,7 @@ class State(TypedDict, total=False):
     degraded_reason: str
     degraded_detail: str
     archive_evidence_hash: str | None
+    synthesis_attempt: int
 
 
 def supported_knowledge(connection, result):
@@ -691,7 +692,8 @@ class ResearchRun:
         if state["finish"].get("needs_input"):
             draft = Draft(complete=False, completion_notes=state["finish"]["needs_input"])
             return {"draft": draft.model_dump()}
-        request_key = "synthesis:json:" + self.prompt_version
+        attempt = int(state.get("synthesis_attempt") or 0)
+        request_key = self._synthesis_key(attempt)
         if self.saved_request(request_key) is None:
             error = self.gateway.reached_cost_redline()
             if not error and not self.gateway.remaining():
@@ -1132,7 +1134,20 @@ class ResearchRun:
                 db.execute("UPDATE research_experiences SET useful_count=useful_count+?,failure_count=failure_count+? WHERE id=?", (int(bool(result["knowledge_ids"])), int(not result["complete"]), experience["id"]))
         return True
 
+    def _synthesis_key(self, attempt=0):
+        return f"synthesis:json:{self.prompt_version}" if attempt <= 0 else f"synthesis:json:{self.prompt_version}:{attempt}"
+
+    def _next_synthesis_attempt(self, state):
+        attempt = int(state.get("synthesis_attempt") or 0)
+        while db.one(
+            "SELECT id FROM research_operations WHERE task_id=? AND operation_key=? AND status='success'",
+            (self.task["id"], self._synthesis_key(attempt)),
+        ):
+            attempt += 1
+        return attempt
+
     def restart_completed_state(self, state):
+        next_attempt = self._next_synthesis_attempt(state)
         if not state.get("chunks") or bool(state.get("finish", {}).get("needs_input")):
             next_round = state.get("round", 0)
             while db.one(
@@ -1143,6 +1158,7 @@ class ResearchRun:
             return "recall", {
                 "round": next_round, "calls": [], "no_progress": 0, "errors": [],
                 "finish": {}, "draft": {}, "outcome": {}, "degraded_reason": "", "degraded_detail": "",
+                "synthesis_attempt": next_attempt,
             }
         # 兼容升级前停在已移除 review 节点的旧断点：已有草稿且尚未 commit 时，直接进入 commit。
         if state.get("draft") and not state.get("outcome") and not state.get("degraded_reason"):
@@ -1154,6 +1170,7 @@ class ResearchRun:
             "calls": [], "errors": [],
             "finish": state.get("finish") or {"reason": "继续整理已保存资料", "complete": True},
             "draft": {}, "outcome": {}, "degraded_reason": "", "degraded_detail": "",
+            "synthesis_attempt": next_attempt,
         }
 
     def reusable_result(self):
@@ -1189,14 +1206,33 @@ def save_research_event(event, chunks, claim_ids, scope):
     event_type = event.event_type if event.event_type in selection().event_types else "其他"
     valid_topics = sorted(set(event.topic_ids) & {item["id"] for item in scope.get("topics", [])})
     existing_event_id = event.existing_event_id
+    identity_key = event.identity_key
     if existing_event_id:
         existing = db.one("SELECT identity_key,event_type,product_version FROM events WHERE id=? AND state='active' AND canonical_event_id IS NULL", (existing_event_id,))
-        if not existing:
+        normalized_key = station.normalized(identity_key)
+        aliases = {
+            row["identity_key"]
+            for row in db.query("SELECT identity_key FROM event_aliases WHERE event_id=?", (existing_event_id,))
+        } if existing else set()
+        if existing:
+            aliases.add(existing["identity_key"])
+        version_conflict = bool(
+            existing
+            and event.version
+            and existing["product_version"]
+            and station.normalized(event.version) != station.normalized(existing["product_version"])
+        )
+        type_conflict = bool(existing and event_type != existing["event_type"])
+        incompatible = not existing or normalized_key not in aliases or type_conflict or version_conflict
+        if incompatible:
+            if existing and normalized_key in aliases:
+                suffix = event.version if version_conflict else event_type
+                identity_key = f"{identity_key}|{suffix}"
             existing_event_id = None
     occurred = supported_event_date(event.occurred_at, chunks)
     entities = [station.entity(item.kind, item.name) for item in event.entities]
     return station.add_event(
-        {**event.model_dump(), "event_type": event_type, "topic_ids": valid_topics, "occurred_at": occurred, "background": True},
+        {**event.model_dump(), "identity_key": identity_key, "event_type": event_type, "topic_ids": valid_topics, "occurred_at": occurred, "background": True},
         claim_ids, entities, valid_topics, existing_event_id,
     )
 

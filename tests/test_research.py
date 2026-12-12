@@ -1038,3 +1038,123 @@ def test_non_factual_judgment_evidence_is_filtered_without_failing_commit(topic)
         for row in db.query("SELECT c.label FROM judgment_evidence je JOIN claims c ON c.id=je.claim_id WHERE je.version_id=?", (outcome2["revision_ids"][0],))
     ]
     assert labels == ["公开披露"]
+
+
+def test_continuing_partial_research_uses_fresh_synthesis_key_and_completes(local_gateway):
+    base_url, endpoints, received = local_gateway
+    profile = Profile(
+        id="ds", name="DeepSeek", provider="deepseek", base_url=base_url, model="deepseek-chat",
+        chat_verified=db.now(), search_verified=db.now(), input_price=1, output_price=2,
+    )
+    save_profile(profile, secrets.token_urlsafe())
+    cfg = settings()
+    cfg["cost_profile"] = "eco"
+    cfg["research"]["device"] = "cpu"
+    write_json("config.json", cfg)
+    source, _, _, chunk = archived_hailo()
+
+    synthesis_calls = []
+
+    def sse_reply(content, usage):
+        frame = {"choices": [{"index": 0, "delta": {"role": "assistant", "content": content}, "finish_reason": "stop"}], "usage": usage}
+        return (f"data: {station.encode(frame)}\n\ndata: [DONE]\n\n").encode()
+
+    def chat_handler(request):
+        if request.get("tools"):
+            usage = {"prompt_tokens": 50, "completion_tokens": 20}
+            text = "资料已足够进入整理"
+            if request.get("stream"):
+                return 200, sse_reply(text, usage)
+            return 200, {"choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": text}}], "usage": usage}
+        synthesis_calls.append(request)
+        if len(synthesis_calls) == 1:
+            draft_payload = {
+                "draft": {
+                    "answer": "首轮仅完成初步整理，仍有关键参数待核实。",
+                    "findings": [{"ref": "f1", "statement": source.content[:200], "label": "公开披露", "chunk_ids": [chunk["chunk_id"]]}],
+                    "complete": False,
+                    "completion_notes": "首轮未完成。",
+                }
+            }
+        else:
+            draft_payload = {
+                "draft": {
+                    "answer": "续跑后已完成完整核实与整理。",
+                    "findings": [{"ref": "f1", "statement": source.content[:200], "label": "公开披露", "chunk_ids": [chunk["chunk_id"]]}],
+                    "complete": True,
+                    "completion_notes": "续跑完成。",
+                }
+            }
+        usage = {"prompt_tokens": 80, "completion_tokens": 40}
+        encoded = station.encode(draft_payload)
+        if request.get("stream"):
+            return 200, sse_reply(encoded, usage)
+        return 200, {"choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": encoded}}], "usage": usage}
+
+    endpoints["/chat/completions"] = chat_handler
+    task_id = research.enqueue("interactive", {"main_question": "核查 Hailo-10H 公开资料", "chunk_ids": [chunk["chunk_id"]]})
+    asyncio.run(perform(claim_task(True)))
+    first_task = db.one("SELECT status,result_text FROM tasks WHERE id=?", (task_id,))
+    assert first_task["status"] == "partial"
+    assert "首轮仅完成初步整理" in first_task["result_text"]
+    assert len(synthesis_calls) == 1
+
+    # 不修改模型设置直接继续执行，必须使用新的 synthesis operation_key 发起新一轮整理并完成。
+    research.retry(task_id)
+    asyncio.run(perform(claim_task(True)))
+    second_task = db.one("SELECT status,result_text FROM tasks WHERE id=?", (task_id,))
+    assert second_task["status"] == "success"
+    assert "续跑后已完成完整核实与整理" in second_task["result_text"]
+    assert len(synthesis_calls) == 2
+    synth_keys = [
+        row["operation_key"]
+        for row in db.query("SELECT operation_key FROM research_operations WHERE task_id=? AND kind='synthesis' ORDER BY id", (task_id,))
+    ]
+    assert len(synth_keys) == 2 and synth_keys[0] != synth_keys[1]
+
+
+def test_save_research_event_validates_identity_type_and_version_before_reusing_existing_id(topic):
+    from researcher.research_engine import save_research_event
+    from researcher.research_models import ExtractEvent
+
+    source, document_id, version_id, chunk = archived_hailo()
+    claim_id = station.save_claim(document_id, version_id, source.content[:200], source.content, "公开披露")
+    scope = {"topics": [topic], "entities": []}
+
+    v4 = ExtractEvent(
+        identity_key="hailo|hailort|v4.18",
+        event_type="软件更新",
+        version="4.18",
+        title="HailoRT 4.18 发布",
+        what_happened="Hailo 发布 HailoRT 4.18 软件套件。",
+        topic_ids=[topic["id"]],
+    )
+    v4_id, created = save_research_event(v4, [chunk], [claim_id], scope)
+    assert created is True
+
+    # 1. 兼容的 identity_key + event_type + version 可正常复用原事件。
+    v4_same = v4.model_copy(update={"existing_event_id": v4_id})
+    reused_id, created_same = save_research_event(v4_same, [chunk], [claim_id], scope)
+    assert reused_id == v4_id and created_same is False
+
+    # 2. 不同身份与版本误指 existing_event_id 时，必须另建事件且不得污染原事件别名。
+    v5_distinct = ExtractEvent(
+        identity_key="hailo|hailort|v5.0",
+        existing_event_id=v4_id,
+        event_type="软件更新",
+        version="5.0",
+        title="HailoRT 5.0 发布",
+        what_happened="Hailo 发布 HailoRT 5.0 新大版本。",
+        topic_ids=[topic["id"]],
+    )
+    v5_id, created_v5 = save_research_event(v5_distinct, [chunk], [claim_id], scope)
+    assert v5_id != v4_id and created_v5 is True
+    v4_aliases = {row["identity_key"] for row in db.query("SELECT identity_key FROM event_aliases WHERE event_id=?", (v4_id,))}
+    assert station.normalized("hailo|hailort|v5.0") not in v4_aliases
+
+    # 3. 即使 identity_key 相同但版本号冲突，也必须拆分为独立事件而非并入旧版本。
+    v5_same_key = v4.model_copy(update={"existing_event_id": v4_id, "version": "5.1", "title": "HailoRT 5.1 发布"})
+    v51_id, created_v51 = save_research_event(v5_same_key, [chunk], [claim_id], scope)
+    assert v51_id not in {v4_id, v5_id} and created_v51 is True
+    assert db.one("SELECT product_version FROM events WHERE id=?", (v4_id,))["product_version"] == "4.18"
+    assert db.one("SELECT product_version FROM events WHERE id=?", (v51_id,))["product_version"] == "5.1"
