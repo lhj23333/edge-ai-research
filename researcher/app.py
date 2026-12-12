@@ -85,17 +85,13 @@ TONES = {
     "初步判断": "accent", "得到加强": "success", "需要修正": "warning", "存在争议": "danger",
     "支持": "success", "反对": "danger",
 }
-KIND_KEYS = {"厂商": "company", "产品": "product", "应用场景": "scenario", "技术路线": "route", "软件生态": "software"}
+from .atlas import PRODUCTS
+KIND_KEYS = {**dict.fromkeys(PRODUCTS, "product"),"厂商":"company","业务场景":"scenario","计算架构":"route","软件":"software"}
 NAVIGATION = (
     {"label": "Workspace", "links": (
         {"href": "/", "label": "今日简报", "icon": "overview", "match": ("/",)},
         {"href": "/updates", "label": "行业动态", "icon": "pulse", "match": ("/updates", "/events")},
-        {"href": "/map", "label": "认知地图", "icon": "graph", "match": ("/map", "/knowledge")},
-    )},
-    {"label": "Hardware", "links": (
-        {"href": "/companies", "label": "厂商与产品", "icon": "chip", "match": ("/companies", "/entities"), "children": (
-            {"href": "/compare", "label": "产品对比", "match": ("/compare",)},
-        )},
+        {"href": "/map", "label": "产业地图", "icon": "graph", "match": ("/map", "/knowledge")},
         {"href": "/evidence", "label": "证据管理", "icon": "evidence", "match": ("/evidence", "/documents")},
     )},
     {"label": "Research", "links": (
@@ -410,6 +406,9 @@ def task_page(request: Request, task_id: RecordId):
         calls=db.query("SELECT * FROM usage WHERE task_id=? ORDER BY id", (task_id,)),
         steps=db.query("SELECT * FROM task_steps WHERE task_id=? ORDER BY id", (task_id,)),
         operations=operations,
+        industry_facts=db.query("""SELECT DISTINCT f.id,a.name source,f.predicate,b.name target,f.status
+            FROM fact_evidence e JOIN facts f ON f.id=e.fact_id JOIN entities a ON a.id=f.subject
+            JOIN entities b ON b.id=f.object WHERE e.task_id=? ORDER BY f.id""",(task_id,)) if task["kind"]=="industry" else [],
         coverage=db.query("SELECT c.* FROM coverage_checks c JOIN collection_runs r ON r.id=c.run_id WHERE r.task_id=? ORDER BY c.id", (task_id,)),
         feed_runs=db.query("SELECT r.*,s.name FROM feed_runs r JOIN feed_sources s ON s.id=r.source_id WHERE r.task_id=? ORDER BY r.id", (task_id,)),
         documents=task_documents(task_id))
@@ -446,6 +445,9 @@ def cancel_task(task_id: RecordId, form=Depends(form_data)):
                            "AND EXISTS(SELECT 1 FROM tasks WHERE id=? AND status='cancelled')", (task_id, task_id))
         if task["status"] == "queued" and task["session_id"]:
             connection.execute("UPDATE research_sessions SET status='cancelled',updated_at=? WHERE id=?", (db.now(), task["session_id"]))
+    if task["status"] == "queued" and task["kind"] == "industry":
+        from .atlas_jobs import finish_job
+        finish_job(task)
     if task["status"] == "queued" and task["session_id"]:
         from .research import finish_gap
         finish_gap(task, False)
@@ -694,3 +696,7 @@ register_research(app, page, form_data, redirect, required, text)
 from .ingest.web import register as register_ingest
 
 register_ingest(app, page, form_data, redirect, required, text)
+
+from .atlas_web import register as register_industry
+
+register_industry(app, page, form_data, redirect, text)

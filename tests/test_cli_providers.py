@@ -4,6 +4,7 @@ import os
 import secrets
 import stat
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -258,14 +259,14 @@ def test_cli_multi_tool_bridging_large_prompt_sandbox_and_cost_redline(tmp_path)
     assert len(calls) == 1 and calls[0]["function"]["name"] == "search_knowledge"
     assert json.loads(calls[0]["function"]["arguments"])["query"] == "Hailo-10H 算力"
 
-    # 2. 超大 Prompt（> 180KB）经 stdin 传递与空沙箱目录隔离（cwd 独立于仓库目录之外）。
+    # 2. 超大 Prompt（> 180KB）经 stdin 传递与空沙箱目录隔离（cwd 使用独立的系统临时目录）。
     huge = "端侧推理测试数据 " * 15000
     huge_reply = asyncio.run(gw.complete([{"role": "user", "content": huge}], request_key="huge:0"))
     assert "连接成功" in huge_reply.text
     sandbox_cwd = Path(huge_reply.text.split("|cwd=")[1].split("|")[0])
-    repo_root = Path(__file__).resolve().parents[1]
-    assert "researcher-cli-" in str(sandbox_cwd)
-    assert repo_root != sandbox_cwd and repo_root not in sandbox_cwd.parents
+    assert sandbox_cwd.parent == Path(tempfile.gettempdir()) / f"researcher-cli-{os.getuid()}"
+    assert not sandbox_cwd.is_relative_to(db.DATA)
+    assert not sandbox_cwd.exists()
 
     # 3. Antigravity 超大 Prompt 自动走临时目录 prompt.txt，避免 ARG_MAX 限制。
     agy_gw = Gateway(agy_profile, task_id)

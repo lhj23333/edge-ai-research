@@ -13,7 +13,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from .config import CLI_PRESETS, DATA, Profile, prepare_data
+from .config import CLI_PRESETS, Profile, prepare_data
 
 ALLOWED_BINARIES = {
     "cli_codex": ("codex",),
@@ -1195,8 +1195,7 @@ async def run_cli_prompt(
 ) -> CliInvocationResult:
     binary = resolve_cli_binary(profile.provider, profile.cli_path)
     prepare_data()
-    # 沙箱目录优先建在 /tmp 下（独立于项目仓库与 .work），防止 CLI 向上遍历父目录读取仓库源码或 .git。
-    base_tmp = Path("/tmp") if Path("/tmp").is_dir() and os.access("/tmp", os.W_OK) else Path(tempfile.gettempdir())
+    base_tmp = Path(tempfile.gettempdir())
     tmp_root = base_tmp / f"researcher-cli-{os.getuid()}"
     tmp_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp_root.chmod(0o700)

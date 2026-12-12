@@ -1,14 +1,14 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
-from typing import Literal
 
 import httpx
 from lxml import etree
+from ..atlas import Kind
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 from pypdf.errors import PdfReadError
 
 from .. import continuity, db, knowledge, station
-from ..config import resolve_route, settings
+from ..config import resolve_route
 from ..industry import prompt
 from ..providers import BudgetExceeded, Gateway, ResearchError, UnknownOutcome, completion_choice, completion_text, structured_json, yield_to_manual
 from .collectors import article, article_date, detail_date, matches_prefix, parse_date, source_config, stamp
@@ -34,7 +34,7 @@ class Score(Assessment):
 
 class NamedEntity(BaseModel):
     model_config = ConfigDict(extra="ignore")
-    kind: Literal["厂商", "产品", "应用场景", "技术路线", "软件生态"] = "产品"
+    kind: Kind = "产品系列"
     name: str = Field(min_length=1, max_length=120)
 
 

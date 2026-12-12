@@ -1,0 +1,46 @@
+{% from 'macros.html' import token with context %}
+<div class="layout-split">
+  <section class="panel stack">
+    <h2>一手资料入口</h2>
+    <p>手动获取会归档当前原文并核验事实。定期检查需开启自动采集，按请求和费用预算运行。</p>
+    {% for s in [none]+sources %}
+    <article class="list-item">
+      {% if s %}<div class="actions">
+        <a href="{{ s.url }}" target="_blank" rel="noopener noreferrer">{{ s.name }} ↗</a>
+        <form method="post" action="/api/industry/research">{{ token() }}<button name="source" value="{{ s.id }}" class="button">立即获取</button></form>
+        <small>{{ '每 ' ~ s.interval_days ~ ' 天' if s.enabled else '手动' }} · {{ s.message or '尚未检查' }}</small>
+      </div>{% endif %}
+      <details><summary>{{ '调整入口与周期' if s else '添加资料入口' }}</summary>
+        <form method="post" action="/api/industry/edits" class="stack-form">
+          {{ token() }}<input type="hidden" name="action" value="source">
+          <label>名称<input required name="name" value="{{ s.name if s }}"></label>
+          <label>公开网址<input type="url" name="url" required value="{{ s.url if s }}" {{ 'readonly' if s }}></label>
+          <label>检查周期（天）<input type="number" name="days" min="1" max="365" value="{{ s.interval_days if s else 7 }}"></label>
+          <label><input name="enabled" type="checkbox" {{ 'checked' if s and s.enabled }}>定期检查</label>
+          <button class="button">保存</button>
+        </form>
+      </details>
+    </article>
+    {% endfor %}
+  </section>
+  <aside class="stack">
+    <form class="panel stack-form" action="/api/industry/research" method="post">{{ token() }}
+      <label>搜索与核验<textarea name="question" required placeholder="输入具体型号、平台或下游采用问题"></textarea></label>
+      <button class="button primary">检索公开资料</button>
+    </form>
+    <form class="panel stack-form" action="/api/industry/edits" method="post">{{ token() }}
+      <label>补充术语<select name="category">{% for k in catalog.terms %}<option>{{ k }}</option>{% endfor %}</select></label>
+      <input name="term" required placeholder="新术语"><button name="action" value="term" class="button">添加术语</button>
+    </form>
+    <section class="panel stack"><h2>最近任务</h2>
+      {% for j in jobs %}<a href="/tasks/{{ j.id }}">#{{ j.id }} · {{ j.error or j.progress or j.status }}</a>{% endfor %}
+    </section>
+    <section class="panel stack">
+      <h2>本地资料队列</h2>
+      <div class="chips">{% for q in queue %}<span class="badge">{{ {'ready':'等待','history':'历史资料','done':'完成','failed':'失败'}.get(q.status,q.status) }} {{ q.n }}</span>{% endfor %}</div>
+      {% for q in waiting %}<form method="post" class="list-item" action="/api/industry/research">{{ token() }}
+        <button class="button" name="version" value="{{ q.version_id }}">处理版本 {{ q.version_id }}</button>
+        {{ q.title }}<small>{{ q.reason }}</small></form>{% endfor %}
+    </section>
+  </aside>
+</div>

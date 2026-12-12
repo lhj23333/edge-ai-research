@@ -58,6 +58,7 @@ def evidence_hash(connection, kind, identifier, *, archive_versions=None):
     """, (identifier, kind, kind, identifier, kind, identifier, kind, identifier,
           encode(archive_versions or []), archive_versions is None))
     documents = [tuple(row) for row in rows]
+    documents.extend(tuple(row) for row in connection.execute("SELECT id,revision,subject,object FROM current_facts ORDER BY id"))
     return digest(documents if archive_versions is None else [documents, archive_versions])
 
 

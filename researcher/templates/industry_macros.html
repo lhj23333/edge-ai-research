@@ -1,0 +1,47 @@
+{% from 'macros.html' import token with context %}
+{% macro detail(d) %}
+{% for key in ['role','interface','level','date','field','value'] %}{% if d[key] %}<span>{{ d[key] }}</span> {% endif %}{% endfor %}
+{% if d.quantity %}<span>× {{ d.quantity }}</span>{% endif %}
+{% for k,v in d.get('conditions',{}).items() %}<span class="badge">{{ k }} · {{ v }}</span> {% endfor %}
+{% endmacro %}
+
+{% macro relation(f) %}
+<div class="industry-link">
+  <a href="/map/entity/{{ f.subject }}">{{ f.source }}<small>{{ f.source_kind }}</small></a>
+  <a class="industry-verb" href="/map/fact/{{ f.id }}">{{ f.predicate }} →<small>查看依据</small></a>
+  {% if f.predicate!='规格' %}<a href="/map/entity/{{ f.object }}">{{ f.target }}<small>{{ f.target_kind }}</small></a>{% endif %}
+  {% if f.details %}<div class="industry-detail">{{ detail(f.details) }}</div>{% endif %}
+</div>
+{% endmacro %}
+
+{% macro editor(catalog,kinds,f=none) %}
+<details class="panel" id="add-fact">
+  <summary>{{ '更正这条事实' if f else '从原文补充事实' }}</summary>
+  <form class="stack-form section-space" action="/api/industry/edits" method="post">
+    {{ token() }}<input type="hidden" name="action" value="fact">
+    {% if f %}<input type="hidden" name="replace" value="{{ f.id }}"><input type="hidden" name="revision" value="{{ f.revision }}">{% endif %}
+    {% for side,label in [('source','主体'),('target','对象')] %}
+      {% if loop.last %}<label>关系<select name="predicate">{% for verb in catalog.relations %}<option {{ 'selected' if f and f.predicate==verb }}>{{ verb }}</option>{% endfor %}</select></label>{% endif %}
+      <div class="industry-fields">
+        <label>{{ label }}类别<select name="{{ side }}_kind">{% for k in kinds %}<option {{ 'selected' if f and f[side+'_kind']==k }}>{{ k }}</option>{% endfor %}</select></label>
+        <label>名称或型号<input required name="{{ side }}_name" value="{{ f[side] if f }}"></label>
+        {% for key,title in [('brand','品牌'),('variant','具体版本')] %}<label>{{ title }}<input name="{{ side }}_{{ key }}" value="{{ f[side+'_'+key] if f }}"></label>{% endfor %}
+      </div>
+    {% endfor %}
+    <label>条件与参数 JSON<textarea name="details" rows="2">{{ (f.details if f else {})|tojson }}</textarea></label>
+    <small>可填写 role、quantity、interface、date、level、conditions。规格的主体和对象相同，需提供 field 和 value。兼容依据 level 可填厂商声明、厂商验证、第三方实测或商业集成。</small>
+    <label>当前版本片段编号<input name="chunk_id" type="number" min="1" required value="{{ f.references[0].chunk_id if f and f.references else request.query_params.get('chunk','') }}"></label>
+    <label>连续原文<textarea name="quote" required minlength="4" rows="3">{{ f.references[0].excerpt if f and f.references }}</textarea></label>
+    <label>核对说明<input name="reason" required></label>
+    <button class="button primary">保存人工核对结果</button>
+  </form>
+</details>
+{% endmacro %}
+
+{% macro entity_form(item,action,label) %}
+<form action="/api/industry/edits" method="post" class="actions">{{ token() }}
+<input type="hidden" name="id" value="{{ item.id }}"><input type="hidden" name="stamp" value="{{ item.updated_at }}">
+{% if action=='merge' %}<input type="number" min="1" required name="target" aria-label="保留档案编号" placeholder="保留档案编号">{% endif %}
+<button class="button" name="action" value="{{ action }}">{{ label }}</button>
+</form>
+{% endmacro %}

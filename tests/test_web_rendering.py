@@ -37,7 +37,7 @@ def test_running_renderer_keeps_its_templates(tmp_path):
 @pytest.mark.parametrize(("path", "template"), [
     ("/", "home.html"), ("/research", "research.html"), ("/admin/eval", "admin_eval.html"),
     ("/admin/funnel", "admin_funnel.html"), ("/admin/sources", "admin_sources.html"),
-    ("/evidence", "evidence.html"), ("/compare", "compare.html"),
+    ("/evidence", "evidence.html"), ("/map?view=compare", "map.html"),
 ])
 def test_core_pages_render(client, path, template):
     response = client.get(path)

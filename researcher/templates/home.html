@@ -4,7 +4,7 @@
 {% block content %}
 {% set run_states = {'complete':'已完成','partial':'部分完成','failed':'采集失败','running':'进行中','never':'未运行'} %}
 {% call page_header(day, '今日简报', '端侧与边缘推理独立 AI 加速器的变化、影响与待核实问题。') %}
-  <a class="button" href="/compare{{ '?' ~ compare_query if compare_query else '' }}">{{ icon('bars') }}比较产品</a>
+  <a class="button" href="/map?view=compare">{{ icon('bars') }}比较产品</a>
   <a class="button primary" href="/updates">查看全部动态{{ icon('arrow-right') }}</a>
 {% endcall %}
 
@@ -31,13 +31,13 @@
 {% elif station.last_status=='partial' %}<div class="alert tone-warning">{{ icon('info') }}<p>部分信源抓取失败。查看<a href="/admin/sources">信源状态</a>。</p></div>{% endif %}
 
 <section class="kpi-grid" aria-label="研究数据概览">
-  <a class="kpi" href="/companies?kind={{ '产品'|urlencode }}">
+  <a class="kpi" href="/map?view=deployment">
     <span class="kpi-icon">{{ icon('chip') }}</span>
     <span class="kpi-label">硬件产品</span>
     <strong class="kpi-value">{{ metrics.products }}</strong>
     <span class="kpi-note">{{ metrics.companies }} 家厂商 · {{ metrics.followed }} 家持续关注</span>
   </a>
-  <a class="kpi" href="/companies?kind={{ '软件生态'|urlencode }}">
+  <a class="kpi" href="/map?group=软件与模型">
     <span class="kpi-icon">{{ icon('code') }}</span>
     <span class="kpi-label">软件生态</span>
     <strong class="kpi-value">{{ metrics.software }}</strong>
@@ -129,18 +129,16 @@
 
   <aside class="stack">
     <section class="panel">
-      <div class="panel-head"><h2>{{ icon('chip') }}硬件对比</h2><a class="text-link" href="/compare{{ '?' ~ compare_query if compare_query else '' }}">进入对比{{ icon('arrow-right') }}</a></div>
+      <div class="panel-head"><h2>{{ icon('chip') }}硬件对比</h2><a class="text-link" href="/map?view=compare">进入对比{{ icon('arrow-right') }}</a></div>
       {% if products %}
       <div class="product-rows">
         {% for product in products %}
-        <a class="product-row" href="/entities/{{ product.id }}">
-          <span class="product-row-head"><strong>{{ product.name }}</strong><span class="mono">{{ product.dimensions }}/{{ dimension_total }}</span></span>
-          <span class="product-row-spec">{{ icon('bolt') }}<span>{{ product.performance or '尚无性能资料' }}</span></span>
-          {{ bar(product.dimensions, dimension_total, 'success' if product.dimensions == dimension_total else 'accent') }}
+        <a class="product-row" href="/map/entity/{{ product.id }}">
+          <span class="product-row-head"><strong>{{ product.name }}</strong><span class="mono">{{ product.dimensions }} 项事实</span></span>
+          <span class="product-row-spec">{{ product.kind }}</span>
         </a>
         {% endfor %}
       </div>
-      <p class="panel-note section-space">条形表示 {{ dimension_total }} 个对比维度中已有资料的维度数。</p>
       {% else %}
       <p class="muted">尚无产品记录。采集行业动态后可从厂商资料进入。</p>
       {% endif %}

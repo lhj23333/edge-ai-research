@@ -1,0 +1,104 @@
+{% extends 'base.html' %}
+{% from 'ui.html' import icon %}
+{% block page_assets %}
+<link rel="stylesheet" href="/static/atlas.css?v={{ asset_version }}">
+{% for file in ['d3.min','dagre.min','atlas_graph','atlas'] %}
+<script defer src="/static/{{ file }}.js?v={{ asset_version }}"></script>
+{% endfor %}
+{% endblock %}
+{% block content %}
+{% set symbols = ['building','chip','layers','archive','code','target'] %}
+<section id="network" aria-label="产业地图" data-view="{{ view }}" data-center="{{ center or '' }}" data-csrf="{{ csrf }}">
+  <h1 class="sr-only">产业地图</h1>
+  <div class="atlas-tools">
+    <button class="button" id="directory-toggle" aria-label="产业目录" title="产业目录">{{ icon('sidebar') }}</button>
+    <div class="atlas-search">
+      {{ icon('search') }}
+      <input type="search" id="atlas-query" placeholder="搜索厂商、型号或场景" aria-label="搜索地图" autocomplete="off" value="{{ options.q }}">
+      <div class="map-menu" id="atlas-results" hidden></div>
+    </div>
+    <nav id="atlas-views" aria-label="研究视角">
+      {% for key in ['overview','deployment','vendor','market'] %}<button data-view="{{ key }}" aria-pressed="{{ 'true' if view==key else 'false' }}">{{ views[key] }}</button>{% endfor %}
+    </nav>
+    <details class="atlas-popup" id="filters">
+      <summary class="button">{{ icon('filter') }}筛选</summary>
+      <form class="map-menu">
+        {% for key,label,values in [('group','产业环节',catalog.groups),('kind','类别',kinds),('predicate','关系',catalog.relations),('grade','证据来源',['人工核对','厂商宣称','客户确认','合作方确认','独立实测','媒体转述'])] %}
+        <label>{{ label }}<select name="{{ key }}"><option value="">全部</option>{% for value in values %}<option {{ 'selected' if options[key]==value }}>{{ value }}</option>{% endfor %}</select></label>
+        {% endfor %}
+        <label>关联对象<select name="facet"><option value="">全部</option>
+          {% for key,items in facets.items() %}<optgroup label="{{ views[key] }}">{% for f in items %}<option value="{{ f.target }}" {{ 'selected' if options.facet==f.target }}>{{ f.target_kind }} · {{ f.target }}</option>{% endfor %}</optgroup>{% endfor %}
+        </select></label>
+        <label>起始日期<input type="date" name="since" value="{{ options.since }}"></label>
+        <div class="actions"><button class="button primary">应用筛选</button><button class="button" type="reset">清除筛选</button></div>
+      </form>
+    </details>
+    <button class="button" id="atlas-fullscreen" aria-label="全屏" title="全屏">{{ icon('scan') }}</button>
+    <button class="button" id="atlas-reset" aria-label="重置地图" title="重置地图">{{ icon('refresh') }}</button>
+    <details class="atlas-popup">
+      <summary class="button">{{ icon('sliders') }}管理</summary>
+      <nav class="map-menu">
+        <a href="?view=sources">资料维护</a>
+        <a href="?view=review">待复核 · {{ overview.pending }}</a>
+        <a href="?view=missing">待补充 · {{ overview.unlinked }}</a>
+      </nav>
+    </details>
+  </div>
+  <div class="atlas-work">
+    <aside id="directory" aria-label="产业目录">
+      <div class="panel-head"><h2>产业图层</h2><span>{{ overview.facts }} 条事实</span></div>
+      <div class="industry-groups">
+      {% for g in overview.groups %}
+        <div data-layer="{{ g.name }}">
+          <input type="checkbox" checked aria-label="显示{{ g.name }}" value="{{ g.name }}">
+          <a href="?group={{ g.name }}" title="筛选{{ g.name }}">{{ icon(symbols[loop.index0]) }}{{ g.name }}<b>{{ g.count }}</b></a>
+        </div>
+      {% endfor %}
+      </div>
+      <details open><summary>厂商目录 · {{ vendors|length }}</summary>
+        <div class="vendor-list">{% for n in vendors %}
+          <a href="{{ '/map?view=vendor&center=' ~ n.id if n.degree else '/map/entity/' ~ n.id }}" {% if n.degree %}data-id="{{ n.id }}"{% endif %}>{{ n.name }}<span aria-hidden="true">{{ n.degree or '待补充' }}</span></a>
+        {% endfor %}</div>
+      </details>
+      {% if topics %}<details open><summary>研究专题</summary>{% for t in topics %}<a href="/knowledge/{{ t.id }}">{{ t.title }}</a>{% endfor %}</details>{% endif %}
+      <section class="atlas-legend">
+        <h3>关系图例</h3>
+        <span><i></i>归属、搭载于、集成与采用</span><span><i class="support"></i>兼容与软件支持</span>
+        <span><i class="partner"></i>合作与分销</span><span><i class="application"></i>应用方向</span>
+        <p>数量表示已收录的资料规模，无法据此推断销量或市场份额。</p>
+      </section>
+    </aside>
+    <div class="atlas-stage">
+      <div class="atlas-context"><div id="atlas-trail"></div><div id="atlas-actions"></div></div>
+      <div class="atlas-plot">
+        <svg id="atlas-canvas" role="group" aria-label="产业关系画布" tabindex="0">
+          <defs>
+            <marker id="flow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10Z" fill="#92a9c1"/></marker>
+            <marker id="lit" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10Z" fill="#73d9ff"/></marker>
+            {% for g in overview.groups %}<symbol id="atlas-icon-{{ g.name }}" viewBox="0 0 16 16">{{ icon(symbols[loop.index0]) }}</symbol>{% endfor %}
+          </defs>
+          <g id="world">
+            <g id="lanes"></g>
+            <g id="connections"><g id="atlas-wires"></g><g id="atlas-labels"></g></g>
+            <g id="vertices"></g>
+          </g>
+        </svg>
+        <div class="atlas-empty" hidden></div>
+        <div id="map-notice" role="status" hidden></div>
+        <svg id="minimap" aria-label="全局缩略地图" preserveAspectRatio="xMidYMid meet"></svg>
+        <div class="map-zoom">
+          <button id="atlas-back" title="返回上一步" aria-label="返回上一步" disabled>{{ icon('arrow-left') }}</button>
+          <button id="atlas-fit" title="适应画布" aria-label="适应画布">{{ icon('scan') }}</button>
+          <button id="zoom-out" aria-label="缩小">−</button><output id="atlas-scale"></output><button id="zoom-in" aria-label="放大">＋</button>
+        </div>
+      </div>
+      <div class="atlas-footer"><span id="atlas-status" aria-live="polite"></span><span>滚轮缩放 · 双击聚焦 · Shift 多选</span></div>
+    </div>
+    <aside id="atlas-panel" aria-label="地图详情" hidden>
+      <header><div></div><button id="panel-close" aria-label="关闭详情">{{ icon('x') }}</button></header>
+      <div id="panel-content"></div>
+    </aside>
+  </div>
+  <noscript>需要启用 JavaScript 才能浏览交互式产业地图。</noscript>
+</section>
+{% endblock %}

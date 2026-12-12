@@ -14,8 +14,8 @@ from .config import COST_PROFILES, DATA, ResearchSettings, routes_fingerprint, s
 from .industry import selection
 from .providers import BudgetExceeded, Cancelled, Gateway, ResearchError, UnknownOutcome, structured_json, yield_to_manual
 from .research_models import (
-    AdoptionCaseProposal, Draft, DraftSubmission, ExtractEvent, FACT_LABELS, FieldProposal, Finding, Gap,
-    JudgmentProposal, PLANNING, Point, PROMPT_VERSION, RelationProposal, SYNTHESIS, SdkReleaseProposal, TOOLS,
+    Draft, DraftSubmission, ExtractEvent, FACT_LABELS, Finding, Gap,
+    JudgmentProposal, PLANNING, Point, PROMPT_VERSION, SYNTHESIS, TOOLS,
     WatchProposal, tool_definitions,
 )
 
@@ -183,22 +183,6 @@ def validate_and_salvage_draft(raw_text, allowed_chunk_ids, scope):
         return None
 
     valid_judgments = salvage_list("judgments", JudgmentProposal, check_judgment)
-    valid_fields = salvage_list(
-        "fields", FieldProposal,
-        lambda item: None if (not item.finding_ref or item.finding_ref in seen_refs) else f"finding_ref={item.finding_ref!r} 不存在",
-    )
-    valid_relations = salvage_list(
-        "relations", RelationProposal,
-        lambda item: None if (not item.finding_ref or item.finding_ref in seen_refs) else f"finding_ref={item.finding_ref!r} 不存在",
-    )
-    valid_sdk_releases = salvage_list(
-        "sdk_releases", SdkReleaseProposal,
-        lambda item: None if (not item.finding_ref or item.finding_ref in seen_refs) else f"finding_ref={item.finding_ref!r} 不存在",
-    )
-    valid_adoption_cases = salvage_list(
-        "adoption_cases", AdoptionCaseProposal,
-        lambda item: None if (not item.finding_ref or item.finding_ref in seen_refs) else f"finding_ref={item.finding_ref!r} 不存在",
-    )
     valid_proposals = salvage_list(
         "proposals", WatchProposal,
         lambda item: None if (not item.finding_ref or item.finding_ref in seen_refs) else f"finding_ref={item.finding_ref!r} 不存在",
@@ -220,10 +204,6 @@ def validate_and_salvage_draft(raw_text, allowed_chunk_ids, scope):
         points=valid_points[:12],
         events=valid_events[:12],
         judgments=valid_judgments[:12],
-        fields=valid_fields[:30],
-        relations=valid_relations[:30],
-        sdk_releases=valid_sdk_releases[:12],
-        adoption_cases=valid_adoption_cases[:12],
         proposals=valid_proposals[:9],
         gaps=valid_gaps[:8],
         uncertainties=uncertainties,
@@ -664,7 +644,7 @@ class ResearchRun:
         selected = ordered[:limit]
         context = self.base_context()
         full_memory = await asyncio.to_thread(knowledge.context, self.goal)
-        memory = {key: full_memory[key] for key in ("knowledge", "judgments", "gaps") if key in full_memory}
+        memory = {key: full_memory[key] for key in ("knowledge", "judgments", "gaps", "industry") if key in full_memory}
         policy = selection()
         topic_id = self.target_id if self.target_kind == "topic" else None
         event_list = await self.recall_events(self.goal, target_id=self.event_id, topic_id=topic_id)
@@ -810,10 +790,9 @@ class ResearchRun:
             )
             knowledge_ids.append(identifier)
 
-        default_claim_id = next((ids[0] for ids in fact_references.values() if ids), None) or next((ids[0] for ids in references.values() if ids), None)
 
         def resolve_claims(refs):
-            ids = [cid for r in refs for cid in (fact_references.get(r) or references.get(r) or [])]
+            ids = [cid for r in refs for cid in fact_references.get(r, [])]
             return list(dict.fromkeys(ids))
 
         event_ids, revision_ids = [], []
@@ -828,8 +807,6 @@ class ResearchRun:
 
         for event in draft.events:
             claim_ids = resolve_claims(event.claim_refs)
-            if not claim_ids and default_claim_id:
-                claim_ids = [default_claim_id]
             if not claim_ids:
                 continue
             try:
@@ -846,8 +823,6 @@ class ResearchRun:
                 continue
             supports = resolve_claims(proposal.supporting_refs)
             opposes = resolve_claims(proposal.opposing_refs)
-            if not supports and not opposes and default_claim_id:
-                supports = [default_claim_id]
             if not supports and not opposes:
                 continue
             revision_event_id = self.job.get("trigger_event_id") or (event_ids[0] if event_ids else None)
@@ -865,71 +840,10 @@ class ResearchRun:
                 topic_id=proposal.topic_id, reason=proposal.reason,
             ))
 
-        for proposal in draft.fields:
-            claim_ids = resolve_claims([proposal.finding_ref]) if proposal.finding_ref else ([default_claim_id] if default_claim_id else [])
-            if not claim_ids:
-                continue
-            with db.transaction() as connection:
-                entity_id = station.entity(proposal.entity.kind, proposal.entity.name, connection=connection)
-                connection.execute(
-                    "INSERT OR IGNORE INTO entity_fields(entity_id,field_name,value,claim_id,updated_at) VALUES(?,?,?,?,?)",
-                    (entity_id, proposal.field_name, proposal.value, claim_ids[0], db.now()),
-                )
-
-        for proposal in draft.relations:
-            claim_ids = resolve_claims([proposal.finding_ref]) if proposal.finding_ref else ([default_claim_id] if default_claim_id else [])
-            if not claim_ids:
-                continue
-            with db.transaction() as connection:
-                source = station.entity(proposal.source.kind, proposal.source.name, connection=connection)
-                parent_id = source if proposal.relation_type == "提供产品" and proposal.source.kind == "厂商" and proposal.target.kind == "产品" else None
-                target = station.entity(proposal.target.kind, proposal.target.name, parent_id=parent_id, connection=connection)
-                if source != target:
-                    connection.execute(
-                        "INSERT OR IGNORE INTO relations(from_entity_id,to_entity_id,relation_type,explanation,claim_id,created_at) VALUES(?,?,?,?,?,?)",
-                        (source, target, proposal.relation_type, proposal.explanation, claim_ids[0], db.now()),
-                    )
-
-        for proposal in draft.sdk_releases:
-            claim_ids = resolve_claims([proposal.finding_ref]) if proposal.finding_ref else ([default_claim_id] if default_claim_id else [])
-            if not claim_ids:
-                continue
-            with db.transaction() as connection:
-                sw_id = station.entity("软件生态", proposal.software.name, connection=connection)
-                station.save_sdk_release(
-                    sw_id, proposal.version, released_at=proposal.released_at,
-                    target_chips=proposal.target_chips, compiler_runtime=proposal.compiler_runtime,
-                    operator_changes=proposal.operator_changes, quantization_support=proposal.quantization_support,
-                    model_coverage=proposal.model_coverage, performance_notes=proposal.performance_notes,
-                    claim_id=claim_ids[0], event_id=event_ids[0] if event_ids else None, connection=connection,
-                )
-
-        for proposal in draft.adoption_cases:
-            claim_ids = resolve_claims([proposal.finding_ref]) if proposal.finding_ref else ([default_claim_id] if default_claim_id else [])
-            if not claim_ids:
-                continue
-            with db.transaction() as connection:
-                vendor_id = station.entity("厂商", proposal.vendor.name, connection=connection) if proposal.vendor else None
-                product_id = station.entity("产品", proposal.product.name, connection=connection) if proposal.product else None
-                topic_id = proposal.topic_id if proposal.topic_id in scope_topic_ids else (self.target_id if self.target_kind == "topic" else None)
-                station.save_adoption_case(
-                    partner_name=proposal.partner_name, partner_role=proposal.partner_role,
-                    scenario=proposal.scenario, stage=proposal.stage,
-                    evaluation_criteria=proposal.evaluation_criteria, evidence_grade=proposal.evidence_grade,
-                    summary=proposal.summary, topic_id=topic_id, vendor_entity_id=vendor_id,
-                    product_entity_id=product_id, claim_id=claim_ids[0], connection=connection,
-                )
-                if proposal.scenario:
-                    scenario_id = station.entity("应用场景", proposal.scenario, connection=connection)
-                    subject = product_id or vendor_id
-                    if subject and subject != scenario_id:
-                        connection.execute(
-                            "INSERT OR IGNORE INTO relations(from_entity_id,to_entity_id,relation_type,explanation,claim_id,created_at) VALUES(?,?,?,?,?,?)",
-                            (subject, scenario_id, "面向场景", proposal.summary[:400], claim_ids[0], db.now()),
-                        )
-
         for proposal in draft.proposals:
-            ref_finding = accepted.get(proposal.finding_ref) if proposal.finding_ref else next(iter(accepted.values()), None)
+            if proposal.finding_ref not in fact_references:
+                continue
+            ref_finding = accepted[proposal.finding_ref]
             document_id = chunks[ref_finding.chunk_ids[0]]["document_id"] if ref_finding and ref_finding.chunk_ids else None
             db.execute(
                 "INSERT INTO watchlist_proposals(kind,name,reason,document_id,created_at) VALUES(?,?,?,?,?) "

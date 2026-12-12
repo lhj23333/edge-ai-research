@@ -1,4 +1,3 @@
-import hashlib
 import os
 import sqlite3
 from contextlib import contextmanager
@@ -7,7 +6,7 @@ from pathlib import Path
 
 from .config import DATA, config_lock, prepare_data
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 
 def now(*, timespec="seconds"):
@@ -41,24 +40,22 @@ def initialize():
     with config_lock(), open_database() as connection:
         connection.execute("PRAGMA journal_mode=WAL")
         version = connection.execute("PRAGMA user_version").fetchone()[0]
-        if version > SCHEMA_VERSION:
-            raise RuntimeError("数据库版本高于当前程序，不能启动旧版程序")
-        directory = Path(__file__).parent / "migrations"
-        connection.create_function("sha256", 1, lambda value: hashlib.sha256(value.encode()).hexdigest(), deterministic=True)
-        for target in range(version + 1, SCHEMA_VERSION + 1):
-            script, = directory.glob(f"{target:03d}_*.sql")
-            if target == 6:
-                connection.execute("PRAGMA foreign_keys=OFF")
-            connection.executescript(f"BEGIN IMMEDIATE;\n{script.read_text()}\nPRAGMA user_version={target};")
-            if target == 11:
-                from .station import merge_existing_product_aliases
+        if version not in (0, SCHEMA_VERSION):
+            raise RuntimeError("数据库版本不匹配，请使用 import-v14 转换至独立目录")
+        if not version:
+            from .atlas import initialize_catalog
 
-                merge_existing_product_aliases(connection)
-            if connection.execute("PRAGMA foreign_key_check").fetchone():
-                connection.rollback()
-                raise RuntimeError(f"数据库迁移 {target:03d} 的关联检查未通过")
+            script = Path(__file__).parent / "migrations/015_industry.sql"
+            connection.executescript("BEGIN IMMEDIATE;\n" + script.read_text())
+            initialize_catalog(connection)
+            connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             connection.commit()
-            connection.execute("PRAGMA foreign_keys=ON")
+        else:
+            from .atlas import reconcile_vendors
+
+            connection.execute("BEGIN IMMEDIATE")
+            reconcile_vendors(connection)
+            connection.commit()
     os.chmod(DATA / "researcher.sqlite3", 0o600)
 
 

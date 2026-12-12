@@ -1,43 +1,88 @@
 {% extends 'base.html' %}
-{% from 'ui.html' import icon, kind_icon, page_header %}
+{% from 'ui.html' import page_header %}
+{% from 'industry_macros.html' import editor,detail,entity_form with context %}
 {% block content %}
-{{ page_header('Knowledge map', '认知地图', '从应用需求、厂商、产品、技术路线和软件生态进入专题判断。') }}
-
-<section class="panel graph-panel">
-  <div class="panel-head">
-    <h2>{{ icon('graph') }}全景关系</h2>
-    <div class="legend graph-legend">{% for key, label in [('scenario','应用场景'),('company','厂商'),('product','产品'),('route','技术路线'),('software','软件生态')] %}<span><i class="kind-{{ key }}"></i>{{ label }}</span>{% endfor %}</div>
-  </div>
-  <p class="panel-note">点击节点阅读资料；连线表示有记录的关系，鼠标停留时突出相关连线。</p>
-  <div id="knowledge-graph" class="knowledge-graph" role="img" aria-label="厂商、产品、应用场景、技术路线与软件生态关系图"></div>
-  <p class="field-help">关系仅在有资料摘录时出现。下方文字列表可直接阅读每项解释。</p>
-</section>
-
-{% if duplicates %}
-<div class="alert tone-warning section-space">{{ icon('alert') }}<div><strong>发现 {{ duplicates|length }} 组疑似重复对象</strong>：{% for pair in duplicates[:6] %}<a href="/entities/{{ pair.right.id }}">{{ pair.right.name }}</a> 与 <a href="/entities/{{ pair.left.id }}">{{ pair.left.name }}</a>（{{ pair.reason }}）{% if not loop.last %}；{% endif %}{% endfor %}</div></div>
-{% endif %}
-
-<div class="layout-split section-space">
-  <div class="stack">
-    <section class="panel">
-      <div class="panel-head"><h2>{{ icon('link') }}关系与解释</h2><span class="panel-note mono">{{ relations|length }} 项</span></div>
-      <div class="list">
-        {% for relation in relations %}<div class="list-item relation-item"><strong><a href="/entities/{{ relation.from_entity_id }}">{{ relation.source_name }}</a><span class="relation-type">{{ relation.relation_type }}</span><a href="/entities/{{ relation.to_entity_id }}">{{ relation.target_name }}</a></strong><small>{{ relation.explanation }}</small></div>{% else %}<p class="muted">关注名单确认后，采集到有依据的关联将显示在这里。</p>{% endfor %}
-      </div>
-    </section>
-    <section class="panel">
-      <div class="panel-head"><h2>{{ icon('layers') }}研究对象</h2><span class="panel-note mono">{{ entities|length }} 项</span></div>
-      <div class="list">
-        {% for item in entities %}<a class="list-item" href="/entities/{{ item.id }}"><span class="list-row list-row-start">{{ kind_icon(item.kind) }}<strong>{{ item.name }}</strong><span class="badge">{{ item.kind }}</span></span><small>{{ item.summary or '查看档案、事件与来源' }}</small></a>{% endfor %}
-      </div>
-    </section>
-  </div>
-  <aside class="panel">
-    <div class="panel-head"><h2>{{ icon('target') }}专题解释</h2></div>
-    <div class="list">
-      {% for topic in topics %}<a class="list-item" href="/knowledge/{{ topic.id }}"><strong>{{ topic.title }}</strong><small>{{ topic.question[:140] }} · {{ topic.judgment_count }} 项当前判断</small></a>{% else %}<p class="muted">尚未确认关注专题。</p>{% endfor %}
+{{ page_header('Industry atlas','产业地图','从器件和部署组合追踪厂商、软件支持与下游采用。每条关系都可核对原文。') }}
+<div class="stack industry">
+<nav aria-label="产业地图视图" class="chips">
+  {% for key,label in views.items() %}<a class="chip {{ 'is-active' if key==view }}" href="/map?view={{ key }}">{{ label }}
+    {% if key=='review' %} · {{ overview.pending }}{% elif key=='missing' %} · {{ overview.unlinked }}{% endif %}
+  </a>{% endfor %}
+</nav>
+{% if view=='sources' %}
+  {% include 'industry_sources.html' %}
+{% elif view=='review' %}
+  {{ editor(catalog,kinds) }}
+  <section class="panel stack">
+    <h2>需要人工核对</h2>
+    {% if identities %}
+    <h3>档案身份待复核</h3>
+    <p class="panel-note">同名档案缺少品牌或版本依据。请从档案核对原文，确认相同后再合并。</p>
+    {% for n in identities %}
+    <div class="list-item"><a href="/map/entity/{{ n.id }}">#{{ n.id }} · {{ n.name }} · {{ n.kind }} · {{ n.brand or '品牌未注明' }} · {{ n.variant or '版本未注明' }}</a>
+      {{ entity_form(n,'distinct','确认独立档案') }}
     </div>
-    <div class="panel-foot"><a class="text-link" href="/watchlist">调整专题{{ icon('arrow-right') }}</a></div>
-  </aside>
+    {% endfor %}
+    {% endif %}
+    {% for f in reviews %}<a class="list-item" href="/map/fact/{{ f.id }}"><strong>{{ f.source }} · {{ f.predicate }} → {{ f.target }}</strong><small>{{ f.reason }}</small></a>
+    {% else %}<p class="muted">本页没有待复核事实。</p>{% endfor %}
+    {% for e in errors %}<details><summary>提取异常 #{{ e.id }} · {{ e.reason }}</summary><a href="/documents/{{ e.document_id }}?version={{ e.version }}">查阅原文并补充事实</a><pre class="source-content">{{ e.snapshot }}</pre></details>{% endfor %}
+    {% if archived %}<details><summary>已归档的对象</summary>{% for n in archived %}<a class="list-item" href="/map/entity/{{ n.id }}">{{ n.name }}</a>{% endfor %}</details>{% endif %}
+  </section>
+{% else %}
+  <section class="panel stack">
+    <div class="panel-head"><h2>{{ options.group or views[view] }} · {{ data.total }}</h2><a href="?view={{ view }}">清除筛选</a></div>
+    <form class="industry-fields">
+      {% if view=='compare' %}{% for row in comparison['items'] %}<input type="hidden" name="id" value="{{ row.id }}">{% endfor %}{% endif %}
+      <input type="hidden" name="view" value="{{ view }}"><input type="hidden" name="group" value="{{ options.group }}">
+      <label>搜索档案与关联<input name="q" value="{{ options.q }}" placeholder="厂商、型号、场景或参数"></label>
+      {% for key,title,values in [('kind','类别',kinds),('predicate','关系',catalog.relations),('grade','证据来源',['人工核对','厂商宣称','客户确认','合作方确认','独立实测','媒体转述'])] %}
+      <label>{{ title }}<select name="{{ key }}"><option value="">全部</option>{% for v in values %}<option {{ 'selected' if options[key]==v }}>{{ v }}</option>{% endfor %}</select></label>
+      {% endfor %}
+      <label>起始日期<input type="date" name="since" value="{{ options.since }}"></label>
+      <button class="button primary">筛选</button>
+    </form>
+  </section>
+  {% if view=='compare' %}
+    {% set selected=comparison['items']|map(attribute='id')|list %}
+    <form class="panel stack" data-compare-picker>
+      <input type="hidden" name="view" value="compare">
+      <div class="panel-head"><h2>选择同一形态的对象</h2><span data-compare-count></span><button class="button primary">对比</button></div>
+      <div class="product-options">
+      {% for n in comparison['items'] + data['items'] %}
+        {% if loop.index<=selected|length or n.id not in selected %}
+        <label class="select-card"><input name="id" type="checkbox" value="{{ n.id }}" data-kind="{{ n.kind }}" {{ 'checked' if n.id in selected }}>{{ n.name }} · {{ n.kind }} {{ n.brand }} {{ n.variant }}</label>
+        {% endif %}
+      {% endfor %}
+      </div>
+    </form>
+    {% if selected %}
+    <section class="panel stack"><p>仅在模型、精度、批量、系统与功耗等条件一致时比较性能。空白项表示缺少依据。</p>
+    <div class="industry-viewport"><table class="compare-table"><thead><tr><th>属性</th>{% for n in comparison['items'] %}<th><a href="/map/entity/{{ n.id }}">{{ n.name }}</a></th>{% endfor %}</tr></thead>
+    <tbody>{% for key,cells in comparison.matrix.items() %}<tr><th>{{ key }}{% if key in comparison.comparable %}<small>{{ "条件一致" if comparison.comparable[key] else "仅供查阅" }}</small>{% endif %}</th>{% for cell in cells %}{% set node_id=selected[loop.index0] %}<td>
+      {% for f in cell %}<a class="compare-value" href="/map/fact/{{ f.id }}">{{ f.source if f.object==node_id and f.predicate!='规格' else f.target if f.predicate!='规格' }} {{ detail(f.details) }}</a>{% else %}—{% endfor %}
+    </td>{% endfor %}</tr>{% endfor %}</tbody></table></div></section>
+    {% endif %}
+  {% else %}
+    <div class="industry-cards">
+      {% for n in data['items'] %}
+      <article class="panel stack">
+        <div class="panel-head"><span class="badge">{{ n.kind }}</span><small>{{ '已关注 · ' if n.followed }}{{ n.degree }} 条事实</small></div>
+        <h2><a href="/map/entity/{{ n.id }}">{{ n.name }}</a></h2>
+        {% if n.brand or n.variant %}<small>{{ n.brand }} {{ n.variant }}</small>{% endif %}
+        <div class="actions">
+          <a class="button" href="/questions?target_kind=entity&target_id={{ n.id }}">补充研究</a>
+          <a class="button" href="/map/entity/{{ n.id }}">档案 →</a>
+        </div>
+      </article>
+      {% else %}<p class="muted">没有符合条件的档案。可在<a href="?view=sources">资料维护</a>中获取一手资料。</p>{% endfor %}
+    </div>
+  {% endif %}
+{% endif %}
+<div class="actions">
+  {% if options.offset %}<a class="button" href="{{ request.url.include_query_params(offset=[0,options.offset-options.limit]|max) }}">上一页</a>{% endif %}
+  {% if (waiting|length>=options.limit if view=='sources' else [errors|length,reviews|length,archived|length,identities|length]|max>=options.limit if view=='review' else data.remaining) %}
+  <a class="button" href="{{ request.url.include_query_params(offset=options.offset+options.limit) }}">下一页</a>{% endif %}
+</div>
 </div>
 {% endblock %}

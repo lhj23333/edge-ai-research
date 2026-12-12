@@ -19,6 +19,9 @@ async def perform(task):
     if task.get("session_id") and task["kind"] in {"interactive", "onboard", "question", "revise", "followup", "event_research"}:
         from .research_engine import perform as perform_research
         await perform_research(task)
+    elif task["kind"] == "industry":
+        from .atlas_jobs import perform as collect_industry
+        await collect_industry(task)
     elif task["kind"] == "feed":
         from .ingest.jobs import perform as perform_feed
         await perform_feed(task)
@@ -122,7 +125,7 @@ async def run_task(task):
     except asyncio.CancelledError:
         operation.cancel()
         await asyncio.gather(operation, return_exceptions=True)
-        if task["kind"] in {"feed", "event_index"}:
+        if task["kind"] in {"feed", "event_index", "industry"}:
             db.execute("UPDATE tasks SET status='queued',progress='等待后台继续处理' WHERE id=? AND status='running'", (task["id"],))
         else:
             db.execute("UPDATE tasks SET status='interrupted',error='后台服务停止，任务没有自动重试',finished_at=? WHERE id=? AND status='running'", (db.now(), task["id"]))
@@ -140,6 +143,9 @@ async def run_task(task):
         if task["kind"] == "question":
             db.execute("UPDATE research_questions SET status='failed',updated_at=? WHERE task_id=?", (db.now(), task["id"]))
     finally:
+        if task["kind"] == "industry":
+            from .atlas_jobs import finish_job
+            finish_job(task)
         if task["automatic"] and (task["schedule_key"] or "").startswith("topic-revision:"):
             db.execute("UPDATE topic_retry_quotas SET status='finished' WHERE task_id=? AND status='active' "
                        "AND EXISTS(SELECT 1 FROM tasks WHERE id=? AND status NOT IN ('queued','running'))", (task["id"], task["id"]))
@@ -179,7 +185,7 @@ async def loop():
     db.execute("UPDATE research_cache SET status='unknown' WHERE status='running'")
     db.execute("UPDATE research_operations SET status='unknown' WHERE status='running'")
     db.execute("UPDATE tasks SET status='queued',progress='等待后台继续处理' "
-               "WHERE status='running' AND kind IN ('feed','event_index') AND cancel_requested=0")
+               "WHERE status='running' AND kind IN ('feed','event_index','industry') AND cancel_requested=0")
     with db.transaction() as connection:
         timestamp = db.now()
         interrupted = connection.execute("UPDATE tasks SET status='interrupted',error='后台服务曾停止，任务没有自动重试',finished_at=? "

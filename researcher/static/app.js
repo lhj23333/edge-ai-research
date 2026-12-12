@@ -473,7 +473,8 @@ document.addEventListener("DOMContentLoaded", () => {
     const sync = () => {
       const count = boxes.filter((box) => box.checked).length;
       counter.textContent = `已选择 ${count} / 3`;
-      for (const box of boxes) box.disabled = !box.checked && count >= 3;
+      const kind = boxes.find((box) => box.checked)?.dataset.kind;
+      for (const box of boxes) box.disabled = !box.checked && (count >= 3 || (kind && kind !== box.dataset.kind));
     };
     boxes.forEach((box) => box.addEventListener("change", sync));
     sync();

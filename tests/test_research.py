@@ -161,7 +161,6 @@ def test_research_keeps_evidence_labels_and_publishes_directly(client, topic, ta
     analysis = "标准 M.2 外形可能影响端侧设备的部署选型。"
     pending = "现有产品资料尚未明确持续运行的散热条件。"
     reason = "已对照产品资料整理原文、推断及未披露的条件。"
-    product = {"kind": "产品", "name": "Hailo-10H"}
     draft = Draft.model_validate({
         "findings": [
             Finding(ref="fact", statement=source.content, label="公开披露", chunk_ids=[chunk_id]),
@@ -173,7 +172,6 @@ def test_research_keeps_evidence_labels_and_publishes_directly(client, topic, ta
             Point(category="分析判断", text=analysis, finding_refs=["analysis"]),
             Point(category="适用边界", text=pending, finding_refs=["pending"]),
         ],
-        "fields": [{"entity": product, "field_name": "测试条件", "value": pending, "finding_ref": "fact"}],
         "complete": True, "completion_notes": reason,
     })
     result = asyncio.run(run.commit({**hailo_review_state(chunk), "draft": draft.model_dump()}))["outcome"]
@@ -182,7 +180,6 @@ def test_research_keeps_evidence_labels_and_publishes_directly(client, topic, ta
     assert {claim["label"]: claim["statement"] for claim in claims} == {"公开披露": source.content, "分析判断": analysis, "待核实": pending}
     assert result["complete"] is True
     assert db.query("SELECT body FROM knowledge_items") == [{"body": source.content}]
-    assert db.one("SELECT value FROM entity_fields WHERE field_name='测试条件'")["value"] == pending
 
 
 def test_redline_before_planning_finishes_the_graph_without_model_calls():

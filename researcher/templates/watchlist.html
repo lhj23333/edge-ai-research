@@ -44,7 +44,7 @@
     <section class="panel">
       <div class="panel-head"><h2>{{ icon('eye') }}当前关注</h2><span class="panel-note mono">{{ entities|length + topics|length }}</span></div>
       <div class="list">
-        {% for item in entities %}<a class="list-item" href="/entities/{{ item.id }}"><span class="list-row list-row-start">{{ kind_icon(item.kind) }}<strong>{{ item.kind }} · {{ item.name }}</strong></span><small>{{ '已归档' if item.state=='archived' else '持续关注' }}</small></a>{% endfor %}
+        {% for item in entities %}<a class="list-item" href="/map/entity/{{ item.id }}"><span class="list-row list-row-start">{{ kind_icon(item.kind) }}<strong>{{ item.kind }} · {{ item.name }}</strong></span><small>{{ '已归档' if item.state=='archived' else '持续关注' }}</small></a>{% endfor %}
         {% for topic in topics %}<a class="list-item" href="/knowledge/{{ topic.id }}"><strong>专题 · {{ topic.title }}</strong><small>{{ topic.question[:90] }}</small></a>{% endfor %}
         {% if not entities and not topics %}<p class="muted">尚未确认关注对象。</p>{% endif %}
       </div>

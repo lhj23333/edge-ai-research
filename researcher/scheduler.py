@@ -69,6 +69,11 @@ def tick():
     except ValueError as error:
         record_error(error)
     schedule_event_research()
+    from .atlas_jobs import schedule
+    try:
+        schedule(station["auto_enabled"])
+    except ValueError as error:
+        record_error(error)
 
 
 def record_error(error):

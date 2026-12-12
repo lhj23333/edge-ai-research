@@ -81,7 +81,7 @@ def backup(destination, include_secrets=False):
         with os.fdopen(descriptor, "wb") as handle, zipfile.ZipFile(handle, "w", zipfile.ZIP_DEFLATED) as archive:
             archive.write(snapshot_path, "researcher.sqlite3")
             archive.writestr("config.json", json.dumps(read_json("config.json", {}), ensure_ascii=False))
-            archive.writestr("manifest.json", json.dumps({"version": 2, "created_at": db.now(), "includes_secrets": include_secrets}))
+            archive.writestr("manifest.json", json.dumps({"version": 3, "created_at": db.now(), "includes_secrets": include_secrets}))
             if include_secrets:
                 archive.writestr("secrets.json", json.dumps(read_json("secrets.json", {})))
     print(f"备份已保存：{destination}；{'包含密钥，请妥善保管' if include_secrets else '不包含 API 密钥'}")
@@ -102,7 +102,7 @@ def restore(source, replace=False):
             if sum(info.file_size for info in archive.infolist()) > 8_000_000_000:
                 raise SystemExit("备份超过 8 GB 的恢复限制")
             manifest = json.loads(archive.read("manifest.json"))
-            if manifest["version"] not in (1, 2):
+            if manifest["version"] != 3:
                 raise SystemExit("备份版本不受支持")
             snapshot_path = staging / "researcher.sqlite3"
             with archive.open("researcher.sqlite3") as source_file, snapshot_path.open("wb") as output_file:
@@ -121,23 +121,18 @@ def restore(source, replace=False):
         snapshot = sqlite3.connect(snapshot_path)
         try:
             version = snapshot.execute("PRAGMA user_version").fetchone()[0]
-            if snapshot.execute("PRAGMA integrity_check").fetchone()[0] != "ok" or version not in range(1, db.SCHEMA_VERSION + 1):
+            if snapshot.execute("PRAGMA integrity_check").fetchone()[0] != "ok" or version != db.SCHEMA_VERSION:
                 raise SystemExit("备份数据库完整性或版本检查未通过")
             if snapshot.execute("PRAGMA foreign_key_check").fetchall():
                 raise SystemExit("备份数据库关联检查未通过")
             snapshot.execute("UPDATE tasks SET status='interrupted',error='从备份恢复，任务没有自动重试' WHERE status IN ('queued','running')")
             snapshot.execute("UPDATE topics SET schedule='manual',next_run=NULL")
-            if version >= 2:
-                snapshot.execute("UPDATE station_settings SET auto_enabled=0,next_run=NULL,last_status='never',last_error='' WHERE id=1")
-            if version >= 4:
-                snapshot.execute("UPDATE research_sessions SET status='interrupted' WHERE status='running'")
-                snapshot.execute("UPDATE research_gaps SET status='deferred' WHERE status='running'")
-            if version >= 7:
-                snapshot.execute("UPDATE feed_runs SET status='interrupted',error='从备份恢复',finished_at=? WHERE status='running'", (db.now(),))
-            if version >= 10:
-                snapshot.execute("UPDATE topic_research_schedules SET next_run=NULL")
-            if version >= 12:
-                snapshot.execute("UPDATE topic_retry_quotas SET status='finished' WHERE status='active'")
+            snapshot.execute("UPDATE station_settings SET auto_enabled=0,next_run=NULL,last_status='never',last_error='' WHERE id=1")
+            snapshot.execute("UPDATE research_sessions SET status='interrupted' WHERE status='running'")
+            snapshot.execute("UPDATE research_gaps SET status='deferred' WHERE status='running'")
+            snapshot.execute("UPDATE feed_runs SET status='interrupted',error='从备份恢复',finished_at=? WHERE status='running'", (db.now(),))
+            snapshot.execute("UPDATE topic_research_schedules SET next_run=NULL")
+            snapshot.execute("UPDATE topic_retry_quotas SET status='finished' WHERE status='active'")
             snapshot.execute("UPDATE usage SET status='interrupted' WHERE status='reserved'")
             snapshot.execute("DELETE FROM runtime")
             snapshot.commit()
@@ -202,6 +197,7 @@ def main():
         sub.add_argument("--port", type=int, default=8765)
     commands.add_parser("worker")
     commands.add_parser("check")
+    commands.add_parser("import-v14").add_argument("source", type=Path)
     commands.add_parser("prepare-models")
     commands.add_parser("consolidate-history")
     sub = commands.add_parser("index")
@@ -226,6 +222,9 @@ def main():
         backup(arguments.destination, arguments.include_secrets)
     elif arguments.command == "restore":
         restore(arguments.source, arguments.replace)
+    elif arguments.command == "import-v14":
+        from .import_v14 import convert
+        convert(arguments.source)
     elif arguments.command == "check":
         db.initialize()
         with db.connect() as connection:

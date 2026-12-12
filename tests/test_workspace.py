@@ -23,7 +23,7 @@ from researcher.service import save_artifact
 from researcher.providers import structured_json
 
 
-@pytest.mark.parametrize("path", ["/", "/updates", "/map", "/map/data", "/companies", "/compare", "/evidence", "/questions", "/personal", "/watchlist", "/topics", "/library", "/settings", "/tasks", "/health", "/static/style.css", "/static/station.css", "/static/station.js", "/static/app.js", "/static/htmx.min.js"])
+@pytest.mark.parametrize("path", ["/", "/updates", "/map", "/api/industry/overview", "/map?view=vendor", "/map?view=compare", "/map?view=market", "/map?view=deployment", "/map?view=sources", "/map?view=review", "/evidence", "/questions", "/personal", "/watchlist", "/topics", "/library", "/settings", "/tasks", "/health", "/static/style.css", "/static/station.css", "/static/station.js", "/static/app.js", "/static/htmx.min.js"])
 def test_routes_and_headers(client, path):
     response = client.get(path)
     assert response.status_code == 200
@@ -56,7 +56,7 @@ def test_record_ids_are_rejected_before_querying_sqlite(client, csrf, topic, inv
         ("GET", f"/admin/sources?edit={invalid}"),
         ("GET", f"/admin/funnel?item_id={invalid}"),
         ("POST", f"/admin/sources/{invalid}/push"),
-        ("GET", f"/compare?id={topic['id']}&id={invalid}"),
+        ("GET", f"/api/industry/compare?id={topic['id']}&id={invalid}"),
     )
     for method, path in paths:
         response = client.request(method, path, data={"csrf": csrf} if method == "POST" else None)
@@ -71,7 +71,7 @@ def test_empty_id_filters_and_question_action_links_remain_usable(client, topic)
     assert f'target_id={topic["id"]}&action=verify' in response.text
     assert "event_id=None" not in response.text and "claim_id=None" not in response.text
     assert client.get(f"/questions?target_id={topic['id']}&action=verify").status_code == 200
-    assert client.get("/compare?id=9223372036854775807").status_code == 200
+    assert client.get("/api/industry/compare?id=9223372036854775807").status_code == 404
 
 
 def test_create_edit_observation_and_context(client, csrf, topic):
@@ -217,7 +217,7 @@ def test_backup_restore_and_running_service_guard(topic):
     backup(destination)
     with zipfile.ZipFile(destination) as archive:
         assert "secrets.json" not in archive.namelist()
-        assert json.loads(archive.read("manifest.json"))["version"] == 2
+        assert json.loads(archive.read("manifest.json"))["version"] == 3
     with pytest.raises(SystemExit):
         restore(destination)
     with lock_file("worker.lock"):

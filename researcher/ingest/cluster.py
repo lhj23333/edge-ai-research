@@ -4,7 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
-from .. import continuity, db, knowledge, station
+from .. import atlas, continuity, db, knowledge, station
 from ..config import COST_PROFILES, DATA, settings
 from ..industry import selection
 from ..providers import yield_to_manual
@@ -134,6 +134,8 @@ def sync_event_links(connection, event_id, items, now):
     for item in items:
         data = station.decode(item["output_json"])
         for entity in data["entities"]:
+            if entity["kind"] not in atlas.KINDS:
+                continue
             names.setdefault((entity["kind"], station.normalized(entity["name"])), entity["name"])
         if item["tier"] == "T1" and item["owner_entity_id"]:
             entity_ids.add(item["owner_entity_id"])

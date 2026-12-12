@@ -365,6 +365,8 @@ def current_version(document_id):
 
 def invalidate(document_id, reason, *, connection=None):
     with (db.transaction() if connection is None else nullcontext(connection)) as connection:
+        from . import atlas
+        atlas.invalidate(connection, document_id, reason)
         ids = [row[0] for row in connection.execute("SELECT DISTINCT ke.item_id FROM knowledge_evidence ke JOIN claims c ON c.id=ke.claim_id WHERE c.document_id=?", (document_id,))]
         for identifier in ids:
             item = connection.execute("SELECT * FROM knowledge_items WHERE id=?", (identifier,)).fetchone()
@@ -625,7 +627,13 @@ def context(query):
     experiences = db.query("SELECT query,last_result,useful_count,failure_count,last_used_at FROM research_experiences ORDER BY last_used_at DESC")
     words = {word for word in tokenizer().cut(query) if len(word.strip()) > 1}
     experiences.sort(key=lambda item: sum(word.casefold() in item["query"].casefold() for word in words), reverse=True)
-    return {"knowledge": selected[:30], "judgments": judgments, "gaps": db.query("SELECT id,question,reason,status,target_kind,target_id FROM research_gaps ORDER BY priority DESC,updated_at DESC LIMIT 30"), "experiences": experiences[:12]}
+    facts = db.query("""SELECT f.*,group_concat(DISTINCT e.chunk_id) chunk_ids FROM current_facts f
+        JOIN fact_evidence e ON e.fact_id=f.id JOIN document_chunks ch ON ch.id=e.chunk_id
+        JOIN document_versions v ON ch.version_id=v.id JOIN documents d ON v.document_id=d.id
+        JOIN claims c ON c.id=e.claim_id WHERE d.content_hash=v.content_hash AND c.verification!='人工核对发现不符'
+        AND e.verdict='支持' AND (instr(lower(?),lower(source)) OR instr(lower(?),lower(target)))
+        GROUP BY f.id ORDER BY f.updated_at DESC LIMIT 30""", (query,query))
+    return {"industry": facts, "knowledge": selected[:30], "judgments": judgments, "gaps": db.query("SELECT id,question,reason,status,target_kind,target_id FROM research_gaps ORDER BY priority DESC,updated_at DESC LIMIT 30"), "experiences": experiences[:12]}
 
 
 def fresh(chunk, days=None):

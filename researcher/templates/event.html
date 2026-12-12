@@ -45,7 +45,7 @@
     <section class="panel">
       <div class="panel-head"><h2>{{ icon('chip') }}相关厂商与产品</h2></div>
       <div class="list">
-        {% for item in entities %}<a class="list-item" href="/entities/{{ item.id }}"><span class="list-row list-row-start">{{ kind_icon(item.kind) }}<strong>{{ item.name }}</strong><span class="badge">{{ item.kind }}</span></span></a>{% else %}<p class="muted">尚未建立关联。</p>{% endfor %}
+        {% for item in entities %}<a class="list-item" href="/map/entity/{{ item.id }}"><span class="list-row list-row-start">{{ kind_icon(item.kind) }}<strong>{{ item.name }}</strong><span class="badge">{{ item.kind }}</span></span></a>{% else %}<p class="muted">尚未建立关联。</p>{% endfor %}
       </div>
     </section>
     <section class="panel">
