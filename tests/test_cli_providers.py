@@ -186,11 +186,11 @@ def test_single_cli_profile_unifies_all_six_routes_and_restores_api_on_switch(tm
     assert resolve_route("score").profile.id == api_eco.id
     assert resolve_route("deep_plan").profile.id == api_pri.id
 
-    # 激活单 CLI 后，全部 6 个槽位统一走该 CLI 入口，同时保留槽位思考强度和输出上限。
+    # 激活单 CLI 后，全部槽位统一走该 CLI 入口，同时保留槽位思考强度和输出上限。
     config["active_profile"] = cli_codex.id
     write_json("config.json", config)
     assert active_cli_profile().id == cli_codex.id
-    assert [resolve_route(step).profile.id for step in MODEL_STEPS] == [cli_codex.id] * 6
+    assert [resolve_route(step).profile.id for step in MODEL_STEPS] == [cli_codex.id] * len(MODEL_STEPS)
     assert resolve_route("score").reasoning_effort == "high"
     assert resolve_route("score").output_tokens == 1024
 
@@ -368,3 +368,7 @@ def test_settings_web_form_saves_and_activates_cli_profile(client, csrf, tmp_pat
     # 3. 确认 API 配置面板只包含 API 服务商，不混入 CLI 配置项。
     assert "cli_codex" in research.TOOL_PROVIDERS and "cli_codex" in research.SEARCH_PROVIDERS
     assert extract_json_text('前置说明\n```json\n{"a": 1}\n```\n后记') == '{"a": 1}'
+    # 4. 确认 DeepSeek DSML 泄漏文本与尾随逗号可被正确容错解析。
+    dsml_raw = '<｜DSML｜ calls>\n<｜DSML｜ invoke name="StructuredOutput">\n<｜DSML｜ parameter name="keep" string="false">false</｜DSML｜ parameter>\n<｜DSML｜ parameter name="reason" string="true">无有效摘要</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>'
+    assert json.loads(extract_json_text(dsml_raw)) == {"keep": False, "reason": "无有效摘要"}
+    assert json.loads(extract_json_text('{"a": 1, "b": [2, 3,],}')) == {"a": 1, "b": [2, 3]}

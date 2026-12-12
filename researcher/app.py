@@ -530,7 +530,7 @@ def cli_profile_save(form=Depends(form_data)):
                 updated = settings()
                 updated["active_profile"] = profile.id
                 write_json("config.json", updated)
-            return redirect("/settings", f"已保存并启用 {CLI_PRESETS[provider]['name']}（单 CLI 统一接管 6 槽位）")
+            return redirect("/settings", f"已保存并启用 {CLI_PRESETS[provider]['name']}（单 CLI 统一接管全槽位）")
         return redirect("/settings", f"已保存 {CLI_PRESETS[provider]['name']} 配置")
     except ValidationError:
         return redirect("/settings", error="CLI 配置格式无效，请检查模型、推理强度与路径设置")

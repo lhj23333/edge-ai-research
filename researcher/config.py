@@ -50,8 +50,8 @@ EFFORT_LABELS = {
 }
 CostProfile = Literal["eco", "balanced", "deep"]
 ModelTier = Literal["economy", "primary", "reasoning"]
-MODEL_STEPS = ("prefilter", "score", "cluster", "deep_plan", "deep_write", "deep_review")
-STEP_LABELS = dict(zip(MODEL_STEPS, ("条目预筛", "条目评分", "摘要与聚簇", "深研规划", "深研撰写", "深研审阅"), strict=True))
+MODEL_STEPS = ("prefilter", "score", "cluster", "deep_plan", "deep_write")
+STEP_LABELS = dict(zip(MODEL_STEPS, ("条目预筛", "条目评分", "摘要与聚簇", "深研规划", "深研撰写"), strict=True))
 MODEL_TIERS = {"economy": "廉价模型", "primary": "主力模型", "reasoning": "推理模型"}
 
 
@@ -59,7 +59,6 @@ MODEL_TIERS = {"economy": "廉价模型", "primary": "主力模型", "reasoning"
 class CostPolicy:
     label: str
     web_pages: int
-    review_rounds: int
     event_candidates: int
     daily_topic_calls: int
     polish_briefing: bool
@@ -67,17 +66,17 @@ class CostPolicy:
 
 
 COST_PROFILES = {
-    "eco": CostPolicy("极省", 4, 1, 4, 8, False, dict(zip(MODEL_STEPS, (
-        ("economy", "disabled", 384), ("economy", "disabled", 512), ("economy", "disabled", 1536),
-        ("economy", "disabled", 2048), ("economy", "disabled", 4096), ("economy", "disabled", 4096),
+    "eco": CostPolicy("极省", 6, 4, 8, False, dict(zip(MODEL_STEPS, (
+        ("economy", "disabled", 512), ("economy", "disabled", 512), ("economy", "disabled", 1536),
+        ("economy", "disabled", 2048), ("economy", "disabled", 4096),
     ), strict=True))),
-    "balanced": CostPolicy("均衡", 10, 2, 8, 16, False, dict(zip(MODEL_STEPS, (
+    "balanced": CostPolicy("均衡", 12, 8, 16, False, dict(zip(MODEL_STEPS, (
         ("economy", "disabled", 512), ("economy", "disabled", 768), ("economy", "disabled", 1536),
-        ("primary", "low", 6144), ("primary", "disabled", 12288), ("primary", "low", 16384),
+        ("primary", "low", 6144), ("primary", "disabled", 12288),
     ), strict=True))),
-    "deep": CostPolicy("深度", 20, 3, 12, 24, True, dict(zip(MODEL_STEPS, (
+    "deep": CostPolicy("深度", 20, 12, 24, True, dict(zip(MODEL_STEPS, (
         ("economy", "disabled", 512), ("primary", "disabled", 1024), ("primary", "low", 2048),
-        ("reasoning", "high", 8192), ("primary", "low", 12288), ("reasoning", "high", 16384),
+        ("reasoning", "high", 8192), ("primary", "low", 16384),
     ), strict=True))),
 }
 
@@ -282,11 +281,13 @@ class EffectiveRoute:
 
 def resolve_route(step, *, config=None):
     config = config if config is not None else settings()
+    if step == "deep_review":
+        step = "deep_write"
     route = config["model_routes"][step]
     if route.get("enabled") is False:
         route = {}
     tier, effort, tokens = COST_PROFILES[config["cost_profile"]].slots[step]
-    # 激活单 CLI 配置时，全部 6 个槽位统一通过该 CLI 入口执行，不与 API 槽位混用。
+    # 激活单 CLI 配置时，全部槽位统一通过该 CLI 入口执行，不与 API 槽位混用。
     cli_profile = active_cli_profile(config)
     if cli_profile is not None:
         cli_effort = route.get("reasoning_effort") or cli_profile.reasoning_effort or effort
@@ -294,7 +295,7 @@ def resolve_route(step, *, config=None):
     selected = route.get("profile_id")
     if not selected:
         verified = [item for item in config["profiles"] if item["chat_verified"] and not is_cli_provider(item["provider"])]
-        compatible = [item for item in verified if step not in {"deep_plan", "deep_review"} or item["provider"] != "volcengine"]
+        compatible = [item for item in verified if step != "deep_plan" or item["provider"] != "volcengine"]
         if verified and not compatible:
             raise ValueError(f"{STEP_LABELS[step]}需要已通过连接测试且支持原生工具调用的模型")
         eligible = [item for item in compatible if item.get("tier", "primary") == tier] or compatible
@@ -326,7 +327,7 @@ def fingerprint(profile):
 
 def research_routes(config=None):
     config = config if config is not None else settings()
-    return tuple(resolve_route(step, config=config) for step in ("deep_plan", "deep_review", "deep_write"))
+    return tuple(resolve_route(step, config=config) for step in ("deep_plan", "deep_write"))
 
 
 def routes_fingerprint(routes):

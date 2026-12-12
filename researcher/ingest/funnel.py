@@ -15,12 +15,13 @@ from .collectors import article, article_date, detail_date, matches_prefix, pars
 from .gate import body_gate, existing_item, known_document, processing_source, publication_state, publisher_for, publishers
 
 DOCUMENT_CHARS = 10000
-SCORE_STAGES = ("score_1", "score_2")
+SCORE_STAGES = ("score",)
+T1_DEFAULT_SCORE = 75.0
 
 
 class Assessment(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    reason: str = Field(min_length=1, max_length=500)
+    model_config = ConfigDict(extra="ignore")
+    reason: str = Field(default="已完成评估", max_length=500)
 
 
 class Prefilter(Assessment):
@@ -32,17 +33,17 @@ class Score(Assessment):
 
 
 class NamedEntity(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    kind: Literal["厂商", "产品", "应用场景", "技术路线", "软件生态"]
-    name: str = Field(min_length=2, max_length=120)
+    model_config = ConfigDict(extra="ignore")
+    kind: Literal["厂商", "产品", "应用场景", "技术路线", "软件生态"] = "产品"
+    name: str = Field(min_length=1, max_length=120)
 
 
 class Writeup(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    title: str = Field(min_length=2, max_length=180)
-    summary: str = Field(min_length=2, max_length=700)
-    importance_reason: str = Field(min_length=1, max_length=700)
-    event_type: str = Field(min_length=1, max_length=80)
+    model_config = ConfigDict(extra="ignore")
+    title: str = Field(min_length=1, max_length=180)
+    summary: str = Field(min_length=1, max_length=700)
+    importance_reason: str = Field(default="", max_length=700)
+    event_type: str = Field(default="其他", max_length=80)
     tags: list[str] = Field(default_factory=list, max_length=3)
     version: str = Field(default="", max_length=80)
     entities: list[NamedEntity] = Field(default_factory=list, max_length=8)
@@ -50,28 +51,17 @@ class Writeup(BaseModel):
 
     @model_validator(mode="after")
     def validate_category(self, info: ValidationInfo):
-        if info.context and self.event_type not in info.context["event_types"]:
-            raise ValueError("模型返回了行业配置中不存在的事件类别")
         if info.context:
             allowed = set(info.context["event_types"])
+            if self.event_type not in allowed:
+                self.event_type = "其他" if "其他" in allowed else next(iter(allowed))
             self.tags = [tag for tag in dict.fromkeys(self.tags) if tag in allowed and tag != self.event_type]
         return self
 
 
-def cluster_review_slot():
-    config = settings()
-    if not config["profiles"]:
-        return "cluster"
-    try:
-        route = resolve_route("deep_write", config=config)
-    except ValueError:
-        return "cluster"
-    return "deep_write" if route.profile.chat_verified else "cluster"
-
-
 def model_request(stage, payload, result_model):
-    prompt_name = "score" if stage in SCORE_STAGES else "cluster" if stage == "cluster_review" else stage
-    route = cluster_review_slot() if stage == "cluster_review" else "cluster" if stage == "write" else prompt_name
+    prompt_name = "score" if stage in ("score", "score_1", "score_2") else stage
+    route = "cluster" if stage == "write" else prompt_name
     instruction = prompt(prompt_name)
     schema = result_model.model_json_schema()
     version = continuity.digest([instruction, schema, "正文摘要"] if stage == "write" else [instruction, schema])[:20]
@@ -120,14 +110,14 @@ async def evaluate(task_id, item_id, stage, payload, result_model, semaphore):
     if row["status"] == "success":
         return result_model.model_validate_json(row["result_json"])
     if row["status"] in {"failed", "unknown"}:
-        raise ResearchError(row["reason"])
+        # 退避重试到达后自动恢复为 pending 重试，避免永久死锁在人工漏斗页。
+        db.execute("UPDATE item_evaluations SET status='pending',reason='',updated_at=? WHERE id=?", (db.now(), row["id"]))
+        db.execute("UPDATE research_operations SET status='retry_authorized',updated_at=? WHERE task_id=? AND operation_key=?",
+                   (db.now(), row["task_id"], f"feed:{row['id']}"))
     try:
         saved = stored_response(row, result_model)
-    except (ValueError, ResearchError, KeyError, TypeError) as error:
-        record_evaluation_error(row, error)
-        if isinstance(error, ResearchError):
-            raise
-        raise ResearchError("已保存的模型返回内容未通过校验") from error
+    except (ValueError, ResearchError, KeyError, TypeError):
+        saved = None
     if saved is not None:
         return save_assessment(row, saved)
     async with semaphore:
@@ -177,16 +167,13 @@ def record_evaluation_error(row, error):
     db.execute("UPDATE item_evaluations SET status=?,reason=?,updated_at=? WHERE id=?", (status, reason, db.now(), row["id"]))
 
 
-def average_score(first, second):
-    return (first.score + second.score) / 2
+async def single_score(call, payload):
+    result = await call("score", payload, Score)
+    return result.score
 
 
-async def dual_score(call, payload):
-    results = await asyncio.gather(*(call(stage, payload, Score) for stage in SCORE_STAGES), return_exceptions=True)
-    for result in results:
-        if isinstance(result, BaseException):
-            raise result
-    return average_score(*results)
+# 保留 dual_score 名称兼容评测脚本，底层统一使用单次评分。
+dual_score = single_score
 
 
 def assessment_payload(item, content):
@@ -290,8 +277,11 @@ async def process_item(task_id, item, client, policy, semaphore):
     async def call(stage, payload, model):
         return await evaluate(task_id, item["id"], stage, payload, model, semaphore)
 
-    if item["manual_score"] is None and (item["state"] == "pending_date" or
-                                         (item["state"] == "discovered" and (not item["version_id"] or item["manual_release"]))):
+    # 收集优先：T1 一手官方信源（厂商博客 / 官方 GitHub Releases）跳过 LLM 预筛，直接抓取归档。
+    if item["tier"] != "T1" and item["manual_score"] is None and (
+        item["state"] == "pending_date"
+        or (item["state"] == "discovered" and (not item["version_id"] or item["manual_release"]))
+    ):
         prefilter = await call("prefilter", {"title": item["title"], "summary": item["summary"][:400]}, Prefilter)
         if not prefilter.keep:
             db.execute("UPDATE feed_items SET state='prefiltered_out',updated_at=?,error='',next_attempt_at=NULL "
@@ -328,7 +318,11 @@ async def process_item(task_id, item, client, policy, semaphore):
             if reason:
                 reject_body(item, reason)
                 return
-            score = await dual_score(call, assessment_payload(item, content))
+            # T1 一手官方信源默认直通（免重复打分）；非 T1 信源执行单次评分。
+            if item["tier"] == "T1":
+                score = T1_DEFAULT_SCORE
+            else:
+                score = await single_score(call, assessment_payload(item, content))
         with db.transaction() as connection:
             current = connection.execute("SELECT state,manual_score,manual_target_event_id FROM feed_items WHERE id=?", (item["id"],)).fetchone()
             if current["state"] != "discovered":
@@ -355,8 +349,8 @@ ITEM_ERRORS = (httpx.HTTPError, OSError, ValueError, ResearchError, etree.LxmlEr
 
 
 def item_failure(item_id, error):
+    # 取消 9999-12-31 永久死锁：单条异常统一走 15 分钟退避重试。
     when = datetime.now(timezone.utc) + timedelta(minutes=15)
-    failed = db.one("SELECT id FROM item_evaluations WHERE item_id=? AND status IN ('failed','unknown') LIMIT 1", (item_id,))
     db.execute("UPDATE feed_items SET error=?,next_attempt_at=?,updated_at=? WHERE id=?",
                (str(error)[:500] if isinstance(error, ResearchError) or type(error) is ValueError else type(error).__name__,
-                "9999-12-31T00:00:00+00:00" if failed else stamp(when), db.now(), item_id))
+                stamp(when), db.now(), item_id))

@@ -133,7 +133,7 @@ def test_settings_cost_limits_clear_and_allow_unpriced_research(client, csrf):
     assert response.status_code == 200 and response.template.name == "research_session.html"
     task = claim_task(True)
     assert task and task["session_id"] == response.context["session"]["id"]
-    plan, _, _ = research.check_routes(task)
+    plan, _ = research.check_routes(task)
     gateway = Gateway(plan.profile, task["id"], plan)
     assert gateway.reached_cost_redline() is None
     usage_id = gateway.reserve("plan", estimate=None)

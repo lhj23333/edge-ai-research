@@ -65,7 +65,7 @@ async def test_connection(task):
     else:
         query = "Python 官方文档 Python 3.10 更新"
         if profile.provider in {"qwen", "volcengine"}:
-            reply = await gateway.complete([{"role": "user", "content": query + "，提供原始来源链接。"}], search=True, max_tokens=512)
+            reply = await gateway.complete([{"role": "user", "content": query + "，提供原始来源链接。"}], search=True, max_tokens=2048)
             sources = reply.sources
         else:
             sources = await gateway.search(query)

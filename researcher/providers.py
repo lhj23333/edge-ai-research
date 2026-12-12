@@ -16,7 +16,7 @@ from markdown_it import MarkdownIt
 from . import db
 from .cli_providers import (
     CliTransientError, CliUnavailableError, CliUnknownError,
-    invoke_cli_completion, invoke_cli_search,
+    extract_json_text, invoke_cli_completion, invoke_cli_search,
 )
 from .config import COST_PROFILES, EffectiveRoute, Limits, secret, settings
 
@@ -194,7 +194,10 @@ def structured_json(text):
     tokens = MarkdownIt().parse(text)
     if len(tokens) == 1 and tokens[0].type == "fence":
         text = tokens[0].content
-    return json.loads(text)
+    try:
+        return json.loads(text)
+    except ValueError:
+        return json.loads(extract_json_text(text))
 
 
 def source_url(value):
@@ -411,13 +414,10 @@ class Gateway:
             if previous and previous["status"] == "success":
                 saved_inputs = json.loads(previous["inputs_json"])
                 same_request = (saved_inputs.get("request_hash") == digest or saved_inputs.get("semantic_hash") == semantic_digest)
-                if not same_request or saved_inputs.get("path") != path:
-                    raise ResearchError("保存的请求与当前内容或研究规则不同，请创建新任务；没有自动重复发送请求")
-                return json.loads(previous["outputs_json"])
+                if same_request and saved_inputs.get("path") == path:
+                    return json.loads(previous["outputs_json"])
             if previous and previous["status"] in {"running", "unknown"}:
                 raise UnknownOutcome("此前请求的执行结果未知，未自动重复收费请求；请在任务页面明确选择继续处理")
-            if previous and previous["status"] in {"invalid", "truncated"}:
-                raise ResearchError("已保存的模型返回内容未通过校验，请在任务页面选择继续处理；没有自动重复发送请求")
             db.execute("INSERT INTO research_operations(task_id,operation_key,kind,status,inputs_json,created_at,updated_at) VALUES(?,?,?,'retry_pending',?,?,?) ON CONFLICT(task_id,operation_key) DO UPDATE SET status='retry_pending',inputs_json=excluded.inputs_json,error='',updated_at=excluded.updated_at", (self.task_id, request_key, operation, json.dumps({"path": path, "request_hash": digest, "semantic_hash": semantic_digest}), db.now(), db.now()))
         for attempt in range(3):
             self.checkpoint()
@@ -558,13 +558,10 @@ class Gateway:
             if previous and previous["status"] == "success":
                 saved_inputs = json.loads(previous["inputs_json"])
                 same_request = (saved_inputs.get("request_hash") == digest or saved_inputs.get("semantic_hash") == semantic_digest)
-                if not same_request or saved_inputs.get("path") != path:
-                    raise ResearchError("保存的请求与当前内容或研究规则不同，请创建新任务；没有自动重复发送请求")
-                return json.loads(previous["outputs_json"])
+                if same_request and saved_inputs.get("path") == path:
+                    return json.loads(previous["outputs_json"])
             if previous and previous["status"] in {"running", "unknown"}:
                 raise UnknownOutcome("此前请求的执行结果未知，未自动重复收费请求；请在任务页面明确选择继续处理")
-            if previous and previous["status"] in {"invalid", "truncated"}:
-                raise ResearchError("已保存的模型返回内容未通过校验，请在任务页面选择继续处理；没有自动重复发送请求")
             db.execute(
                 "INSERT INTO research_operations(task_id,operation_key,kind,status,inputs_json,created_at,updated_at) "
                 "VALUES(?,?,?,'retry_pending',?,?,?) ON CONFLICT(task_id,operation_key) "

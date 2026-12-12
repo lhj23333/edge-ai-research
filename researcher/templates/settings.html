@@ -25,7 +25,7 @@
       <form action="/settings" method="post" class="stack-form">{{ token() }}<input type="hidden" name="section" value="cost">
         {% for key,policy in cost_profiles.items() %}
         <label class="check-row"><input type="radio" name="cost_profile" value="{{ key }}" {{ 'checked' if key == config.cost_profile }}>
-          {{ policy.label }}{% if key == 'balanced' %}（默认）{% endif %} · 最多 {{ policy.web_pages }} 个网页、{{ policy.review_rounds }} 轮审阅 · {{ '可用模型润色简报' if policy.polish_briefing else '规则生成简报' }}</label>
+          {{ policy.label }}{% if key == 'balanced' %}（默认）{% endif %} · 最多 {{ policy.web_pages }} 个网页 · {{ '可用模型润色简报' if policy.polish_briefing else '规则生成简报' }}</label>
         {% endfor %}
         <p class="field-help">各步骤优先使用对应层级中已通过连接测试的模型。只配置一个模型时，档位通过思考强度、输出上限和检索数量调整用量。</p>
         <button class="button primary" type="submit">保存档位</button>
@@ -34,9 +34,9 @@
     <section class="panel" id="cli-agents">
       <div class="panel-head">
         <h2>{{ icon('terminal') }}本机 CLI Agent 接入</h2>
-        {% if active_cli %}<span class="badge dot tone-success">当前启用 · {{ presets[active_cli.provider].name }}（统一 6 槽位）</span>{% else %}<span class="badge">独立于 API · 使用本机已登录账户</span>{% endif %}
+        {% if active_cli %}<span class="badge dot tone-success">当前启用 · {{ presets[active_cli.provider].name }}（统一全槽位）</span>{% else %}<span class="badge">独立于 API · 使用本机已登录账户</span>{% endif %}
       </div>
-      <p class="panel-note">自动读取本机已安装 CLI 的真实可用模型与推理强度等级。启用任一 CLI 后，全部 6 个研究槽位统一通过该 CLI 执行，并直接使用其原生联网与当前登录账户。</p>
+      <p class="panel-note">自动读取本机已安装 CLI 的真实可用模型与推理强度等级。启用任一 CLI 后，全部研究与采集槽位统一通过该 CLI 执行，并直接使用其原生联网与当前登录账户。</p>
 
       <div class="cli-workbench section-space" data-cli-workbench>
         <div class="cli-search-bar">

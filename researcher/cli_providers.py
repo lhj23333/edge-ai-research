@@ -473,24 +473,81 @@ def resolve_cli_model_and_effort(provider: str, model: str, effort: str | None, 
     return model, mapped_effort
 
 
+DSML_INVOKE_RE = re.compile(
+    r"<[｜|]DSML[｜|]\s*invoke\b[^>]*>(.*?)</[｜|]DSML[｜|]\s*invoke>",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+DSML_PARAM_RE = re.compile(
+    r'<[｜|]DSML[｜|]\s*parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?[^>]*>(.*?)</[｜|]DSML[｜|]\s*parameter>',
+    flags=re.DOTALL | re.IGNORECASE,
+)
+TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+MD_LINK_RE = re.compile(r"\[([^\]]{1,240})\]\((https?://[^\s)<>]+)\)")
+BARE_URL_RE = re.compile(r"https?://[^\s<>)\"'\]]+")
+
+
+def _try_loads(text: str):
+    try:
+        return json.loads(text)
+    except ValueError:
+        cleaned = TRAILING_COMMA_RE.sub(r"\1", text)
+        if cleaned != text:
+            return json.loads(cleaned)
+        raise
+
+
+def _extract_dsml_json(text: str) -> str | None:
+    """兼容 DeepSeek 系列模型在 CLI 中偶发泄露的 <｜DSML｜ invoke> 参数块。"""
+    invokes = DSML_INVOKE_RE.findall(text)
+    if not invokes:
+        return None
+    for body in reversed(invokes):
+        params = DSML_PARAM_RE.findall(body)
+        if not params:
+            continue
+        obj: dict = {}
+        for name, is_string, raw_val in params:
+            val = raw_val.strip()
+            if is_string == "false" or (is_string == "" and val in ("true", "false", "null")):
+                try:
+                    obj[name] = _try_loads(val)
+                except ValueError:
+                    obj[name] = val
+            else:
+                # 某些情况下模型会把 JSON 对象/数组放进 string="true" 里，尽量安全还原嵌套 JSON。
+                if val.startswith(("{", "[")) and val.endswith(("}", "]")):
+                    try:
+                        obj[name] = _try_loads(val)
+                        continue
+                    except ValueError:
+                        pass
+                obj[name] = val
+        if obj:
+            return json.dumps(obj, ensure_ascii=False)
+    return None
+
+
 def extract_json_text(raw: str) -> str:
     text = (raw or "").strip()
     if not text:
         raise ValueError("空响应")
     try:
-        json.loads(text)
-        return text
+        parsed = _try_loads(text)
+        return json.dumps(parsed, ensure_ascii=False) if isinstance(parsed, (dict, list)) else text
     except ValueError:
         pass
+    dsml = _extract_dsml_json(text)
+    if dsml is not None:
+        return dsml
     fenced = re.findall(r"```(?:json)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
     for block in reversed(fenced):
         candidate = block.strip()
         try:
-            json.loads(candidate)
-            return candidate
+            parsed = _try_loads(candidate)
+            return json.dumps(parsed, ensure_ascii=False)
         except ValueError:
             continue
-    # 从后向前尝试定位平衡的最外层 JSON 对象，避免前置说明文字干扰解析。
+    # 扫描所有平衡的 JSON 对象，优先返回外层合法 dict。
     decoder = json.JSONDecoder()
     for idx, ch in enumerate(text):
         if ch != "{":
@@ -500,6 +557,16 @@ def extract_json_text(raw: str) -> str:
             if isinstance(obj, dict):
                 return text[idx:end]
         except ValueError:
+            # 容忍尾随逗号后再尝试截取到最后一个右花括号。
+            end_brace = text.rfind("}")
+            if end_brace > idx:
+                snippet = text[idx:end_brace + 1]
+                try:
+                    parsed = _try_loads(snippet)
+                    if isinstance(parsed, dict):
+                        return json.dumps(parsed, ensure_ascii=False)
+                except ValueError:
+                    pass
             continue
     raise ValueError("响应中未包含合法 JSON 对象")
 
@@ -826,6 +893,65 @@ def _parse_antigravity_output(stdout: str) -> CliInvocationResult:
     return CliInvocationResult(text=text, usage=usage)
 
 
+def _extract_urls_from_obj(obj, out: list[dict]) -> None:
+    if isinstance(obj, dict):
+        url = obj.get("url") or obj.get("link") or obj.get("href")
+        if isinstance(url, str) and url.startswith(("http://", "https://")):
+            out.append({
+                "title": str(obj.get("title") or obj.get("name") or url)[:300],
+                "url": url,
+                "content": str(obj.get("snippet") or obj.get("content") or obj.get("description") or "")[:4000],
+                "published_at": obj.get("published_at") or obj.get("date") or obj.get("publish_date"),
+            })
+        for val in obj.values():
+            if isinstance(val, (dict, list)):
+                _extract_urls_from_obj(val, out)
+    elif isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, (dict, list)):
+                _extract_urls_from_obj(item, out)
+
+
+def _extract_markdown_sources(text: str, max_results: int) -> list[dict]:
+    items: list[dict] = []
+    seen: set[str] = set()
+    for line in (text or "").splitlines():
+        clean_line = line.strip()
+        if not clean_line:
+            continue
+        matched_line = False
+        for title, url in MD_LINK_RE.findall(clean_line):
+            url = url.rstrip(".,;:!?")
+            if url in seen:
+                continue
+            seen.add(url)
+            matched_line = True
+            items.append({
+                "title": title.strip()[:300] or url,
+                "url": url,
+                "content": clean_line[:1000],
+                "published_at": None,
+            })
+            if len(items) >= max_results:
+                return items
+        if matched_line:
+            continue
+        for url in BARE_URL_RE.findall(clean_line):
+            url = url.rstrip(".,;:!?")
+            if url in seen:
+                continue
+            seen.add(url)
+            items.append({
+                "title": url[:300],
+                "url": url,
+                "content": clean_line[:1000],
+                "published_at": None,
+            })
+            if len(items) >= max_results:
+                return items
+    return items
+
+
 def _parse_codebuddy_output(stdout: str) -> CliInvocationResult:
     raw = stdout.strip()
     if not raw:
@@ -846,23 +972,25 @@ def _parse_codebuddy_output(stdout: str) -> CliInvocationResult:
         if data is None:
             return CliInvocationResult(text=raw)
     result_obj = None
-    assistant_text = ""
+    assistant_texts: list[str] = []
+    raw_sources: list[dict] = []
     fallback_usage: dict = {}
     model_name = ""
     if isinstance(data, list):
         for item in data:
             if not isinstance(item, dict):
                 continue
-            if item.get("type") == "result":
+            item_type = item.get("type")
+            if item_type == "result":
                 result_obj = item
-            elif item.get("type") == "message" and item.get("role") == "assistant":
+            elif item_type == "message" and item.get("role") == "assistant":
                 content = item.get("content")
                 if isinstance(content, list):
-                    parts = [p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") in ("output_text", "text")]
+                    parts = [p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") in ("output_text", "text") and p.get("text")]
                     if parts:
-                        assistant_text = "".join(parts).strip()
+                        assistant_texts.append("".join(parts).strip())
                 elif isinstance(content, str) and content.strip():
-                    assistant_text = content.strip()
+                    assistant_texts.append(content.strip())
                 pdata = item.get("providerData") or {}
                 if isinstance(pdata, dict):
                     model_name = str(pdata.get("model") or model_name)
@@ -872,10 +1000,13 @@ def _parse_codebuddy_output(stdout: str) -> CliInvocationResult:
                             "input_tokens": pu.get("inputTokens"),
                             "output_tokens": pu.get("outputTokens"),
                         }
+            elif item_type in ("tool_result", "tool", "message") and item.get("role") != "user":
+                _extract_urls_from_obj(item, raw_sources)
     elif isinstance(data, dict):
         result_obj = data
+    assistant_text = next((t for t in reversed(assistant_texts) if t), "")
     if isinstance(result_obj, dict):
-        if result_obj.get("is_error"):
+        if result_obj.get("is_error") and not (assistant_text or raw_sources):
             err_text = str(result_obj.get("result") or result_obj.get("error") or "CodeBuddy 返回错误")
             lower = err_text.lower()
             if any(p in lower for p in AUTH_PATTERNS):
@@ -893,8 +1024,8 @@ def _parse_codebuddy_output(stdout: str) -> CliInvocationResult:
             "input_tokens": u.get("input_tokens", fallback_usage.get("input_tokens")),
             "output_tokens": u.get("output_tokens", fallback_usage.get("output_tokens")),
         }
-        return CliInvocationResult(text=text, usage=usage, model=model_name)
-    return CliInvocationResult(text=assistant_text or raw, usage=fallback_usage, model=model_name)
+        return CliInvocationResult(text=text, usage=usage, model=model_name, raw_sources=raw_sources)
+    return CliInvocationResult(text=assistant_text or raw, usage=fallback_usage, model=model_name, raw_sources=raw_sources)
 
 
 def _effort_for_cli(provider: str, effort: str | None) -> str | None:
@@ -985,6 +1116,13 @@ def _build_command(
         return cmd, None, None
 
     if provider == "cli_codebuddy":
+        # 用轻量系统提示词替代 CodeBuddy 默认 30K+ token 的编程 Agent 提示词，避免高延迟和工具冲突。
+        # 同时不向 CodeBuddy 传递 --json-schema，防止其注入 StructuredOutput 工具导致 DeepSeek 等模型吐出 DSML 原始标签。
+        sys_prompt = (
+            "你是 Researcher Web 的实时公开网络检索助手。仅使用 WebSearch/WebFetch 检索公开来源，严禁读写本地文件或执行命令，最后按用户要求以 JSON 返回真实来源。"
+            if search else
+            "你是 Researcher Web 的无状态研究助手。严禁读写本地文件或执行命令，仅基于输入内容直接输出最终结果；若用户要求 JSON，只输出合法 JSON 对象。"
+        )
         cmd = [
             binary,
             "-p",
@@ -992,26 +1130,24 @@ def _build_command(
             "--no-session-persistence",
             "--strict-mcp-config",
             "--mcp-config", '{"mcpServers":{}}',
+            "--system-prompt", sys_prompt,
         ]
         if search:
             cmd += [
                 "--tools", "WebSearch,WebFetch",
                 "--disallowedTools", "Bash,Edit,Write,Read,Glob,Grep",
                 "-y",
-                "--max-turns", "6",
+                "--max-turns", "10",
             ]
         else:
             cmd += [
                 "--tools", "",
-                "--permission-mode", "plan",
                 "--max-turns", "2",
             ]
         if resolved_model:
             cmd += ["--model", resolved_model]
         if mapped_effort:
             cmd += ["--effort", mapped_effort]
-        if schema_json_str is not None:
-            cmd += ["--json-schema", schema_json_str]
         return cmd, prompt.encode("utf-8"), None
 
     raise CliUnavailableError(f"不支持的 CLI 服务商：{provider}")
@@ -1134,7 +1270,7 @@ async def run_cli_prompt(
             else:
                 raise CliUnavailableError(f"不支持的 CLI 服务商：{profile.provider}")
 
-            if not result.text.strip():
+            if not result.text.strip() and not result.raw_sources:
                 raise CliUnknownError(f"{CLI_PRESETS[profile.provider]['name']} 未返回有效文本内容")
             return result
 
@@ -1175,40 +1311,36 @@ def build_openai_response(
         try:
             json_text = extract_json_text(result.text)
             parsed = json.loads(json_text)
-        except ValueError as error:
-            raise ValueError(f"CLI 工具规划 JSON 解析失败：{error}") from None
+        except ValueError:
+            # 若模型未按工具规划格式输出 JSON，视为直接给出文本结论并结束探索，不硬崩溃。
+            parsed = {"thought": "", "final_message": result.text.strip(), "tool_calls": []}
         if not isinstance(parsed, dict):
-            raise ValueError("CLI 工具规划返回顶层必须为对象")
-        raw_calls = parsed.get("tool_calls") or []
+            parsed = {"thought": "", "final_message": result.text.strip(), "tool_calls": []}
+        # 兼容模型直接返回单工具调用对象 {"name": "...", "arguments": {...}}
+        if "tool_calls" not in parsed and isinstance(parsed.get("name"), str) and parsed["name"] in allowed_names:
+            raw_calls = [parsed]
+        else:
+            raw_calls = parsed.get("tool_calls") or []
         if not isinstance(raw_calls, list):
-            raise ValueError("CLI 工具规划的 tool_calls 必须为数组")
+            raw_calls = []
         calls = []
         for idx, item in enumerate(raw_calls):
             if not isinstance(item, dict):
-                raise ValueError(f"CLI tool_calls[{idx}] 必须为对象")
+                continue
             name = str(item.get("name") or "").strip()
             if name not in allowed_names:
-                raise ValueError(f"CLI 请求了未提供的工具：{name}")
-            if "arguments_json" in item:
-                raw_args = item["arguments_json"]
-                if isinstance(raw_args, str):
-                    parsed_args = json.loads(raw_args)
+                continue
+            raw_args = item.get("arguments_json", item.get("arguments", "{}"))
+            if isinstance(raw_args, str):
+                try:
+                    parsed_args = json.loads(extract_json_text(raw_args)) if raw_args.strip() else {}
                     args_str = json.dumps(parsed_args, ensure_ascii=False)
-                elif isinstance(raw_args, dict):
-                    args_str = json.dumps(raw_args, ensure_ascii=False)
-                else:
-                    raise ValueError(f"CLI 工具 {name} 的 arguments_json 格式无效")
-            elif "arguments" in item:
-                raw_args = item["arguments"]
-                if isinstance(raw_args, str):
-                    parsed_args = json.loads(raw_args)
-                    args_str = json.dumps(parsed_args, ensure_ascii=False)
-                elif isinstance(raw_args, dict):
-                    args_str = json.dumps(raw_args, ensure_ascii=False)
-                else:
-                    raise ValueError(f"CLI 工具 {name} 的 arguments 格式无效")
+                except ValueError:
+                    continue
+            elif isinstance(raw_args, dict):
+                args_str = json.dumps(raw_args, ensure_ascii=False)
             else:
-                args_str = "{}"
+                continue
             calls.append({
                 "id": f"call_cli_{uuid.uuid4().hex[:12]}",
                 "type": "function",
@@ -1235,15 +1367,36 @@ def build_openai_response(
 
 def parse_cli_search_payload(result: CliInvocationResult, max_results: int) -> dict:
     items: list[dict] = []
-    try:
-        json_text = extract_json_text(result.text)
-        parsed = json.loads(json_text)
-        validated = CliSearchResults.model_validate(parsed)
-        items = [item.model_dump() for item in validated.results]
-    except Exception:
-        items = list(result.raw_sources)
+    if result.text.strip():
+        try:
+            json_text = extract_json_text(result.text)
+            parsed = json.loads(json_text)
+            if isinstance(parsed, list):
+                parsed = {"results": parsed}
+            elif isinstance(parsed, dict) and "results" not in parsed:
+                for alt in ("sources", "items", "data"):
+                    if isinstance(parsed.get(alt), list):
+                        parsed = {"results": parsed[alt]}
+                        break
+            if isinstance(parsed, dict) and isinstance(parsed.get("results"), list):
+                for entry in parsed["results"]:
+                    if not isinstance(entry, dict):
+                        continue
+                    url = str(entry.get("url") or entry.get("link") or "").strip()
+                    if not url.startswith(("http://", "https://")):
+                        continue
+                    items.append({
+                        "title": str(entry.get("title") or url)[:300],
+                        "url": url,
+                        "content": str(entry.get("content") or entry.get("snippet") or entry.get("summary") or "")[:4000],
+                        "published_at": entry.get("published_at") or entry.get("date"),
+                    })
+        except Exception:
+            pass
     if not items and result.raw_sources:
         items = list(result.raw_sources)
+    if not items and result.text.strip():
+        items = _extract_markdown_sources(result.text, max_results)
     usage = {k: v for k, v in (result.usage or {}).items() if v is not None}
     return {
         "results": items[:max_results],

@@ -16,12 +16,12 @@ from researcher.providers import BudgetExceeded, Gateway, ResearchError, Unknown
 from researcher.service import enqueue_test, usage_summary
 
 
-@pytest.mark.parametrize(("name", "rounds", "pages", "tiers", "polish", "plan"), [
-    ("eco", 1, 4, ("economy",) * 6, False, "qwen"),
-    ("balanced", 2, 10, ("economy", "economy", "economy", "primary", "primary", "primary"), False, "glm"),
-    ("deep", 3, 20, ("economy", "primary", "primary", "reasoning", "primary", "reasoning"), True, "deepseek"),
+@pytest.mark.parametrize(("name", "pages", "tiers", "polish", "plan"), [
+    ("eco", 6, ("economy",) * 5, False, "qwen"),
+    ("balanced", 12, ("economy", "economy", "economy", "primary", "primary"), False, "glm"),
+    ("deep", 20, ("economy", "primary", "primary", "reasoning", "primary"), True, "deepseek"),
 ])
-def test_presets_select_verified_models(client, csrf, name, rounds, pages, tiers, polish, plan):
+def test_presets_select_verified_models(client, csrf, name, pages, tiers, polish, plan):
     assert settings()["cost_profile"] == "balanced"
     profiles = (
         Profile(id="glm", name="智谱", provider="zhipu", base_url="https://open.bigmodel.cn/api/paas/v4",
@@ -36,11 +36,11 @@ def test_presets_select_verified_models(client, csrf, name, rounds, pages, tiers
     response = client.post("/settings/cost", data={"csrf": csrf, "cost_profile": name}, follow_redirects=False)
     assert response.status_code == 303 and settings()["cost_profile"] == name
     policy = COST_PROFILES[name]
-    assert (policy.review_rounds, policy.web_pages, policy.polish_briefing) == (rounds, pages, polish)
+    assert (policy.web_pages, policy.polish_briefing) == (pages, polish)
     assert tuple(policy.slots[step][0] for step in MODEL_STEPS) == tiers
     assert tuple(resolve_route(step).profile.id for step in MODEL_STEPS) == (
         "qwen", "glm" if name == "deep" else "qwen", "glm" if name == "deep" else "qwen",
-        plan, "qwen" if name == "eco" else "glm", plan,
+        plan, "qwen" if name == "eco" else "glm",
     )
 
 
@@ -52,7 +52,6 @@ def test_route_fallback_and_step_override():
     config["model_routes"]["score"] = {"profile_id": fast.id, "output_tokens": 768}
     config["model_routes"]["deep_plan"] = {"reasoning_effort": "max"}
     config["model_routes"]["deep_write"] = {"profile_id": fast.id}
-    config["model_routes"]["deep_review"] = {"enabled": False, "profile_id": fast.id}
     write_json("config.json", config)
     assert set(settings()["model_routes"]) == set(MODEL_STEPS)
     assert resolve_route("score").profile.id == fast.id
@@ -61,8 +60,6 @@ def test_route_fallback_and_step_override():
     assert resolve_route("deep_plan").profile.id == deep.id
     assert resolve_route("deep_plan").reasoning_effort == "max"
     assert resolve_route("deep_write").profile.id == fast.id
-    assert resolve_route("deep_review").profile.id == deep.id
-    assert resolve_route("deep_review").output_tokens == 16384
 
 
 def test_default_routes_use_verified_models_across_tiers():
@@ -73,11 +70,10 @@ def test_default_routes_use_verified_models_across_tiers():
                    model="qwen-plus", tier="reasoning", chat_verified=db.now())
     config = settings()
     config.update(active_profile=active.id, profiles=[profile.model_dump(mode="json") for profile in (active, ark, qwen)])
-    assert [resolve_route(step, config=config).profile.id for step in MODEL_STEPS] == ["ark", "ark", "ark", "qwen", "ark", "qwen"]
+    assert [resolve_route(step, config=config).profile.id for step in MODEL_STEPS] == ["ark", "ark", "ark", "qwen", "ark"]
     config["profiles"].pop()
-    for step in ("deep_plan", "deep_review"):
-        with pytest.raises(ValueError, match="支持原生工具调用"):
-            resolve_route(step, config=config)
+    with pytest.raises(ValueError, match="支持原生工具调用"):
+        resolve_route("deep_plan", config=config)
 
 
 def test_volcengine_tool_test_is_disabled_and_rejected(client, csrf):
@@ -118,20 +114,20 @@ def test_deep_reservation_estimates_multilingual_tokens_and_reports_missing_pric
     write_json("config.json", config)
     task = db.execute("INSERT INTO tasks(kind,status,profile_id,profile_fingerprint,provider,model,created_at) VALUES('interactive','running',?,?,?,?,?)",
                       (profile.id, "", profile.provider, profile.model, db.now()))
-    review = Gateway(profile, task, resolve_route("deep_review"))
+    writer = Gateway(profile, task, resolve_route("deep_write"))
     payload = {"messages": [{"role": "user", "content": "核对爱芯元智与瑞芯微的量化和吞吐测试条件。" * 50}], "max_tokens": 32768}
-    assert review.request_cost(payload, "structured") > 0.90
+    assert writer.request_cost(payload, "structured") > 0.90
     payload["max_tokens"] = 2048
-    estimate = review.request_cost(payload, "structured")
+    estimate = writer.request_cost(payload, "structured")
     assert 0 < estimate < 0.10
-    with pytest.raises(BudgetExceeded, match="GLM-5.2.*deep_review.*搜索单价"):
-        review.reserve("search", review.request_cost({}, "search"))
-    with pytest.raises(BudgetExceeded, match="GLM-5.2.*deep_review.*输出单价"):
-        Gateway(profile.model_copy(update={"output_price": None}), task, review.route).reserve("structured")
+    with pytest.raises(BudgetExceeded, match="GLM-5.2.*deep_write.*搜索单价"):
+        writer.reserve("search", writer.request_cost({}, "search"))
+    with pytest.raises(BudgetExceeded, match="GLM-5.2.*deep_write.*输出单价"):
+        Gateway(profile.model_copy(update={"output_price": None}), task, writer.route).reserve("structured")
     with pytest.raises(BudgetExceeded, match=r"每日总费用安全红线.*单次预计费用 ¥0.2.*配置上限 ¥0.1"):
-        review.reserve("structured", 0.2)
+        writer.reserve("structured", 0.2)
     assert not db.query("SELECT id FROM usage")
-    review.reserve("structured", estimate)
+    writer.reserve("structured", estimate)
     assert db.one("SELECT reserved_estimate FROM usage")["reserved_estimate"] == estimate
 
 

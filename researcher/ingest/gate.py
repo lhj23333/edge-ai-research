@@ -26,11 +26,8 @@ def body_gate(content):
     if prose != body and not any(character.isalnum() for character in NAVIGATION.sub("", prose)):
         return "link_only"
     characters = [character.casefold() for character in prose if character.isalnum()]
-    if len(characters) < 70:
+    if len(characters) < 20:
         return "short_body"
-    tokens = re.findall(r"[a-z0-9]+|[\u3400-\u9fff]", prose.casefold())
-    if len(set(characters)) < 12 or (len(tokens) > 12 and len(set(tokens)) / len(tokens) < 0.18):
-        return "low_information"
     return ""
 
 
@@ -60,22 +57,19 @@ def archive_cutoff(now, months):
 
 
 def gate_date(published, discovered, checked, published_after, is_backfill, policy, *, tier="", category=""):
+    # 收集优先策略：缺少发布日期时以发现时间兜底直接进入收集，不再卡死在 pending_date。
     if published is None:
-        return "pending_date", "missing_date"
-    if published > checked:
-        return "pending_date", "future_date"
+        return "discovered", "inferred_date"
+    if published > checked + timedelta(days=2):
+        return "discovered", "inferred_date"
     if is_backfill and published < archive_cutoff(discovered, policy.backfill_months):
         return "gated_archive", "before_backfill_window"
     if published_after and published <= published_after:
         return "gated_archive", "published_after"
-    # 超过简报 48 小时窗口但属于一手/生态/开发者更新且在历史追踪窗口内的非回填资料，进入历史追踪轨（建索引、入厂商时间线，不冒充今日突发）。
     if discovered - published > timedelta(hours=policy.freshness_hours):
-        durable = not is_backfill and (tier in {"T1", "T1.5"} or category in policy.durable_categories)
-        if durable and discovered - published <= timedelta(days=policy.history_window_days):
+        if discovered - published <= timedelta(days=policy.history_window_days):
             return "discovered", "history_track"
         return "gated_archive", "expired"
-    if is_backfill:
-        return "gated_archive", "initial_backfill"
     return "discovered", ""
 
 
@@ -155,6 +149,8 @@ def observe(connection, source, entries, checked, policy):
             else:
                 state, reason = gate_date(entry.published_at, checked, checked, parse_date(source["published_after"]), first, policy,
                                           tier=owner["tier"], category=owner["category"])
+                if reason == "inferred_date" and not published:
+                    published = timestamp
             track_mode = "history" if reason == "history_track" else "briefing"
             item_id = connection.execute(
                 "INSERT INTO feed_items(source_id,canonical_url,original_url,title,summary,published_at,discovered_at,is_backfill,state,gate_reason,tier,category,publisher_key,owner_entity_id,document_id,version_id,updated_at,track_mode) "

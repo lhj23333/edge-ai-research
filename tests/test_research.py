@@ -12,9 +12,8 @@ from researcher.config import COST_PROFILES, Profile, ResearchSettings, save_pro
 from researcher.ingest.collectors import FeedConfig, save_source
 from researcher.knowledge import public_url
 from researcher.providers import BudgetExceeded, Gateway, ResearchError, Source
-from researcher.research_engine import ResearchRun, perform, route_review
-from researcher.research_models import Draft, Finding, FindingReview, Gap, Point, PointReview, Review, UpdateReview
-from researcher.research_review import partial_review
+from researcher.research_engine import ResearchRun, perform
+from researcher.research_models import Draft, Finding, Gap, Point
 from researcher.scheduler import release_expired, schedule_directed_research, tick
 from researcher.worker import claim_task, loop, run_task
 
@@ -114,15 +113,12 @@ def hailo_review_state(chunk):
     reason = "产品资料直接说明了该形态。"
     draft = Draft(findings=[Finding(ref="hailo", statement=statement, label="厂商宣称", chunk_ids=[chunk["chunk_id"]])],
                   points=[Point(category="来源陈述", text=statement, finding_refs=["hailo"])], complete=True, completion_notes=reason)
-    review = Review(findings=[FindingReview(ref="hailo", verdict="supported", reason=reason)],
-                    points=[PointReview(index=0, verdict="supported", reason=reason)], completion_satisfied=True)
-    return {"draft": draft.model_dump(), "review": review.model_dump(), "chunks": [chunk], "finish": {}, "errors": [], "round": 1}
+    return {"draft": draft.model_dump(), "chunks": [chunk], "finish": {}, "errors": [], "round": 1}
 
 
 def commit_partial_research(run, recalled, reason):
     draft = Draft(complete=False, completion_notes=reason)
-    reviewed = partial_review(draft, reason)
-    return asyncio.run(run.commit({**recalled, "draft": draft.model_dump(), "review": reviewed.model_dump()}))["outcome"]
+    return asyncio.run(run.commit({**recalled, "draft": draft.model_dump()}))["outcome"]
 
 
 def assert_research_restarts_at_planning(task, expected_reason="cost_safety_limit"):
@@ -140,28 +136,23 @@ def assert_research_restarts_at_planning(task, expected_reason="cost_safety_limi
     return result
 
 
-def test_redline_keeps_latest_draft_and_unverified_claims_stay_out_of_knowledge():
+def test_redline_keeps_latest_draft_without_model_calls():
     cost_profile_for_research(limit=0.000001)
     source, _, _, chunk = archived_hailo()
     task_id = research.enqueue("interactive", {"main_question": "核查 Hailo-10H 的部署形态"})
     task = claim_task(True)
     assert task["id"] == task_id
     run = ResearchRun(task)
-    draft = Draft(findings=[Finding(ref="hailo", statement=source.content, label="厂商宣称", chunk_ids=[chunk["chunk_id"]])],
-                  points=[Point(category="来源陈述", text=source.content, finding_refs=["hailo"])],
-                  complete=False, completion_notes="已有产品说明，仍需核验部署条件。")
-    state = {"draft": draft.model_dump(), "chunks": [chunk], "errors": [], "finish": {}, "round": 1}
-    state.update(asyncio.run(run.review(state)))
-    assert route_review(state) == "commit"
+    state = {"chunks": [chunk], "errors": [], "finish": {}, "round": 1}
+    state.update(asyncio.run(run.synthesize(state)))
     result = asyncio.run(run.commit(state))["outcome"]
     assert result["degraded_reason"] == "cost_safety_limit"
-    assert result["draft"] == draft.model_dump() and source.content in result["answer"]
+    assert source.content in result["answer"]
     assert db.one("SELECT status FROM tasks WHERE id=?", (task_id,))["status"] == "partial"
-    assert not db.query("SELECT id FROM knowledge_items")
     assert not db.query("SELECT id FROM model_call_ledger")
 
 
-def test_research_keeps_evidence_labels_and_limits_knowledge_updates_to_facts(client, topic, targeted_hailo):
+def test_research_keeps_evidence_labels_and_publishes_directly(client, topic, targeted_hailo):
     cost_profile_for_research()
     source, _, _, chunk, existing_claim, enqueue = targeted_hailo
     enqueue("event")
@@ -169,7 +160,7 @@ def test_research_keeps_evidence_labels_and_limits_knowledge_updates_to_facts(cl
     chunk_id = chunk["chunk_id"]
     analysis = "标准 M.2 外形可能影响端侧设备的部署选型。"
     pending = "现有产品资料尚未明确持续运行的散热条件。"
-    reason = "已对照产品资料检查原文、推断及未披露的条件。"
+    reason = "已对照产品资料整理原文、推断及未披露的条件。"
     product = {"kind": "产品", "name": "Hailo-10H"}
     draft = Draft.model_validate({
         "findings": [
@@ -181,73 +172,17 @@ def test_research_keeps_evidence_labels_and_limits_knowledge_updates_to_facts(cl
             Point(category="来源陈述", text=source.content, finding_refs=["fact"]),
             Point(category="分析判断", text=analysis, finding_refs=["analysis"]),
             Point(category="适用边界", text=pending, finding_refs=["pending"]),
-            Point(category="分析判断", text=f"{source.content} {analysis}", finding_refs=["fact", "analysis"]),
         ],
-        "events": [{"identity_key": "hailo-cooling-test", "event_type": "产品发布", "title": "Hailo-10H 散热条件公开",
-                    "what_happened": pending, "why_important": "持续运行时的散热条件影响设备部署。", "claim_refs": ["pending"], "entities": [product]}],
-        "judgments": [{"topic_id": topic["id"], "purpose": "部署决策", "conclusion": analysis, "status": "初步判断",
-                       "reason": reason, "supporting_refs": ["fact"], "opposing_refs": ["analysis"]}],
-        "fields": [{"entity": product, "field_name": "测试条件", "value": pending, "finding_ref": "pending"}],
-        "relations": [{"source": product, "target": {"kind": "应用场景", "name": "端侧部署"}, "relation_type": "面向场景",
-                       "explanation": analysis, "finding_ref": "analysis"}],
-        "proposals": [{"kind": "topic", "name": "端侧散热条件", "reason": pending, "finding_ref": "pending"}],
+        "fields": [{"entity": product, "field_name": "测试条件", "value": pending, "finding_ref": "fact"}],
         "complete": True, "completion_notes": reason,
     })
-    review = Review(findings=[FindingReview(ref=item.ref, verdict="supported", reason=reason) for item in draft.findings],
-                    points=[PointReview(index=index, verdict="supported", reason=reason) for index in range(len(draft.points))],
-                    updates=[UpdateReview(category=category, index=0, verdict="supported", reason=reason)
-                             for category in ("events", "judgments", "fields", "relations", "proposals")],
-                    completion_satisfied=True)
-    result = asyncio.run(run.commit({**hailo_review_state(chunk), "draft": draft.model_dump(), "review": review.model_dump()}))["outcome"]
+    result = asyncio.run(run.commit({**hailo_review_state(chunk), "draft": draft.model_dump()}))["outcome"]
 
     claims = db.query("SELECT c.id,c.label,c.statement FROM claims c JOIN claim_evidence e ON e.claim_id=c.id WHERE e.task_id=? AND e.verdict='supported'", (run.task["id"],))
     assert {claim["label"]: claim["statement"] for claim in claims} == {"公开披露": source.content, "分析判断": analysis, "待核实": pending}
-    for claim in claims:
-        evidence = client.get("/evidence", params={"label": claim["label"]})
-        assert claim["statement"] in evidence.text
-    assert [point["text"] for point in result["points"]] == [point.text for point in draft.points]
-    assert "（分析判断引用）" in result["answer"] and "（待核实引用）" in result["answer"]
+    assert result["complete"] is True
     assert db.query("SELECT body FROM knowledge_items") == [{"body": source.content}]
-    factual_claim = next(claim["id"] for claim in claims if claim["label"] == "公开披露")
-    assert db.query("SELECT claim_id FROM knowledge_evidence") == [{"claim_id": factual_claim}]
-    assert result["event_ids"] == [run.event_id]
-    assert db.query("SELECT claim_id FROM event_claims WHERE event_id=? ORDER BY claim_id", (run.event_id,)) == [
-        {"claim_id": existing_claim}, {"claim_id": factual_claim}]
-    assert not db.one("SELECT id FROM events WHERE identity_key='hailo-cooling-test'")
-    for table in ("judgments", "entity_fields", "relations", "watchlist_proposals"):
-        assert not db.query(f"SELECT id FROM {table}")
-    rejected = result["answer"].split("## 未采纳的知识更新", 1)[1]
-    for update in ("行业事件", "专题判断", "实体属性", "关系", "关注提议"):
-        assert any(update in line and "事实依据仅限公开披露或厂商宣称" in line for line in rejected.splitlines())
-    assert "analysis（分析判断）" in rejected and "pending（待核实）" in rejected
-
-
-def test_partial_finding_only_publishes_supporting_chunks():
-    cost_profile_for_research()
-    source, _, version, first = archived_hailo()
-    unrelated = "a standard M.2 form factor."
-    with db.transaction() as connection:
-        station.save_document_chunk(connection, version, 1, source.content.index(unrelated), None, source.title, unrelated)
-    other_id = db.one("SELECT id FROM document_chunks WHERE version_id=? AND position=1", (version,))["id"]
-    other = {**knowledge.chunk_row(other_id), "chunk_id": other_id}
-    research.enqueue("interactive", {"main_question": "核查产品支持的端侧应用与部署条件"})
-    run = ResearchRun(claim_task(True))
-    statement = "Hailo-10H supports edge generative AI applications."
-    reason = "端侧应用描述得到第一段原文支持，第二段仅说明外形。"
-    finding = Finding(ref="hailo", statement="Hailo-10H supports all edge generative AI applications.", label="厂商宣称",
-                      chunk_ids=[first["chunk_id"], other_id])
-    draft = Draft(findings=[finding], points=[Point(category="来源陈述", text=finding.statement, finding_refs=[finding.ref])],
-                  complete=False, completion_notes=reason)
-    review = Review(findings=[FindingReview(ref=finding.ref, verdict="partial", reason=reason,
-                                           supported_statement=statement, supported_chunk_ids=[first["chunk_id"]])],
-                    points=[PointReview(index=0, verdict="partial", reason=reason)], completion_satisfied=False)
-    result = asyncio.run(run.commit({**hailo_review_state(first), "chunks": [first, other],
-                                    "draft": draft.model_dump(), "review": review.model_dump()}))["outcome"]
-    assert db.query("SELECT c.statement,e.chunk_id,e.verdict FROM claims c JOIN claim_evidence e ON e.claim_id=c.id") == [
-        {"statement": statement, "chunk_id": first["chunk_id"], "verdict": "supported"}]
-    assert result["points"][0]["text"] == statement
-    assert result["chunk_ids"] == [first["chunk_id"]]
-    assert f"#chunk-{first['chunk_id']}" in result["answer"] and f"#chunk-{other_id}" not in result["answer"]
+    assert db.one("SELECT value FROM entity_fields WHERE field_name='测试条件'")["value"] == pending
 
 
 def test_redline_before_planning_finishes_the_graph_without_model_calls():
@@ -260,26 +195,6 @@ def test_redline_before_planning_finishes_the_graph_without_model_calls():
     assert not db.query("SELECT id FROM model_call_ledger")
 
 
-@pytest.mark.parametrize("name", ["eco", "balanced", "deep"])
-def test_review_round_limit_commits_the_current_draft(name):
-    cost_profile_for_research(name)
-    task_id = research.enqueue("interactive", {"main_question": "核查 Hailo-10H 的部署形态"})
-    run = ResearchRun(claim_task(True))
-    assert run.task["id"] == task_id
-    source, _, _, chunk = archived_hailo()
-    draft = Draft(findings=[Finding(ref="hailo", statement=source.content, label="厂商宣称", chunk_ids=[chunk["chunk_id"]])],
-                  complete=False, completion_notes="已有产品说明，仍需核验部署条件。")
-    state = {"draft": draft.model_dump(), "review_round": COST_PROFILES[name].review_rounds - 1,
-             "chunks": [chunk], "finish": {}, "errors": [], "round": 1}
-    reviewed = partial_review(draft, "需要更多公开部署资料").model_dump()
-    state.update(run.review_outcome(state, {"review": reviewed}))
-    assert route_review(state) == "commit"
-    result = asyncio.run(run.commit(state))["outcome"]
-    assert result["degraded_reason"] == "review_round_limit"
-    assert result["draft"] == draft.model_dump()
-    assert result["review_rounds"] == COST_PROFILES[name].review_rounds
-
-
 @pytest.mark.parametrize("target_kind", ["topic", "event"])
 def test_unchanged_evidence_reuses_research_and_new_source_version_invalidates_it(targeted_hailo, target_kind):
     cost_profile_for_research()
@@ -289,9 +204,8 @@ def test_unchanged_evidence_reuses_research_and_new_source_version_invalidates_i
     run = ResearchRun(claim_task(not automatic))
     assert run.unchanged_evidence() is None
     hash_before = run.evidence_hash
-    draft = Draft(complete=False, completion_notes="当前只保存已归档的资料")
-    state = {"draft": draft.model_dump(), "review": partial_review(draft, "当前只保存已归档的资料").model_dump(),
-             "chunks": [chunk], "finish": {}, "errors": [], "round": 0}
+    draft = Draft(answer="已整理归档资料。", complete=True, completion_notes="当前只保存已归档的资料")
+    state = {"draft": draft.model_dump(), "chunks": [chunk], "finish": {}, "errors": [], "round": 0}
     assert asyncio.run(run.commit(state))["outcome"]["evidence_hash"] == hash_before
 
     if automatic:
@@ -507,11 +421,11 @@ def test_existing_evidence_cache_rechecks_invalidated_knowledge_on_read_and_writ
 
 
 @pytest.mark.parametrize("change", ["preset", "model_slot"])
-def test_degraded_evidence_cache_uses_effective_policy_and_model_routes(targeted_hailo, change):
+def test_evidence_cache_uses_effective_policy_and_model_routes(targeted_hailo, change):
     _, _, _, chunk, _, enqueue = targeted_hailo
     cost_profile_for_research("eco")
     config = settings()
-    for step in ("deep_plan", "deep_review", "deep_write"):
+    for step in ("deep_plan", "deep_write"):
         _, effort, tokens = COST_PROFILES["eco"].slots[step]
         config["model_routes"][step] = {"profile_id": "glm", "reasoning_effort": effort, "output_tokens": tokens}
     write_json("config.json", config)
@@ -519,11 +433,8 @@ def test_degraded_evidence_cache_uses_effective_policy_and_model_routes(targeted
     original = ResearchRun(claim_task(True))
     assert original.unchanged_evidence() is None
     state = hailo_review_state(chunk)
-    draft = Draft.model_validate(state["draft"])
-    reviewed = partial_review(draft, "需要核实不同部署形态的适用条件。")
-    outcome = original.review_outcome(state, {"review": reviewed.model_dump()})
-    result = asyncio.run(original.commit({**state, **outcome}))["outcome"]
-    assert result["degraded_reason"] == "review_round_limit" and result["review_rounds"] == 1
+    result = asyncio.run(original.commit(state))["outcome"]
+    assert result["complete"] is True
     assert db.one("SELECT task_id FROM research_evidence_versions") == {"task_id": original_id}
 
     same = enqueue("topic")
@@ -549,8 +460,6 @@ def test_degraded_evidence_cache_uses_effective_policy_and_model_routes(targeted
     if change == "preset":
         assert rerun.routes_fingerprint == original.routes_fingerprint
         assert rerun.remaining_pages() == COST_PROFILES["deep"].web_pages
-        updated = rerun.review_outcome(state, {"review": reviewed.model_dump()})
-        assert updated["review_round"] == 1 and route_review(updated) == "synthesize"
         assert_research_restarts_at_planning(next_task)
     else:
         assert rerun.cost_profile == "eco" and rerun.routes_fingerprint != original.routes_fingerprint

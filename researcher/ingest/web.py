@@ -23,7 +23,7 @@ from .gate import BODY_GATE_LABELS, fetch_error, preview
 
 STATES = {"pending_date": "等待可靠日期", "gated_archive": "闸门归档", "discovered": "等待评估", "prefiltered_out": "预筛淘汰",
           "scored_out": "得分不足", "selected": "等待聚簇", "clustered": "已归入事件", "duplicate": "重复链接"}
-REASONS = {"missing_date": "缺少可靠发布日期", "future_date": "发布日期晚于检查时间", "published_after": "早于或等于监控起点",
+REASONS = {"missing_date": "缺少可靠发布日期", "inferred_date": "未提供发布日期，按发现时间收录", "future_date": "发布日期晚于检查时间", "published_after": "早于或等于监控起点",
            "expired": "首次发现时已超过时效窗口", "history_track": "历史追踪轨（入厂商与版本档案，不冒充今日突发）",
            "initial_backfill": "首次导入存量", "before_backfill_window": "超出首次导入范围",
            "known_url": "已发现此链接", "same_document": "转向已保存的同一文档", "historical_document": "已归档的历史文档", **BODY_GATE_LABELS}

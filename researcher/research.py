@@ -39,20 +39,20 @@ def serialized_routes(routes):
 
 def verified_routes(config=None):
     config = config if config is not None else settings()
-    plan, review, write = research_routes(config)
-    for route in (plan, review, write):
+    plan, write = research_routes(config)
+    for route in (plan, write):
         if not route.profile.chat_verified:
             raise ValueError("请先完成深度研究步骤所绑定模型的连接测试")
-        if route.step != "deep_write" and route.profile.provider not in TOOL_PROVIDERS:
+        if route.step == "deep_plan" and route.profile.provider not in TOOL_PROVIDERS:
             raise ValueError("深度研究步骤需要支持原生工具调用的服务商")
-    return plan, review, write
+    return plan, write
 
 
 def enqueue(kind, job=None, schedule_key=None, session_id=None, automatic=False, *, connection=None, brief_id=None):
     if kind not in TASK_KINDS:
         raise ValueError("研究任务类型无效")
     config = settings()
-    plan, review, write = verified_routes(config)
+    plan, write = verified_routes(config)
     signature = fingerprint(plan.profile)
     job = dict(job or {})
     scope = job.get("scope") or station.station_scope()
@@ -68,8 +68,8 @@ def enqueue(kind, job=None, schedule_key=None, session_id=None, automatic=False,
     if not goal:
         raise ValueError("请填写具体的研究目标")
     job.update(main_question=goal, prompt_version=PROMPT_VERSION, context_policy_version=CONTEXT_POLICY_VERSION,
-               cost_profile=config["cost_profile"], routes_fingerprint=routes_fingerprint((plan, review, write)),
-               routes=serialized_routes((plan, review, write)))
+               cost_profile=config["cost_profile"], routes_fingerprint=routes_fingerprint((plan, write)),
+               routes=serialized_routes((plan, write)))
     limit = task_request_limit(kind, automatic, config)
     profile = plan.profile
     with (db.transaction() if connection is None else nullcontext(connection)) as connection:
@@ -133,15 +133,15 @@ def retry(task_id):
     if db.one("SELECT task_id FROM topic_retry_quotas WHERE task_id=? AND (status='expired' OR auto_released_at<=?)", (task_id, db.now())):
         raise ValueError("本次定时研究已超时，请从专题页发起手动研究")
     config = settings()
-    plan, review, write = verified_routes(config)
+    plan, write = verified_routes(config)
     effective_limit = max(task["request_limit"] or 0, task_request_limit(task["kind"], bool(task["automatic"]), config))
     if db.one("SELECT count(*) AS n FROM usage WHERE task_id=? AND status NOT IN ('network_error','retry')", (task_id,))["n"] >= effective_limit:
         raise ValueError("本任务的请求额度已经用尽")
     job = station.decode(task["job_json"])
     job.update(
         cost_profile=config["cost_profile"],
-        routes_fingerprint=routes_fingerprint((plan, review, write)),
-        routes=serialized_routes((plan, review, write)),
+        routes_fingerprint=routes_fingerprint((plan, write)),
+        routes=serialized_routes((plan, write)),
     )
     with db.transaction() as connection:
         active = connection.execute("SELECT id FROM tasks WHERE status IN ('queued','running') AND (session_id=? OR topic_id=?) LIMIT 1", (task["session_id"], task["topic_id"])).fetchone()
@@ -196,14 +196,18 @@ def check_routes(task, config=None):
     job = station.decode(task["job_json"])
     config = config if config is not None else settings()
     if job.get("routes"):
-        routes = []
+        by_step = {}
         for row in job["routes"]:
+            step = row.get("step")
+            if step not in {"deep_plan", "deep_write"}:
+                continue
             try:
                 profile = get_profile(row["id"], config)
-                routes.append(EffectiveRoute(row["step"], profile, row["effort"], row["tokens"]))
+                by_step[step] = EffectiveRoute(step, profile, row["effort"], row["tokens"])
             except ValueError:
                 return verified_routes(config)
-        return tuple(routes)
+        if "deep_plan" in by_step and "deep_write" in by_step:
+            return by_step["deep_plan"], by_step["deep_write"]
     return verified_routes(config)
 
 
