@@ -9,25 +9,49 @@ from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, Field, HttpUrl, field_validator
+from pydantic import BaseModel, Field, HttpUrl, field_validator, model_validator
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = Path(os.environ.get("RESEARCHER_DATA_DIR", ROOT / "data")).resolve()
 
-PRESETS = {
-    "qwen": {"name": "通义千问", "base_url": "https://dashscope.aliyuncs.com/api/v1", "model": "qwen-plus", "search": "DashScope 联网与来源信息"},
-    "deepseek": {"name": "DeepSeek", "base_url": "https://api.deepseek.com/v1", "model": "", "search": "Search API + 对话"},
-    "zhipu": {"name": "智谱", "base_url": "https://open.bigmodel.cn/api/paas/v4", "model": "", "search": "Web Search API + 对话"},
-    "volcengine": {"name": "火山方舟", "base_url": "https://ark.cn-beijing.volces.com/api/v3", "model": "", "search": "Responses 联网工具"},
-    "moonshot": {"name": "Moonshot", "base_url": "https://api.moonshot.cn/v1", "model": "", "search": "Web Search Pro + 对话"},
-    "compatible": {"name": "OpenAI 兼容", "base_url": "", "model": "", "search": "仅基于已有资料讨论"},
+API_PRESETS = {
+    "qwen": {"name": "通义千问", "transport": "api", "base_url": "https://dashscope.aliyuncs.com/api/v1", "model": "qwen-plus", "search": "DashScope 联网与来源信息"},
+    "deepseek": {"name": "DeepSeek", "transport": "api", "base_url": "https://api.deepseek.com/v1", "model": "", "search": "Search API + 对话"},
+    "zhipu": {"name": "智谱", "transport": "api", "base_url": "https://open.bigmodel.cn/api/paas/v4", "model": "", "search": "Web Search API + 对话"},
+    "volcengine": {"name": "火山方舟", "transport": "api", "base_url": "https://ark.cn-beijing.volces.com/api/v3", "model": "", "search": "Responses 联网工具"},
+    "moonshot": {"name": "Moonshot", "transport": "api", "base_url": "https://api.moonshot.cn/v1", "model": "", "search": "Web Search Pro + 对话"},
+    "compatible": {"name": "OpenAI 兼容", "transport": "api", "base_url": "", "model": "", "search": "仅基于已有资料讨论"},
 }
 
-Effort = Literal["low", "high", "max", "disabled", "default"]
+CLI_PRESETS = {
+    "cli_codex": {"name": "Codex CLI", "transport": "cli", "command": "codex", "base_url": "", "model": "", "search": "Codex 原生联网搜索 + 对话与工具桥接"},
+    "cli_antigravity": {"name": "Antigravity CLI (agy)", "transport": "cli", "command": "agy", "base_url": "", "model": "", "search": "Antigravity 原生联网搜索 + 对话与工具桥接"},
+    "cli_codebuddy": {"name": "CodeBuddy CLI", "transport": "cli", "command": "codebuddy", "base_url": "", "model": "", "search": "CodeBuddy 原生联网搜索 + 对话与工具桥接"},
+}
+
+PRESETS = {**API_PRESETS, **CLI_PRESETS}
+
+
+def is_cli_provider(provider: str) -> bool:
+    return provider in CLI_PRESETS
+
+Effort = Literal["default", "disabled", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+EFFORT_LABELS = {
+    "default": "默认",
+    "disabled": "关闭思考",
+    "none": "None",
+    "minimal": "Minimal",
+    "low": "Low",
+    "medium": "Medium",
+    "high": "High",
+    "xhigh": "Extra high",
+    "max": "Max",
+    "ultra": "Ultra",
+}
 CostProfile = Literal["eco", "balanced", "deep"]
 ModelTier = Literal["economy", "primary", "reasoning"]
-MODEL_STEPS = ("prefilter", "score", "cluster", "deep_plan", "deep_write", "deep_review")
-STEP_LABELS = dict(zip(MODEL_STEPS, ("条目预筛", "条目评分", "摘要与聚簇", "深研规划", "深研撰写", "深研审阅"), strict=True))
+MODEL_STEPS = ("prefilter", "score", "cluster", "deep_plan", "deep_write")
+STEP_LABELS = dict(zip(MODEL_STEPS, ("条目预筛", "条目评分", "摘要与聚簇", "深研规划", "深研撰写"), strict=True))
 MODEL_TIERS = {"economy": "廉价模型", "primary": "主力模型", "reasoning": "推理模型"}
 
 
@@ -35,7 +59,6 @@ MODEL_TIERS = {"economy": "廉价模型", "primary": "主力模型", "reasoning"
 class CostPolicy:
     label: str
     web_pages: int
-    review_rounds: int
     event_candidates: int
     daily_topic_calls: int
     polish_briefing: bool
@@ -43,17 +66,17 @@ class CostPolicy:
 
 
 COST_PROFILES = {
-    "eco": CostPolicy("极省", 4, 1, 4, 8, False, dict(zip(MODEL_STEPS, (
-        ("economy", "disabled", 384), ("economy", "disabled", 512), ("economy", "disabled", 1536),
-        ("economy", "disabled", 2048), ("economy", "disabled", 4096), ("economy", "disabled", 4096),
+    "eco": CostPolicy("极省", 6, 4, 8, False, dict(zip(MODEL_STEPS, (
+        ("economy", "disabled", 512), ("economy", "disabled", 512), ("economy", "disabled", 1536),
+        ("economy", "disabled", 2048), ("economy", "disabled", 4096),
     ), strict=True))),
-    "balanced": CostPolicy("均衡", 10, 2, 8, 16, False, dict(zip(MODEL_STEPS, (
+    "balanced": CostPolicy("均衡", 12, 8, 16, False, dict(zip(MODEL_STEPS, (
         ("economy", "disabled", 512), ("economy", "disabled", 768), ("economy", "disabled", 1536),
-        ("primary", "low", 6144), ("primary", "disabled", 12288), ("primary", "low", 16384),
+        ("primary", "low", 6144), ("primary", "disabled", 12288),
     ), strict=True))),
-    "deep": CostPolicy("深度", 20, 3, 12, 24, True, dict(zip(MODEL_STEPS, (
+    "deep": CostPolicy("深度", 20, 12, 24, True, dict(zip(MODEL_STEPS, (
         ("economy", "disabled", 512), ("primary", "disabled", 1024), ("primary", "low", 2048),
-        ("reasoning", "high", 8192), ("primary", "low", 12288), ("reasoning", "high", 16384),
+        ("reasoning", "high", 8192), ("primary", "low", 16384),
     ), strict=True))),
 }
 
@@ -120,8 +143,10 @@ class Profile(BaseModel):
     id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,60}$")
     name: str = Field(min_length=1, max_length=80)
     provider: str
-    base_url: HttpUrl
-    model: str = Field(min_length=1, max_length=120)
+    transport: Literal["api", "cli"] = "api"
+    base_url: HttpUrl | None = None
+    model: str = Field(default="", max_length=120)
+    cli_path: str = Field(default="", max_length=500)
     tier: ModelTier = "primary"
     reasoning_effort: Effort = "low"
     input_price: float | None = Field(default=None, ge=0, allow_inf_nan=False)
@@ -142,9 +167,31 @@ class Profile(BaseModel):
     @field_validator("base_url")
     @classmethod
     def secure_url(cls, value):
+        if value is None:
+            return None
         if value.scheme != "https" or value.username or value.password or value.query or value.fragment:
             raise ValueError("API 地址必须为不含凭据、查询或片段的 HTTPS 地址")
         return value
+
+    @model_validator(mode="after")
+    def validate_transport_fields(self):
+        self.transport = "cli" if is_cli_provider(self.provider) else "api"
+        self.model = self.model.strip()
+        self.cli_path = self.cli_path.strip()
+        if self.transport == "api":
+            if self.base_url is None:
+                raise ValueError("API 服务商必须填写 HTTPS 基础地址")
+            if not self.model:
+                raise ValueError("API 服务商必须填写模型名称")
+            self.cli_path = ""
+        else:
+            self.base_url = None
+            if self.cli_path:
+                if "\n" in self.cli_path or "\r" in self.cli_path or "\x00" in self.cli_path:
+                    raise ValueError("CLI 可执行文件路径包含非法字符")
+                if not Path(self.cli_path).is_absolute():
+                    raise ValueError("CLI 可执行文件路径必须为绝对路径")
+        return self
 
 
 def prepare_data():
@@ -212,6 +259,18 @@ def get_profile(profile_id=None, config=None):
     raise ValueError("请在设置中添加并选择模型配置")
 
 
+def active_cli_profile(config=None):
+    config = config if config is not None else settings()
+    active_id = config.get("active_profile", "")
+    if not active_id:
+        return None
+    for item in config["profiles"]:
+        if item["id"] == active_id:
+            profile = Profile(**item)
+            return profile if profile.transport == "cli" else None
+    return None
+
+
 @dataclass(frozen=True)
 class EffectiveRoute:
     step: str
@@ -222,14 +281,21 @@ class EffectiveRoute:
 
 def resolve_route(step, *, config=None):
     config = config if config is not None else settings()
+    if step == "deep_review":
+        step = "deep_write"
     route = config["model_routes"][step]
     if route.get("enabled") is False:
         route = {}
     tier, effort, tokens = COST_PROFILES[config["cost_profile"]].slots[step]
+    # 激活单 CLI 配置时，全部槽位统一通过该 CLI 入口执行，不与 API 槽位混用。
+    cli_profile = active_cli_profile(config)
+    if cli_profile is not None:
+        cli_effort = route.get("reasoning_effort") or cli_profile.reasoning_effort or effort
+        return EffectiveRoute(step, cli_profile, cli_effort, route.get("output_tokens", tokens))
     selected = route.get("profile_id")
     if not selected:
-        verified = [item for item in config["profiles"] if item["chat_verified"]]
-        compatible = [item for item in verified if step not in {"deep_plan", "deep_review"} or item["provider"] != "volcengine"]
+        verified = [item for item in config["profiles"] if item["chat_verified"] and not is_cli_provider(item["provider"])]
+        compatible = [item for item in verified if step != "deep_plan" or item["provider"] != "volcengine"]
         if verified and not compatible:
             raise ValueError(f"{STEP_LABELS[step]}需要已通过连接测试且支持原生工具调用的模型")
         eligible = [item for item in compatible if item.get("tier", "primary") == tier] or compatible
@@ -244,21 +310,24 @@ def describe_routes(config):
         yield {"step": step, "values": config["model_routes"][step], "tier": MODEL_TIERS[tier], "effort": effort, "tokens": tokens}
 
 
-def secret(profile_id):
+def secret(profile_id, *, required=True):
     key = read_json("secrets.json", {}).get(profile_id, "")
-    if not key:
+    if not key and required:
         raise ValueError("该配置尚未保存 API 密钥")
     return key
 
 
 def fingerprint(profile):
-    values = [profile.provider, str(profile.base_url), profile.model, profile.reasoning_effort, secret(profile.id)]
+    if profile.transport == "cli":
+        values = [profile.provider, profile.transport, profile.cli_path, profile.model, profile.reasoning_effort]
+    else:
+        values = [profile.provider, str(profile.base_url), profile.model, profile.reasoning_effort, secret(profile.id)]
     return hashlib.sha256(json.dumps(values).encode()).hexdigest()
 
 
 def research_routes(config=None):
     config = config if config is not None else settings()
-    return tuple(resolve_route(step, config=config) for step in ("deep_plan", "deep_review", "deep_write"))
+    return tuple(resolve_route(step, config=config) for step in ("deep_plan", "deep_write"))
 
 
 def routes_fingerprint(routes):
@@ -266,14 +335,20 @@ def routes_fingerprint(routes):
     return hashlib.sha256(json.dumps(values).encode()).hexdigest()
 
 
-def save_profile(profile, api_key):
+def save_profile(profile, api_key=""):
     with config_lock():
         config = settings()
         keys = read_json("secrets.json", {})
         previous = next((item for item in config["profiles"] if item["id"] == profile.id), None)
-        if not api_key and profile.id not in keys:
-            raise ValueError("首次保存配置时需要填写 API 密钥")
-        changed = not previous or any(str(previous.get(field)) != str(getattr(profile, field)) for field in ("provider", "base_url", "model", "reasoning_effort"))
+        if profile.transport == "api":
+            if not api_key and profile.id not in keys:
+                raise ValueError("首次保存配置时需要填写 API 密钥")
+            watched = ("provider", "base_url", "model", "reasoning_effort")
+        else:
+            api_key = ""
+            keys.pop(profile.id, None)
+            watched = ("provider", "cli_path", "model", "reasoning_effort")
+        changed = not previous or any(str(previous.get(field)) != str(getattr(profile, field)) for field in watched)
         if not changed and not api_key:
             profile.chat_verified = previous.get("chat_verified")
             profile.search_verified = previous.get("search_verified")

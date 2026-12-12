@@ -159,8 +159,10 @@ def restore(source, replace=False):
 
 
 def install_services(port):
+    from .cli_providers import candidate_bin_dirs
     directory = Path.home() / ".config/systemd/user"
     directory.mkdir(parents=True, exist_ok=True)
+    service_path = os.pathsep.join(str(path) for path in candidate_bin_dirs())
     for name, command, description in (
         ("researcher-web", f"serve --port {port}", "Researcher Web 本机网站"),
         ("researcher-worker", "worker", "Researcher Web 后台研究服务"),
@@ -173,7 +175,9 @@ After=network-online.target
 Type=simple
 WorkingDirectory={ROOT}
 ExecStart={sys.executable} -m researcher.cli {command}
+Environment=PYTHONPATH={ROOT}
 Environment=RESEARCHER_DATA_DIR={DATA}
+Environment=PATH={service_path}
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
 UMask=0077

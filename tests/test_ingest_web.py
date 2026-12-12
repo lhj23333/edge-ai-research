@@ -136,7 +136,8 @@ def test_archived_items_support_release_score_and_audited_event_selection(client
     }
     task = claim_task(foreground=False)
     asyncio.run(jobs.perform(task))
-    assert db.one("SELECT stage FROM item_evaluations WHERE item_id=?", (release_item["id"],))["stage"] == "prefilter"
+    # T1 一手信源跳过预筛与重复评分，直接进入摘要写作（write）阶段
+    assert db.one("SELECT stage FROM item_evaluations WHERE item_id=?", (release_item["id"],))["stage"] == "write"
     release_view = client.get(f"/admin/funnel?item_id={release_item['id']}")
     assert "人工操作记录" in release_view.text and "补评官方产品公告" in release_view.text
 
@@ -279,9 +280,9 @@ def test_manual_score_over_threshold_requires_retry_to_restore_public_event(clie
         db.execute("UPDATE events SET title=?,product_version=? WHERE id=?", ("Hailo-10H 边缘生成式 AI 加速器", "Hailo-10H", event))
     event_fields = db.one("SELECT title,product_version FROM events WHERE id=?", (event,))
     assert public_path in html.fromstring(client.get("/updates").content).xpath("//a/@href")
-    assert selection().threshold(item["tier"], item["category"]) == 55
+    assert selection().threshold(item["tier"], item["category"]) == 35
     assert client.get("/").context["metrics"]["events"] == 1
-    for score in (10, 50, 85):
+    for score in (10, 32, 85):
         response = client.post(f"{action}/score", data={"csrf": csrf, "score": score, "reason": "重新核对归档资料"}, follow_redirects=False)
         assert response.status_code == 303
         assert db.one("SELECT state,manual_score,event_id FROM feed_items WHERE id=?", (item["id"],)) == {"state": "scored_out", "manual_score": score, "event_id": event}
@@ -292,7 +293,7 @@ def test_manual_score_over_threshold_requires_retry_to_restore_public_event(clie
         assert public_path not in html.fromstring(client.get("/updates").content).xpath("//a/@href")
         all_updates = html.fromstring(client.get("/updates?view=all").content)
         candidates = all_updates.xpath("//section[.//h2[normalize-space()='达到浏览门槛的其他资料']]//a/@href")
-        assert (candidate_path in candidates) == (score >= 40)
+        assert (candidate_path in candidates) == (score >= 30)
         detail = client.get(response.headers["location"])
         forms = html.fromstring(detail.content).xpath(f"//form[@action='{action}/retry']")
         assert bool(forms) == (score == 85)
@@ -597,7 +598,7 @@ def test_external_push_validates_session_and_deduplicates(client, csrf):
     headers = {"X-Researcher-CSRF": csrf}
     assert client.post(path, headers=headers, json=[entry]).json()["new"] == 1
     assert client.post(path, headers=headers, json=[{**entry, "url": url + "?utm_source=newsletter"}]).json()["new"] == 0
-    assert db.one("SELECT state FROM feed_items")["state"] == "pending_date"
+    assert db.one("SELECT state FROM feed_items")["state"] == "discovered"
     assert not db.query("SELECT id FROM usage")
 
 

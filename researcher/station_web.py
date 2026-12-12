@@ -17,7 +17,7 @@ from .ingest import briefing, jobs
 from .ingest.cluster import show_heat
 from .ingest.collectors import stamp
 from .providers import ResearchError, Source, usage_day_bounds
-from .research_review import FACT_LABELS
+from .research_models import FACT_LABELS
 from .scheduler import next_run, pause_topic_schedule
 from .service import usage_summary
 from .web_ids import OptionalRecordId, RecordId, parse_record_id

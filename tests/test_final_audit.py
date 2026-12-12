@@ -13,7 +13,7 @@ from researcher import continuity, db, knowledge, research, station
 from researcher.config import Profile, resolve_route, save_profile, settings, write_json
 from researcher.providers import BudgetExceeded, Gateway, ResearchError, Source, YieldResearch
 from researcher.research_engine import ResearchRun
-from researcher.research_models import Draft, Finding, FindingReview, JudgmentProposal, Point, PointReview, Review, UpdateReview, tool_definitions
+from researcher.research_models import Draft, Finding, JudgmentProposal, Point, tool_definitions
 from researcher.service import enqueue_test
 from researcher.worker import claim_task
 
@@ -308,6 +308,8 @@ def test_research_at_page_cap_reads_all_counted_search_results(local_gateway, se
         "Hailo-10H is offered in an M.2 form factor. The host must provide a compatible slot.",
         "Hailo-10H executes AI inference at the edge. The host application integrates with Hailo software.",
         "Hailo-10H supports large language model inference. Deployment should follow the model and platform documentation.",
+        "Hailo-10H supports INT4 and INT8 quantization. Thermal limits depend on the host enclosure.",
+        "Hailo-10H integrates with HailoRT runtime. Model Zoo provides precompiled binaries.",
         "Hailo-10H has an additional product document. The search did not select this resource.",
     )
     files = [tmp_path / f"hailo-{index}.txt" for index in range(len(excerpts))]
@@ -316,9 +318,9 @@ def test_research_at_page_cap_reads_all_counted_search_results(local_gateway, se
     urls = [f"{served_folder}/{path.name}" for path in files]
 
     def search_archive(request):
-        assert request["count"] == 4
+        assert request["count"] == 6
         return 200, {"results": [{"title": path.stem, "url": url, "summary": path.read_text().split(". ")[0]}
-                                 for path, url in zip(files[:4], urls[:4], strict=True)]}
+                                 for path, url in zip(files[:6], urls[:6], strict=True)]}
 
     endpoints["/tools/search"] = search_archive
     task_id = research.enqueue("interactive", {"main_question": "核对 Hailo-10H 模块的部署条件"})
@@ -330,7 +332,7 @@ def test_research_at_page_cap_reads_all_counted_search_results(local_gateway, se
     async def exercise():
         state = {"visited": [], "messages": [], "round": 1, "no_progress": 0, "errors": []}
         searched = await run.execute_tool(tool("search_web", "find", query="Hailo-10H"), state)
-        assert [item["url"] for item in searched["documents"]] == urls[:4]
+        assert [item["url"] for item in searched["documents"]] == urls[:6]
         assert {item["extent"] for item in searched["documents"]} == {"搜索摘要"}
         assert run.remaining_pages() == 0
         assert not run.tool_allowed("search_web") and run.tool_allowed("read_source")
@@ -342,10 +344,10 @@ def test_research_at_page_cap_reads_all_counted_search_results(local_gateway, se
         plan_tools = {item["function"]["name"]: item["function"]["description"] for item in planned["tools"]}
         assert "search_web" not in plan_tools and "reserved_web_urls" in plan_tools["read_source"]
         progress = station.decode(planned["messages"][-1]["content"])
-        assert progress["remaining_web_pages"] == 0 and progress["reserved_web_urls"] == urls[:4]
+        assert progress["remaining_web_pages"] == 0 and progress["reserved_web_urls"] == urls[:6]
 
         async with httpx.AsyncClient(trust_env=False) as client:
-            for index, url in enumerate(urls[:4]):
+            for index, url in enumerate(urls[:6]):
                 # 用本地 HTTP 的真实归档填充读取缓存，保留运行时对私有地址的限制。
                 async def archive(_):
                     resource = await knowledge.get_resource(client, url, allowed_hosts=("127.0.0.1",))
@@ -357,13 +359,13 @@ def test_research_at_page_cap_reads_all_counted_search_results(local_gateway, se
                 fetched = await run.execute_tool(tool("read_source", f"read-{index}", url=url), state)
                 assert "原文" in fetched["extent"] and excerpts[index] in fetched["chunks"][0]["content"]
 
-        rejected = await run.execute_tool(tool("read_source", "new", url=urls[4]), state)
+        rejected = await run.execute_tool(tool("read_source", "new", url=urls[6]), state)
         assert "只能读取本次已计数的 URL" in rejected["error"]
-        assert not continuity.document_for_url(urls[4]) and run.remaining_pages() == 0
+        assert not continuity.document_for_url(urls[6]) and run.remaining_pages() == 0
 
     asyncio.run(exercise())
     assert received == ["/tools/search"]
-    assert len(db.query("SELECT id FROM research_operations WHERE task_id=? AND kind='web_page'", (task_id,))) == 4
+    assert len(db.query("SELECT id FROM research_operations WHERE task_id=? AND kind='web_page'", (task_id,))) == 6
 
 
 def test_private_note_turn_saves_only_task_and_session_result(client, csrf, topic):
@@ -391,15 +393,11 @@ def test_private_note_turn_saves_only_task_and_session_result(client, csrf, topi
     judgments = [JudgmentProposal(topic_id=topic["id"], purpose="部署决策", conclusion=HAILO_EXCERPT, status="初步判断",
                                    reason="产品资料明确说明适用的应用类型", supporting_refs=["hailo"])]
     reason = "厂商产品资料直接说明了这一用途"
-    draft = Draft(findings=findings, points=points, judgments=judgments, complete=True, completion_notes=reason)
-    review = Review(findings=[FindingReview(ref="hailo", verdict="supported", reason=reason)],
-                    points=[PointReview(index=0, verdict="supported", reason=reason)],
-                    updates=[UpdateReview(index=0, category="judgments", verdict="supported", reason=reason)],
-                    completion_satisfied=True, completion_notes=note_body)
+    draft = Draft(findings=findings, points=points, judgments=judgments, complete=True, completion_notes=note_body)
     public_tables = ("documents", "document_versions", "source_snapshots", "document_chunks", "document_task_links", "ingestion_queue",
                      "claims", "claim_evidence", "evidence_processing", "knowledge_items", "knowledge_changes", "judgments", "judgment_versions", "judgment_evidence")
     before = {table: db.query(f"SELECT * FROM {table}") for table in public_tables}
-    state = {"chunks": [{**chunk, "chunk_id": chunk_id}], "draft": draft.model_dump(), "review": review.model_dump(), "errors": [], "finish": {}, "round": 1}
+    state = {"chunks": [{**chunk, "chunk_id": chunk_id}], "draft": draft.model_dump(), "errors": [], "finish": {}, "round": 1}
     result = asyncio.run(run.commit(state))["outcome"]
     assert note_body in result["answer"] and f"#chunk-{chunk_id}" in result["answer"]
     assert result["complete"] and not result["knowledge_ids"] and not result["revision_ids"]
@@ -415,7 +413,7 @@ def test_private_note_turn_saves_only_task_and_session_result(client, csrf, topi
     context = public_run.base_context()
     assert context["selected_personal_notes"] == [] and context["conversation"] == []
     assert note_body not in station.encode(context)
-    state["review"] = review.model_copy(update={"completion_notes": reason}).model_dump()
+    state["draft"] = draft.model_copy(update={"completion_notes": reason}).model_dump()
     public = asyncio.run(public_run.commit(state))["outcome"]
     assert public["knowledge_ids"] and public["revision_ids"]
     assert db.one("SELECT task_id FROM claim_evidence WHERE task_id=?", (second["id"],))

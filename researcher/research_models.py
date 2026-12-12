@@ -5,68 +5,70 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from .continuity import digest
 from .industry import prompt
 
+FACT_LABELS = {"公开披露", "厂商宣称"}
+
 RULES = prompt("deep_rules")
 PLANNING = RULES + "\n" + prompt("deep_plan")
 SYNTHESIS = RULES + "\n" + prompt("deep_write")
-REVIEW = RULES + "\n" + prompt("deep_review")
-PROMPT_VERSION = "research-" + digest([PLANNING, SYNTHESIS, REVIEW])[:16]
+PROMPT_VERSION = "research-" + digest([PLANNING, SYNTHESIS])[:16]
 
 
 class StrictModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    # 忽略模型偶发附带的额外说明字段，避免无害字段触发整单校验失败。
+    model_config = ConfigDict(extra="ignore")
 
 
 class ExtractEntity(StrictModel):
-    kind: Literal["厂商", "产品", "应用场景", "技术路线", "软件生态"]
-    name: str = Field(min_length=2, max_length=120)
+    kind: Literal["厂商", "产品", "应用场景", "技术路线", "软件生态"] = "产品"
+    name: str = Field(min_length=1, max_length=120)
 
 
 class ExtractEvent(StrictModel):
-    identity_key: str = Field(min_length=8, max_length=240)
+    identity_key: str = Field(min_length=2, max_length=240)
     existing_event_id: int | None = Field(default=None, ge=1)
     version: str = Field(default="", max_length=80, description="资料明确提到的产品或软件版本")
     event_type: str = Field(min_length=1, max_length=80)
     tags: list[str] = Field(default_factory=list, max_length=3, description="附加事件分类标签，如同时属于产品发布与合作伙伴")
-    title: str = Field(min_length=8, max_length=180)
-    what_happened: str = Field(min_length=12, max_length=700)
-    why_important: str = Field(min_length=12, max_length=700)
+    title: str = Field(min_length=2, max_length=180)
+    what_happened: str = Field(min_length=2, max_length=700)
+    why_important: str = Field(default="", max_length=700)
     competitive_impact: str = Field(max_length=700, default="")
     occurred_at: str | None = None
-    importance: int = Field(ge=1, le=5, default=1)
+    importance: int = Field(ge=1, le=5, default=2)
     background: bool = False
-    claim_refs: list[str] = Field(min_length=1, max_length=5)
-    entities: list[ExtractEntity] = Field(min_length=1, max_length=5)
+    claim_refs: list[str] = Field(default_factory=list, max_length=8)
+    entities: list[ExtractEntity] = Field(default_factory=list, max_length=8)
     topic_ids: list[int] = Field(max_length=5, default_factory=list)
 
     @field_validator("claim_refs", mode="before")
     @classmethod
     def reference_texts(cls, value):
-        return [str(item) for item in value] if isinstance(value, list) else value
+        return [str(item) for item in value] if isinstance(value, list) else []
 
 
 class Finding(StrictModel):
     ref: str = Field(min_length=1, max_length=30)
-    statement: str = Field(min_length=8, max_length=800)
-    label: Literal["公开披露", "厂商宣称", "分析判断", "待核实"]
-    chunk_ids: list[int] = Field(min_length=1, max_length=6)
-    conditions: dict[str, str] = Field(default_factory=dict, description="影响事实适用范围的产品、版本、测试和部署条件；不包含来源名称或资料发布日期")
+    statement: str = Field(min_length=2, max_length=1000)
+    label: Literal["公开披露", "厂商宣称", "分析判断", "待核实"] = "公开披露"
+    chunk_ids: list[int] = Field(min_length=1, max_length=8)
+    conditions: dict[str, str] = Field(default_factory=dict, description="影响事实适用范围的产品、版本、测试和部署条件")
     kind: Literal["事实", "术语", "部署条件", "软件条件", "商业进展"] = "事实"
 
 
 class Point(StrictModel):
-    category: Literal["来源陈述", "分析判断", "适用边界"]
-    text: str = Field(min_length=8, max_length=1000)
-    finding_refs: list[str] = Field(min_length=1, max_length=8)
+    category: Literal["来源陈述", "分析判断", "适用边界"] = "来源陈述"
+    text: str = Field(min_length=2, max_length=1500)
+    finding_refs: list[str] = Field(default_factory=list, max_length=10)
 
 
 class JudgmentProposal(StrictModel):
     topic_id: int
-    purpose: Literal["行业竞争", "部署决策"]
-    conclusion: str = Field(min_length=10, max_length=800)
-    status: Literal["初步判断", "得到加强", "需要修正", "存在争议", "待核实"]
+    purpose: Literal["行业竞争", "部署决策"] = "行业竞争"
+    conclusion: str = Field(min_length=2, max_length=800)
+    status: Literal["初步判断", "得到加强", "需要修正", "存在争议", "待核实"] = "初步判断"
     boundaries: str = Field(default="", max_length=800)
     unresolved: str = Field(default="", max_length=800)
-    reason: str = Field(min_length=8, max_length=600)
+    reason: str = Field(default="根据收集到的公开资料更新判断", max_length=600)
     supporting_refs: list[str] = Field(default_factory=list, max_length=12)
     opposing_refs: list[str] = Field(default_factory=list, max_length=12)
 
@@ -85,16 +87,16 @@ RELATION_TYPES = Literal[
 class FieldProposal(StrictModel):
     entity: ExtractEntity
     field_name: ENTITY_FIELD_NAMES
-    value: str = Field(min_length=2, max_length=800)
-    finding_ref: str
+    value: str = Field(min_length=1, max_length=800)
+    finding_ref: str = ""
 
 
 class RelationProposal(StrictModel):
     source: ExtractEntity
     target: ExtractEntity
     relation_type: RELATION_TYPES
-    explanation: str = Field(min_length=8, max_length=500)
-    finding_ref: str
+    explanation: str = Field(default="", max_length=500)
+    finding_ref: str = ""
 
 
 class SdkReleaseProposal(StrictModel):
@@ -107,36 +109,36 @@ class SdkReleaseProposal(StrictModel):
     quantization_support: str = Field(default="", max_length=300)
     model_coverage: str = Field(default="", max_length=500)
     performance_notes: str = Field(default="", max_length=500)
-    finding_ref: str
+    finding_ref: str = ""
 
 
 class AdoptionCaseProposal(StrictModel):
     vendor: ExtractEntity | None = None
     product: ExtractEntity | None = None
     topic_id: int | None = None
-    partner_name: str = Field(min_length=2, max_length=160)
+    partner_name: str = Field(min_length=1, max_length=160)
     partner_role: str = Field(default="", max_length=80)
-    scenario: str = Field(min_length=2, max_length=120)
-    stage: Literal["演示Demo", "开发套件", "模组板卡集成", "客户试点", "批量量产", "待核实"]
+    scenario: str = Field(min_length=1, max_length=120)
+    stage: Literal["演示Demo", "开发套件", "模组板卡集成", "客户试点", "批量量产", "待核实"] = "待核实"
     evaluation_criteria: str = Field(default="", max_length=600)
-    evidence_grade: Literal["一手官方", "合作方确认", "独立实测", "媒体转述", "待核实"]
-    summary: str = Field(min_length=8, max_length=700)
-    finding_ref: str
+    evidence_grade: Literal["一手官方", "合作方确认", "独立实测", "媒体转述", "待核实"] = "待核实"
+    summary: str = Field(min_length=2, max_length=700)
+    finding_ref: str = ""
 
 
 class WatchProposal(StrictModel):
     kind: Literal["company", "topic"]
-    name: str = Field(min_length=2, max_length=120)
-    reason: str = Field(min_length=8, max_length=500)
+    name: str = Field(min_length=1, max_length=120)
+    reason: str = Field(min_length=2, max_length=500)
     question: str = Field(default="", max_length=500)
-    finding_ref: str
+    finding_ref: str = ""
 
 
 class Gap(StrictModel):
-    question: str = Field(min_length=8, max_length=500)
-    reason: str = Field(min_length=8, max_length=600)
-    completion: str = Field(min_length=8, max_length=600)
-    priority: int = Field(ge=1, le=5)
+    question: str = Field(min_length=2, max_length=500)
+    reason: str = Field(default="", max_length=600)
+    completion: str = Field(default="", max_length=600)
+    priority: int = Field(ge=1, le=5, default=3)
     target_kind: Literal["domain", "topic", "entity"] = "domain"
     target_id: int | None = None
     finding_refs: list[str] = Field(default_factory=list, max_length=8)
@@ -144,6 +146,7 @@ class Gap(StrictModel):
 
 
 class Draft(StrictModel):
+    answer: str = Field(default="", max_length=16000)
     findings: list[Finding] = Field(default_factory=list, max_length=40)
     points: list[Point] = Field(default_factory=list, max_length=12)
     events: list[ExtractEvent] = Field(default_factory=list, max_length=12)
@@ -155,14 +158,19 @@ class Draft(StrictModel):
     proposals: list[WatchProposal] = Field(default_factory=list, max_length=9)
     gaps: list[Gap] = Field(default_factory=list, max_length=8)
     uncertainties: list[str] = Field(default_factory=list, max_length=20)
-    completion_notes: str = Field(min_length=8, max_length=1000)
-    complete: bool
+    completion_notes: str = Field(default="已基于收集到的资料完成整理。", max_length=1000)
+    complete: bool = True
 
     @model_validator(mode="after")
     def one_judgment_per_purpose(self):
-        keys = {(item.topic_id, item.purpose) for item in self.judgments}
-        if len(keys) != len(self.judgments):
-            raise ValueError("同一专题每种用途只提交一项综合判断")
+        deduped = []
+        seen = set()
+        for item in self.judgments:
+            key = (item.topic_id, item.purpose)
+            if key not in seen:
+                seen.add(key)
+                deduped.append(item)
+        self.judgments = deduped
         return self
 
 
@@ -170,64 +178,13 @@ class DraftSubmission(StrictModel):
     draft: Draft
 
 
-class FindingReview(StrictModel):
-    ref: str
-    verdict: Literal["supported", "partial", "contradicted", "insufficient"]
-    reason: str = Field(min_length=5, max_length=600)
-    existing_knowledge_id: int | None = None
-    change_type: Literal["new", "existing", "updated", "conflict"] = "new"
-    dedup_reason: str = Field(default="", max_length=600)
-    revalidated: bool = False
-    in_scope: bool = True
-    supported_statement: str = Field(default="", max_length=800)
-    supported_chunk_ids: list[int] = Field(default_factory=list, max_length=6)
-
-
-class PointReview(StrictModel):
-    index: int = Field(ge=0)
-    verdict: Literal["supported", "partial", "contradicted", "insufficient"]
-    reason: str = Field(min_length=5, max_length=600)
-    existing_knowledge_id: int | None = None
-
-
-class UpdateReview(StrictModel):
-    category: Literal["events", "judgments", "fields", "relations", "sdk_releases", "adoption_cases", "proposals", "gaps"]
-    index: int = Field(ge=0)
-    verdict: Literal["supported", "partial", "contradicted", "insufficient"]
-    reason: str = Field(min_length=5, max_length=600)
-    has_change: bool = True
-
-
-class Review(StrictModel):
-    findings: list[FindingReview]
-    points: list[PointReview]
-    updates: list[UpdateReview] = Field(default_factory=list)
-    rejected_updates: list[str] = Field(default_factory=list)
-    uncertainties: list[str] = Field(default_factory=list, max_length=20)
-    completion_satisfied: bool
-    completion_notes: str = Field(default="", max_length=1000)
-    deferred_refs: list[str] = Field(default_factory=list)
-
-
-class EvidenceReview(StrictModel):
-    findings: list[FindingReview]
-    points: list[PointReview]
-    updates: list[UpdateReview]
-
-
-class CompletionReview(StrictModel):
-    complete: bool
-    notes: str = Field(min_length=8, max_length=1000)
-    uncertainties: list[str] = Field(default_factory=list, max_length=20)
-
-
 class KnowledgeQuery(StrictModel):
-    query: str = Field(min_length=2, max_length=1000)
+    query: str = Field(min_length=1, max_length=1000)
     include_history: bool = False
 
 
 class WebQuery(StrictModel):
-    query: str = Field(min_length=2, max_length=128)
+    query: str = Field(min_length=1, max_length=128)
     reuse_query_key: str | None = None
 
 
@@ -244,8 +201,8 @@ class InspectTopic(StrictModel):
 
 
 class Finish(StrictModel):
-    reason: str = Field(min_length=5, max_length=600)
-    complete: bool
+    reason: str = Field(min_length=1, max_length=600)
+    complete: bool = True
     needs_input: str = Field(default="", max_length=1000)
 
 

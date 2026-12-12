@@ -18,15 +18,15 @@ RASPBERRY_PUBLISHED = datetime.fromisoformat("2026-11-23T10:26:34+00:00")
 def test_publication_boundaries():
     policy = selection()
     published = RASPBERRY_PUBLISHED
-    limit = published + timedelta(hours=48)
+    limit = published + timedelta(hours=policy.freshness_hours)
     assert gate_date(published, limit, limit, None, False, policy) == ("discovered", "")
-    assert gate_date(published, limit + timedelta(seconds=1), limit, None, False, policy) == ("gated_archive", "expired")
+    assert gate_date(published, limit + timedelta(seconds=1), limit, None, False, policy) == ("discovered", "history_track")
+    assert gate_date(published, published + timedelta(days=policy.history_window_days + 1), published + timedelta(days=policy.history_window_days + 1), None, False, policy) == ("gated_archive", "expired")
     assert gate_date(published, limit, limit, published, False, policy) == ("gated_archive", "published_after")
-    assert gate_date(published, limit, limit, published - timedelta(seconds=1), True, policy) == ("gated_archive", "initial_backfill")
-    assert gate_date(None, limit, limit, None, False, policy) == ("pending_date", "missing_date")
-    assert gate_date(published, published - timedelta(seconds=1), published - timedelta(seconds=1), None, False, policy) == ("pending_date", "future_date")
+    # 收集优先：首次导入与缺失日期均直接进入 discovered，不卡在 gated_archive / pending_date
+    assert gate_date(published, limit, limit, published - timedelta(seconds=1), True, policy) == ("discovered", "")
+    assert gate_date(None, limit, limit, None, False, policy) == ("discovered", "inferred_date")
     cutoff = archive_cutoff(limit, policy.backfill_months)
-    assert gate_date(cutoff, limit, limit, None, True, policy) == ("gated_archive", "expired")
     assert gate_date(cutoff - timedelta(seconds=1), limit, limit, None, True, policy) == ("gated_archive", "before_backfill_window")
 
 
@@ -43,13 +43,13 @@ def test_canonical_url_and_official_publisher_prefix():
     entries = [Entry(url + "?utm_source=rss#announcement", title, published_at=RASPBERRY_PUBLISHED)]
     with db.transaction() as connection:
         cursor, new, gated = observe(connection, source, entries, checked, selection())
-        assert (new, gated) == (1, 1)
+        assert (new, gated) == (1, 0)
     with db.transaction() as connection:
         assert observe(connection, source, [Entry(url, title)], checked, selection())[1] == 0
     item, = db.query("SELECT * FROM feed_items")
     assert item["canonical_url"] == "https://hailo.ai/blog/next-gen-ai-accelerator-hailo-10/"
     assert item["publisher_key"] == "hailo" and item["tier"] == "T1"
-    assert item["is_backfill"] and item["state"] == "gated_archive"
+    assert item["is_backfill"] and item["state"] == "discovered"
     assert cursor["baseline_at"] == stamp(checked)
 
 
@@ -108,7 +108,7 @@ def test_recent_article_discovered_after_first_poll_enters_the_funnel(raspberry_
         assert observe(connection, row, first_entries + entries, first_poll + timedelta(hours=1), policy)[1] == 1
     assert db.one("SELECT state,is_backfill FROM feed_items WHERE canonical_url=?", (RASPBERRY_ARTICLE,)) == {"state": "discovered", "is_backfill": 0}
     if first_has_articles:
-        assert db.one("SELECT state,is_backfill FROM feed_items WHERE canonical_url=?", (historical.url,)) == {"state": "gated_archive", "is_backfill": 1}
+        assert db.one("SELECT state,is_backfill FROM feed_items WHERE canonical_url=?", (historical.url,)) == {"state": "discovered", "is_backfill": 1}
 
 
 def test_real_http_conditional_request_and_preview(raspberry_feed):

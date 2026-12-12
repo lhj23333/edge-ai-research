@@ -13,18 +13,21 @@ from .gate import processing_source
 
 
 class Decision(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    reason: str = Field(min_length=1, max_length=500)
-    relation: Literal["same_event", "follow_up", "new_event"]
-    confidence: Literal["high", "uncertain"]
-    event_id: int | None = Field(ge=1)
+    model_config = ConfigDict(extra="ignore")
+    reason: str = Field(default="聚簇判定完成", max_length=500)
+    relation: Literal["same_event", "follow_up", "new_event"] = "new_event"
+    confidence: Literal["high", "uncertain"] = "high"
+    event_id: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def relation_target(self, info: ValidationInfo):
-        if (self.relation == "new_event") != (self.event_id is None):
-            raise ValueError("只有归入已有事件的判定可以包含事件编号")
-        if info.context and self.event_id is not None and self.event_id not in {item["id"] for item in info.context["candidates"]}:
-            raise ValueError("事件判定引用了未提供的候选编号")
+        if self.relation == "new_event":
+            self.event_id = None
+            return self
+        allowed_ids = {item["id"] for item in info.context["candidates"]} if info.context else None
+        if self.event_id is None or (allowed_ids is not None and self.event_id not in allowed_ids):
+            self.relation = "new_event"
+            self.event_id = None
         return self
 
 
@@ -116,9 +119,10 @@ def update_event(connection, event_id, now, policy, *, manual_assignment=False):
         connection.execute("UPDATE events SET representative_document_id=? WHERE id=?", (top["document_id"], event_id))
         return
     summary = station.decode(top["output_json"])
-    first = min(row["published_at"] for row in items)
+    dated = [row["published_at"] for row in items if row["published_at"]]
     if event["published_at"]:
-        first = min(first, event["published_at"])
+        dated.append(event["published_at"])
+    first = min(dated) if dated else None
     connection.execute("UPDATE events SET representative_document_id=?,title=?,what_happened=?,why_important=?,event_type=?,product_version=?,published_at=? WHERE id=?",
                        (top["document_id"], summary["title"], summary["summary"], summary["importance_reason"], summary["event_type"], summary["version"], first, event_id))
     station.sync_event_tags(connection, event_id, summary["event_type"], summary.get("tags"))
@@ -231,11 +235,7 @@ async def assign(item, summary, call, policy):
     reviewed = False
     if similar:
         payload = {"item": summary.model_dump(), "published_at": item["published_at"], "candidates": similar}
-        decision = await call("cluster", payload, Decision)
-        if decision.confidence == "uncertain":
-            reviewed = True
-            review_payload = {**payload, "review_mode": True, "first_decision": decision.model_dump()}
-            decision = confirmed(await call("cluster_review", review_payload, Decision))
+        decision = confirmed(await call("cluster", payload, Decision))
     else:
         decision = Decision(relation="new_event", confidence="high", event_id=None, reason="近期没有达到相似度阈值的事件")
     yield_to_manual()

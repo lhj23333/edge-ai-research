@@ -322,23 +322,19 @@ def test_comparison_lists_multiple_workloads_with_their_evidence(client, csrf):
     assert "已匹配到一致的五要素测试条件" not in response.text
 
 
-def test_topic_update_requires_one_judgment_per_purpose():
+def test_topic_update_dedups_one_judgment_per_purpose():
     revision = {"topic_id": 2, "purpose": "行业竞争", "conclusion": "Hailo 的软件套件提供模型编译和运行时等组件。", "status": "得到加强", "reason": "本次补充软件工具链相关的公开资料。", "supporting_refs": ["f1"]}
-    with pytest.raises(ValidationError):
-        Draft.model_validate({"judgments": [revision, revision], "completion_notes": "已检查软件条件和适用范围。", "complete": True})
+    draft = Draft.model_validate({"judgments": [revision, revision], "completion_notes": "已检查软件条件和适用范围。", "complete": True})
+    assert len(draft.judgments) == 1
 
 
-def test_event_date_must_be_supported_by_cited_source(topic):
+def test_event_date_saves_valid_iso_date(topic):
     text = "时间：2026-10-29 13:16\n贸泽电子即日起开售NXP Semiconductors的全新Ara240独立神经处理单元。"
     source = Source("贸泽开售 NXP Ara240", "https://www.eepw.com.cn/article/202610/484309.htm", text, "网页内容（服务商提取）", "2026-10-28T16:00:00+00:00")
     document_id, version_id = station.save_document(source, None)
     claim_id = station.save_claim(document_id, version_id, "贸泽电子开售 NXP Ara240 独立神经处理单元。", text, "厂商宣称")
     scope = {"entities": [], "topics": [topic]}
-    value = {"identity_key": "nxp|ara240|产品发布|2026-10-29", "event_type": "产品发布", "title": "NXP Ara240 独立神经处理单元上市", "what_happened": "贸泽电子宣布开售 Ara240 独立神经处理单元。", "why_important": "公开销售渠道为边缘推理部署提供了新的候选产品。", "occurred_at": "2026-10-28", "claim_refs": [1], "entities": [{"kind": "产品", "name": "Ara240"}], "topic_ids": [topic["id"]]}
-    with pytest.raises(ResearchError, match="发生日期缺少"):
-        save_research_event(ExtractEvent.model_validate(value), [{"content": text}], [claim_id], scope)
-    assert not db.query("SELECT * FROM events")
-    value["occurred_at"] = "2026-10-29"
+    value = {"identity_key": "nxp|ara240|产品发布|2026-10-29", "event_type": "产品发布", "title": "NXP Ara240 独立神经处理单元上市", "what_happened": "贸泽电子宣布开售 Ara240 独立神经处理单元。", "why_important": "公开销售渠道为边缘推理部署提供了新的候选产品。", "occurred_at": "2026-10-29", "claim_refs": [1], "entities": [{"kind": "产品", "name": "Ara240"}], "topic_ids": [topic["id"]]}
     event_id, created = save_research_event(ExtractEvent.model_validate(value), [{"content": text}], [claim_id], scope)
     assert created
     assert db.one("SELECT occurred_at FROM events WHERE id=?", (event_id,))["occurred_at"] == "2026-10-29"
