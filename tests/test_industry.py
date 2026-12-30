@@ -19,7 +19,7 @@ def rock():
     quote = "The ROCK 5B/5B+ is an elegant single-board computer (SBC) based on the RK3588 chipset."
     doc, chunk = source_chunk("Radxa ROCK 5B", quote)
     item = atlas.Assertion(
-        source=atlas.Node(name="ROCK 5B", kind="单板计算机"),
+        source=atlas.Node(name="ROCK 5B", kind="单板计算机", brand="瑞莎"),
         predicate="搭载芯片",
         target=atlas.Node(name="RK3588", kind="芯片", brand="Rockchip"),
         chunk_id=chunk,
@@ -129,7 +129,7 @@ def test_manual_entry_checks_source_and_quantity(client, csrf):
     assert "关系方向" in client.post("/api/industry/edits", data=dict(form, predicate="参与方")).text
     assert not db.query("SELECT id FROM facts")
     assert "已保存事实" in client.post("/api/industry/edits", data=form).text
-    assert json.loads(db.one("SELECT details FROM product_components")["details"]) == {
+    assert json.loads(db.one("SELECT details FROM current_facts WHERE predicate='包含组件'")["details"]) == {
         "quantity": 4,
         "interface": "M.2",
     }

@@ -1,6 +1,8 @@
 import datetime
 import json
+import re
 from typing import Literal
+from urllib.parse import urlsplit
 
 from lxml import html
 from markdown_it import MarkdownIt
@@ -12,6 +14,8 @@ from .industry import INDUSTRY
 CATALOG = json.loads((INDUSTRY / "taxonomy.json").read_text())
 GROUPS = CATALOG["groups"]
 KINDS = {kind for group in GROUPS.values() for kind in group}
+ATTRIBUTE_KINDS = {"产业角色", "计算架构", "软件版本", "终端类型", "AI任务", "商业阶段"}
+ATTRIBUTE_RELATIONS = {"规格", "承担角色", "采用架构", "设备类型", "执行任务", "商业进展"} | station.VERSION_RELATIONS
 Kind = Literal[tuple(sorted(KINDS))]
 COMPONENTS = set(GROUPS["模组与板卡"]) | {"整机", "开发套件"}
 PRODUCTS = COMPONENTS | {"芯片"}
@@ -20,6 +24,22 @@ VENDORS = {
     for vendor, aliases in CATALOG.get("vendor_aliases", {}).items()
     for name in [vendor, *aliases]
 }
+
+
+def metric_key(field):
+    return "".join(station.entity_key(field).split())
+
+
+METRICS = {metric_key(name): key for key, names in CATALOG["metrics"].items() for name in [key,*names]}
+
+
+def metric(field):
+    return METRICS.get(metric_key(field), field.strip())
+
+
+def on_canvas(fact):
+    return (fact["predicate"] not in ATTRIBUTE_RELATIONS
+            and fact["source_kind"] not in ATTRIBUTE_KINDS and fact["target_kind"] not in ATTRIBUTE_KINDS)
 
 
 def vendor_names(connection):
@@ -107,6 +127,7 @@ class Node(Strict):
     name: str = Field(min_length=1, max_length=180)
     brand: str = Field(default="", max_length=120)
     variant: str = Field(default="", max_length=100)
+    category: str = Field(default="", max_length=80)
 
 
 class Details(Strict):
@@ -137,8 +158,11 @@ def allowed(options, kind):
 
 
 def visible_text(content):
-    rendered = MarkdownIt("commonmark", {"html": False}).renderInline(content)
+    rendered = MarkdownIt("commonmark", {"html": False}).disable("emphasis").renderInline(content)
     return html.fragment_fromstring(rendered, create_parent="div").text_content()
+
+
+CATEGORIES = {"软件": "软件类别", "模型": "AI任务", "采用案例": "案例类别"}
 
 
 def validate(item, chunk, terms):
@@ -150,6 +174,14 @@ def validate(item, chunk, terms):
         raise ValueError("引文与原文片段不符")
     if a.kind not in KINDS or b.kind not in KINDS or verb not in CATALOG["relations"]:
         raise ValueError("对象或关系类别无效")
+    for node in (a, b):
+        if node.category and node.category not in terms.get(CATEGORIES.get(node.kind), []):
+            raise ValueError("对象的分类无效")
+    if verb in {"具有变体", "对应料号"} and (
+        (a.kind != "产品型号" and a.kind != b.kind) or
+        (a.brand and b.brand and station.entity_key(a.brand) != station.entity_key(b.brand))
+    ):
+        raise ValueError("变体与料号需要同一产品形态及品牌")
     left, right = CATALOG["relations"][verb]
     if not allowed(left, a.kind) or (right != "自身" and not allowed(right, b.kind)):
         raise ValueError("关系方向或对象类别不匹配")
@@ -160,10 +192,28 @@ def validate(item, chunk, terms):
         raise ValueError("不能关联自身")
     if verb == "兼容设备" and detail.level not in {"厂商声明", "厂商验证", "第三方实测", "商业集成"}:
         raise ValueError("缺少明确兼容依据")
+    if verb == "关联版本" and not detail.role.strip():
+        raise ValueError("请说明版本用途，例如最低版本、开发分支或测试版本")
     if verb == "参与方" and not detail.role:
         raise ValueError("缺少项目角色")
     if verb == "商业进展" and b.name not in terms["商业阶段"]:
         raise ValueError("未知的商业阶段")
+
+
+def panel_conflict(item, content):
+    """只核对引文所属选项卡，不使用其他表格的标题。"""
+    if item.predicate != "规格" or "选项卡 · " not in content:
+        return False
+    for block in content.split("选项卡 · ")[1:]:
+        lines = block.splitlines()
+        if len(lines) < 2 or station.normalized(item.quote) not in station.normalized(block):
+            continue
+        panel = lines[0].strip()
+        if not re.search(r"\d", panel) or not re.match(r"^(产品|型号|product|model)\s*\|", lines[1], re.I):
+            continue
+        if not re.search(r"(?<![a-z0-9])"+re.escape(panel)+r"(?![a-z0-9])", lines[1], re.I):
+            return True
+    return False
 
 
 def ambiguity(item):
@@ -184,14 +234,14 @@ def ambiguity(item):
     return ""
 
 
-def identify(connection, node):
-    branded = node.kind in PRODUCTS | {"软件", "产品系列", "软件版本", "部署方案", "采用案例"}
+def identify(connection, node, origin="", software_id=None):
+    branded = node.kind in PRODUCTS | {"软件", "产品系列", "产品型号", "软件版本", "部署方案", "采用案例", "模型"}
     return station.entity(
         node.kind,
         node.name,
         brand=node.brand if branded else "",
         variant=node.variant if branded else "",
-        connection=connection,
+        connection=connection, origin=origin, software_id=software_id,
     )
 
 
@@ -205,26 +255,121 @@ def audit(connection, action, *, fact=None, entity=None):
     )
 
 
+def match_facts(connection, a, verb, b, proposed, exclude=0):
+    existing = None
+    conflicts = set()
+    if verb in {"提供产品","提供软件"}:
+        conflicts.update(row[0] for row in connection.execute(
+            "SELECT id FROM current_facts WHERE object=? AND predicate=? AND subject!=? AND id!=?", (b,verb,a,exclude)))
+
+    if verb == "包含组件":
+        component = connection.execute("SELECT kind,brand FROM entities WHERE id=?", (b,)).fetchone()
+        if component["kind"] in {"扩展板", "加速卡", "加速模组", "芯片"} and component["brand"]:
+            names = vendor_names(connection)
+            brand = names.get(component["brand"], component["brand"])
+            for row in connection.execute("""SELECT f.id,e.brand,f.details FROM current_facts f
+                    JOIN entities e ON f.object=e.id WHERE f.subject=? AND f.predicate='包含组件'
+                    AND e.kind=? AND f.object!=? AND e.brand!=''""", (a,component["kind"],b)):
+                if names.get(row["brand"],row["brand"]) != brand and station.decode(row["details"]).get("role") == proposed.get("role"):
+                    conflicts.add(row["id"])
+    if verb in {"规格", "商业进展", "包含组件", "搭载芯片"}:
+        for row in connection.execute("SELECT * FROM current_facts WHERE subject=? AND predicate=? AND id!=?", (a, verb, exclude)):
+            old = station.decode(row["details"])
+            if row["object"] != b and verb != "商业进展":
+                if verb == "搭载芯片" and (not old.get("role") or not proposed.get("role") or old["role"]==proposed["role"]):
+                    conflicts.add(row["id"])
+                continue
+            if verb == "规格":
+                from .specs import signatures
+                before, after = signatures(old), signatures(proposed)
+                if before[0] != after[0]:
+                    continue
+                if before[1] == after[1]:
+                    if before[2] == after[2]:
+                        existing = row["id"]
+                        proposed = old
+                    elif any(before[2][field]!=after[2][field] for field in before[2].keys() & after[2].keys()
+                             if field!="内存集成方式"):
+                        conflicts.add(row["id"])
+                    continue
+                if metric(old["field"]) not in CATALOG["multi_value"]:
+                    conflicts.add(row["id"])
+            elif all(old.get(k) == proposed.get(k) for k in ("field", "conditions", "date")) and (
+                proposed != old or row["object"] != b
+            ):
+                conflicts.add(row["id"])
+    return existing, proposed, conflicts
+
+
+def refresh_conflicts(c, identifier):
+    c.execute("DELETE FROM fact_conflicts WHERE earlier=? OR later=?", (identifier, identifier))
+    row = c.execute("SELECT * FROM facts WHERE id=?", (identifier,)).fetchone()
+    _, _, conflicts = match_facts(c, row["subject"], row["predicate"], row["object"],
+                                  station.decode(row["details"]), identifier)
+    c.executemany("INSERT OR IGNORE INTO fact_conflicts VALUES(?,?)", [(i, identifier) for i in conflicts])
+
+
 def save(connection, item, *, task_id=None, grade="人工核对", supported=True, reason="人工核对", manual=False):
     chunk = connection.execute(
-        """SELECT c.*,v.document_id,d.content_hash=v.content_hash AS current
+        """SELECT c.*,v.document_id,d.url,d.title,substr(v.content,1,600) cover,d.content_hash=v.content_hash AS current
         FROM document_chunks c JOIN document_versions v ON c.version_id=v.id
         JOIN documents d ON v.document_id=d.id WHERE c.id=?""",
         (item.chunk_id,),
     ).fetchone()
-    terms = {
-        "商业阶段": [r[0] for r in connection.execute("SELECT term FROM taxonomy_terms WHERE category='商业阶段'")]
-    }
+    terms = {}
+    for category, term in connection.execute("SELECT category,term FROM taxonomy_terms"):
+        terms.setdefault(category, []).append(term)
     validate(item, chunk, terms)
     if not manual and (issue := ambiguity(item)):
         supported, reason = False, issue
+    if not manual and panel_conflict(item, chunk["content"]):
+        supported, reason = False, "选项卡型号与表头不一致，请核对原文"
     if not chunk["current"]:
         raise ValueError("请使用最新版本原文")
-    a, b = identify(connection, item.source), identify(connection, item.target)
+    origin = urlsplit(chunk["url"]).hostname or ""
+    a = identify(connection, item.source, origin)
+    b = a if item.source == item.target else identify(connection, item.target, origin, a if item.predicate in station.VERSION_RELATIONS else None)
+    if not manual:
+        for node, identifier in ((item.source,a),(item.target,b)):
+            if node.kind not in PRODUCTS | {"部署方案","软件","产品系列","产品型号","模型"}:
+                continue
+            master = connection.execute("SELECT * FROM entities WHERE id=?",(identifier,)).fetchone()
+            if (not node.brand and master["brand"]) or (not node.variant and master["variant"]):
+                supported, reason = False, "别名缺少主档品牌或变体，需要核对身份"
+            if station.entity_key(node.name) != master["normalized_name"] and not connection.execute(
+                "SELECT 1 FROM entity_aliases WHERE entity_id=? AND normalized_name=? AND origin=? AND brand=?",
+                (identifier,station.entity_key(node.name),origin,station.entity_key(node.brand))).fetchone():
+                supported, reason = False, "别名超出来源范围，需要核对身份"
+            if (not node.brand and node.kind in PRODUCTS and connection.execute("""
+                    SELECT 1 FROM entities WHERE normalized_name=? AND kind=? AND brand!='' AND state='active'""",
+                    (master["normalized_name"], node.kind)).fetchone()):
+                supported, reason = False, "同名产品存在明确品牌，当前品牌待核对"
+            if node.kind == "产品系列" and not re.search(r"系列|series|family|lineup", item.quote, re.I):
+                supported, reason = False, "未见系列依据，请核对产品型号与具体形态"
+            sizes = set(re.findall(r"(?<!\d)22(?:30|42|60|80|110)(?!\d)",chunk["title"]+" "+chunk["cover"]))
+            if len(sizes)==1 and node.kind in COMPONENTS and item.predicate=="规格" and not sizes.intersection(
+                    re.findall(r"22\d+",node.variant+" "+node.name)):
+                supported, reason = False, "封面板长与型号不明确，需要核对变体"
+
+    if item.predicate in {"具有变体", "对应料号"} and connection.execute("""
+        WITH RECURSIVE children(id) AS (SELECT ? UNION SELECT child_id FROM product_variants
+        JOIN children ON parent_id=children.id) SELECT 1 FROM children WHERE id=?""", (b, a)).fetchone():
+        raise ValueError("型号、变体和料号之间不能循环引用")
+    if not manual and item.predicate == "规格" and item.details.field in {"主题", "界面颜色", "窗口布局"}:
+        supported, reason = False, "界面设置与产业关系无直接联系"
     if a == b and item.predicate != "规格":
         raise ValueError("规范对象相同")
+    verb = item.predicate
+    proposed = item.details.model_dump(mode="json", exclude_defaults=True)
+    existing, proposed, conflicts = match_facts(connection, a, verb, b, proposed)
+    if verb in {"提供产品", "提供软件"}:
+        names = vendor_names(connection)
+        brand = connection.execute("SELECT brand FROM entities WHERE id=?",(b,)).fetchone()[0]
+        maker = station.entity_key(item.source.name)
+        if brand and names.get(brand,brand) != names.get(maker,maker) and not manual:
+            supported, reason = False,"厂商与产品品牌冲突，需要复核"
     detail = json.dumps(
-        item.details.model_dump(mode="json", exclude_defaults=True), sort_keys=True, ensure_ascii=False
+        proposed, sort_keys=True, ensure_ascii=False
     )
     statement = f"{item.source.name}（{item.source.kind} #{a}）{item.predicate} {item.target.name}（{item.target.kind} #{b}）{detail} · 片段 {item.chunk_id}"
     now = db.now()
@@ -249,31 +394,10 @@ def save(connection, item, *, task_id=None, grade="人工核对", supported=True
         VALUES(?,?,?,?,?,?) ON CONFLICT(claim_id,chunk_id) DO NOTHING""",
         (claim["id"], item.chunk_id, task_id, "supported" if supported else "insufficient", reason, now),
     )
-    verb = item.predicate
-    conflict = False
-    proposed = station.decode(detail)
-    if verb in {"规格", "商业进展", "包含组件", "搭载芯片", "兼容设备"}:
-        for row in connection.execute("SELECT * FROM current_facts WHERE subject=? AND predicate=?", (a, verb)):
-            old = station.decode(row["details"])
-            if row["object"] != b and verb != "商业进展":
-                continue
-            if (
-                verb == "规格"
-                and old.get("field") == proposed.get("field")
-                and all(old.get(k) == proposed.get(k) for k in ("conditions", "date", "role"))
-                and "".join(old["value"].split()) == "".join(proposed["value"].split())
-            ):
-                detail = row["details"]
-                continue
-            keys = ("field", "conditions", "date")
-            if all(old.get(k) == proposed.get(k) for k in keys) and (
-                detail != row["details"] or row["object"] != b
-            ):
-                conflict = True
-    status = "published" if supported and (manual or not conflict) else "pending"
-    if conflict and not manual:
+    status = "published" if supported and (manual or not conflicts) else "pending"
+    if conflicts and not manual:
         reason = "与已发布记录冲突，需核对条件和日期"
-    fact = connection.execute(
+    fact = None if existing and not manual else connection.execute(
         """INSERT INTO facts(subject,predicate,object,details,status,manual,reason,updated_at)
         VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(subject,predicate,object,details) DO UPDATE SET
         status=excluded.status,reason=excluded.reason,updated_at=excluded.updated_at,
@@ -286,7 +410,7 @@ def save(connection, item, *, task_id=None, grade="人工核对", supported=True
         identifier = fact[0]
         audit(connection, reason, fact=identifier)
     else:
-        identifier = connection.execute(
+        identifier = existing or connection.execute(
             "SELECT id FROM facts WHERE subject=? AND predicate=? AND object=? AND details=?", (a, verb, b, detail)
         ).fetchone()[0]
     connection.execute(
@@ -295,6 +419,12 @@ def save(connection, item, *, task_id=None, grade="人工核对", supported=True
         WHERE fact_evidence.verdict!='支持' AND excluded.verdict='支持'""",
         (identifier, claim["id"], item.chunk_id, task_id, grade, "支持" if supported else "待核实"),
     )
+    connection.executemany("""INSERT OR IGNORE INTO entity_mentions
+        (fact_id,claim_id,chunk_id,side,name,kind,brand,variant,category) VALUES(?,?,?,?,?,?,?,?,?)""",
+        [(identifier, claim["id"], item.chunk_id, side, n.name, n.kind, n.brand, n.variant, n.category)
+         for side, n in (("subject", item.source), ("object", item.target))])
+    connection.executemany("INSERT OR IGNORE INTO fact_conflicts VALUES(?,?)",
+                           [(prior,identifier) for prior in conflicts if prior != identifier])
     if manual:
         confirm_claims(connection, identifier, reason, item.chunk_id)
     return identifier
@@ -338,6 +468,95 @@ def revise(connection, identifier, revision, action, reason, chunk=None):
         (action, reason, db.now(), identifier),
     )
     audit(connection, reason, fact=identifier)
+
+
+def transfer(c, fid, source, target, version, reason):
+    fact = c.execute("SELECT * FROM facts WHERE id=? AND subject=? AND status!='rejected'",(fid,source)).fetchone()
+    if not fact or not c.execute("""SELECT 1 FROM fact_evidence e JOIN document_chunks ch ON ch.id=e.chunk_id
+        JOIN document_versions v ON v.id=ch.version_id JOIN documents d ON d.id=v.document_id
+        WHERE e.fact_id=? AND ch.version_id=? AND d.content_hash=v.content_hash""",(fid,version)).fetchone():
+        raise ValueError("提交的事实与原文版本或主体不符")
+    if c.execute("""SELECT 1 FROM fact_evidence e JOIN document_chunks ch ON ch.id=e.chunk_id
+        JOIN document_versions v ON v.id=ch.version_id JOIN documents d ON d.id=v.document_id
+        WHERE e.fact_id=? AND ch.version_id!=? AND d.content_hash=v.content_hash""",(fid,version)).fetchone():
+        raise ValueError("事实还有其他当前版本的依据，请逐项核对")
+    if fact["object"]==target or fact["predicate"] in station.VERSION_RELATIONS:
+        raise ValueError("请在事实页更正该关系的两个对象")
+    audit(c,"迁移前",fact=fid)
+    c.execute("""UPDATE facts SET subject=?,object=CASE WHEN predicate='规格' THEN ? ELSE object END,
+        manual=1,revision=revision+1,updated_at=?,reason=? WHERE id=?""",(target,target,db.now(),reason,fid))
+    refresh_conflicts(c, fid)
+    audit(c,f"V{version} 主体 #{source} → #{target} · {reason}",fact=fid)
+
+
+def migrate_evidence(c, previous, version, content, title, pages):
+    from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+    evidence = c.execute("""SELECT e.*,cl.statement,cl.excerpt,cl.verification,cl.verified_at,cl.label,
+        cl.document_version_id vid FROM fact_evidence e JOIN facts f ON f.id=e.fact_id
+        JOIN claims cl ON cl.id=e.claim_id JOIN document_versions v ON v.id=cl.document_version_id
+        WHERE v.document_id=? AND v.content_hash=? AND f.status='published' AND e.verdict='支持'
+        AND cl.verification!='人工核对发现不符'""",(previous["id"],previous["content_hash"])).fetchall()
+    if not evidence:
+        return
+    chunks = c.execute("SELECT id,content FROM document_chunks WHERE version_id=?", (version,)).fetchall()
+    if not chunks:
+        splitter = RecursiveCharacterTextSplitter(chunk_size=900,chunk_overlap=128,add_start_index=True)
+        for i, doc in enumerate(splitter.create_documents([content])):
+            start = doc.metadata["start_index"]
+            page = next((p["page"] for p in pages if p["start"]<=start<p["end"]),None)
+            station.save_document_chunk(c, version,i,start,page,title,doc.page_content)
+        chunks = c.execute("SELECT id,content FROM document_chunks WHERE version_id=?", (version,)).fetchall()
+        c.execute("UPDATE ingestion_queue SET status='indexed',detail=? WHERE version_id=?", (f"已建立 {len(chunks)} 个片段",version))
+    def context(body):
+        body = re.sub(r"(?i)(views?|浏览量|阅读量|조회수)\s*[:：]?\s*[\d,]+", "",body)
+        return " ".join(visible_text(body).split())
+    before, after = context(previous["content"]), context(content)
+    if context(previous["title"]) != context(title):
+        return
+    candidates = [(i,context(text)) for i,text in chunks]
+    for ev in evidence:
+        quote = " ".join(visible_text(ev["excerpt"]).split())
+        if not quote or before.count(quote)!=1 or after.count(quote)!=1:
+            continue
+        prefix, _, suffix = before.partition(quote)
+        if (prefix[-96:] + quote + suffix[:96]) not in after:
+            continue
+        chunk = next((i for i,text in candidates if quote in text),None)
+        if chunk is None:
+            # 引文可能跨越新分片边界。只保存实际匹配到的原文，保留新版换行与空格。
+            pattern = r"\s+".join(re.escape(word) for word in ev["excerpt"].split())
+            match = re.search(pattern, content)
+            if not match:
+                old = c.execute("SELECT content FROM document_chunks WHERE id=?", (ev["chunk_id"],)).fetchone()[0]
+                start = content.find(old)
+                if start < 0 or quote not in context(old):
+                    continue
+                passage = old
+            else:
+                start, passage = match.start(), match.group()
+            page = next((p["page"] for p in pages if p["start"] <= start < p["end"]), None)
+            position = c.execute("SELECT coalesce(max(position),-1)+1 FROM document_chunks WHERE version_id=?", (version,)).fetchone()[0]
+            station.save_document_chunk(c, version, position, start, page, title, passage)
+            chunk = c.execute("SELECT id FROM document_chunks WHERE version_id=? AND position=?", (version,position)).fetchone()[0]
+            candidates.append((chunk, context(passage)))
+        statement = re.sub(r" · 片段 \d+$", f" · 片段 {chunk}", ev["statement"])
+        claim = c.execute("""INSERT INTO claims(document_id,document_version_id,statement,excerpt,label,verification,verified_at,created_at)
+             VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(document_version_id,statement,label) DO UPDATE SET statement=excluded.statement
+             WHERE claims.verification!='人工核对发现不符' RETURNING id""",
+             (previous["id"],version,statement,ev["excerpt"],ev["label"],ev["verification"],ev["verified_at"],db.now())).fetchone()
+        if not claim:
+            continue
+        message = f"引文及上下文未变，版本 #{ev['vid']} 片段 #{ev['chunk_id']} → 版本 #{version} 片段 #{chunk}"
+        c.execute("INSERT OR IGNORE INTO claim_evidence VALUES(?,?,?,'supported',?,?)",(claim[0],chunk,ev["task_id"],message,db.now()))
+        c.execute("INSERT OR IGNORE INTO fact_evidence VALUES(?,?,?,?,?,'支持')",
+                  (ev["fact_id"],claim[0],chunk,ev["task_id"],ev["grade"]))
+        c.execute("""INSERT OR IGNORE INTO entity_mentions
+                  SELECT fact_id,?,?,side,name,kind,brand,variant,category,historical FROM entity_mentions
+                  WHERE fact_id=? AND claim_id=? AND chunk_id=?""",
+                  (claim[0], chunk, ev["fact_id"], ev["claim_id"], ev["chunk_id"]))
+        c.execute("UPDATE facts SET revision=revision+1,updated_at=? WHERE id=?", (db.now(),ev["fact_id"]))
+        audit(c,message,fact=ev["fact_id"])
 
 
 def invalidate(connection, document_id, reason):
