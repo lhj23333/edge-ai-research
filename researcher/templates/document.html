@@ -14,7 +14,7 @@
         {% if document.verified_at %}<span>{{ icon('shield') }}摘录人工核验：<span class="mono">{{ document.verified_at|localtime }}</span></span>{% endif %}
       </div>
     </div>
-    <div class="page-actions"><a class="button" href="{{ document.url }}" target="_blank" rel="noopener noreferrer">外部原文链接{{ icon('external') }}</a></div>
+    <div class="page-actions">{% if selected_version %}<a class="button" href="/research?pinned_version_ids={{ selected_version }}">固定此版本研究</a>{% endif %}<a class="button" href="{{ document.url }}" target="_blank" rel="noopener noreferrer">外部原文链接{{ icon('external') }}</a></div>
   </div>
 </header>
 
@@ -25,7 +25,7 @@
       {{ source_access(document) }}
       <p class="source-url mono">{{ document.url }}</p>
       <pre class="source-content">{{ document.content }}</pre>
-      {% if chunks %}<details><summary>查看带编号的原文片段</summary>{% for chunk in chunks %}<section id="chunk-{{ chunk.id }}"><p class="meta">原文片段 {{ chunk.id }}{% if chunk.page %} · 第 {{ chunk.page }} 页{% endif %} · 字符 {{ chunk.start_offset }}—{{ chunk.end_offset }}</p><pre class="source-content">{{ chunk.content }}</pre></section>{% endfor %}</details>{% endif %}
+      {% if chunks %}<details><summary>查看带编号的原文片段</summary>{% for chunk in chunks %}<section id="chunk-{{ chunk.id }}"><p class="meta">原文片段 {{ chunk.id }}{% if chunk.page %} · 第 {{ chunk.page }} 页{% endif %} · 字符 {{ chunk.start_offset }}—{{ chunk.end_offset }}</p><pre class="source-content">{{ chunk.content }}</pre><a class="chip" href="/map?view=review&chunk={{ chunk.id }}#add-fact">引用此片段补充事实</a></section>{% endfor %}</details>{% endif %}
     </section>
     <section class="panel">
       <div class="panel-head"><h2>{{ icon('evidence') }}关联说法与核验</h2><span class="panel-note mono">{{ claims|length }} 条</span></div>

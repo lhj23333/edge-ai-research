@@ -4,7 +4,8 @@
 {% block content %}
 {% set run_states = {'complete':'已完成','partial':'部分完成','failed':'采集失败','running':'进行中','never':'未运行'} %}
 {% call page_header(day, '今日简报', '端侧与边缘推理独立 AI 加速器的变化、影响与待核实问题。') %}
-  <a class="button" href="/compare{{ '?' ~ compare_query if compare_query else '' }}">{{ icon('bars') }}比较产品</a>
+  <a class="button" href="/briefings">历史简报</a>
+  <a class="button" href="/map?view=compare">{{ icon('bars') }}比较产品</a>
   <a class="button primary" href="/updates">查看全部动态{{ icon('arrow-right') }}</a>
 {% endcall %}
 
@@ -16,7 +17,7 @@
   </div>
   <div class="status-cell">
     <span class="status-label">{{ icon('calendar') }}简报日期</span>
-    <span class="status-value mono">{{ day }} · {{ events|length }} 件</span>
+    <span class="status-value mono">{{ day }} · {{ events|length + discoveries|length + revisions|length }} 项</span>
   </div>
   <div class="status-cell">
     <span class="status-label">{{ icon('check-circle') }}最近成功更新</span>
@@ -31,13 +32,13 @@
 {% elif station.last_status=='partial' %}<div class="alert tone-warning">{{ icon('info') }}<p>部分信源抓取失败。查看<a href="/admin/sources">信源状态</a>。</p></div>{% endif %}
 
 <section class="kpi-grid" aria-label="研究数据概览">
-  <a class="kpi" href="/companies?kind={{ '产品'|urlencode }}">
+  <a class="kpi" href="/map?view=deployment">
     <span class="kpi-icon">{{ icon('chip') }}</span>
     <span class="kpi-label">硬件产品</span>
     <strong class="kpi-value">{{ metrics.products }}</strong>
     <span class="kpi-note">{{ metrics.companies }} 家厂商 · {{ metrics.followed }} 家持续关注</span>
   </a>
-  <a class="kpi" href="/companies?kind={{ '软件生态'|urlencode }}">
+  <a class="kpi" href="/map?group=软件与模型">
     <span class="kpi-icon">{{ icon('code') }}</span>
     <span class="kpi-label">软件生态</span>
     <strong class="kpi-value">{{ metrics.software }}</strong>
@@ -47,7 +48,7 @@
     <span class="kpi-icon">{{ icon('pulse') }}</span>
     <span class="kpi-label">行业事件</span>
     <strong class="kpi-value">{{ metrics.events }}</strong>
-    <span class="kpi-note">今日要点 {{ events|length }} 项 · 背景资料 {{ background_events|length }} 项</span>
+    <span class="kpi-note">今日要点 {{ events|length }} 项 · 研究发现 {{ discoveries|length }} 项</span>
   </a>
   <a class="kpi" href="/evidence">
     <span class="kpi-icon">{{ icon('evidence') }}</span>
@@ -83,9 +84,11 @@
         <article class="event-card">
           <div class="event-meta">
             <span class="badge tone-accent">{{ event.event_type }}</span>
-            <time class="mono">{{ (event.occurred_at or event.published_at or event.created_at)[:10] }}</time>
+            <time class="mono">首次可用 {{ event.available_at|localtime }}</time>
+            <span>{{ event.category }} · {{ '原文 ' ~ event.published_at[:10] if event.published_at else '原文日期未注明' }}</span>
+            {% if event.inferred_date and not event.occurred_at %}<span class="badge tone-warning">按发现时间收录</span>{% endif %}
             {% if event.get('first_party_confirmed') %}<span class="badge tone-success">T1 一手</span>{% endif %}
-            {% if event.get('independent_source_count') is not none %}<span class="event-count">近 48 小时 {{ event.independent_source_count }} 个独立来源</span>{% endif %}
+            {% if event.get('independent_source_count') is not none %}<span class="event-count">近 {{ event.freshness_hours }} 小时 {{ event.independent_source_count }} 个独立来源</span>{% endif %}
           </div>
           <h3><a href="/events/{{ event.id }}">{{ event.title }}</a></h3>
           <dl class="event-facts">
@@ -97,9 +100,17 @@
         </article>
         {% endfor %}
       </div>
-      {% else %}
-      {% call empty('今日暂无入选事件', '新资料通过日期校验、筛选与聚簇后会出现在这里。', 'clock') %}<a class="button" href="/admin/sources">查看信源{{ icon('arrow-right') }}</a>{% endcall %}
+      {% elif not discoveries and not revisions %}
+      {% call empty('今天还没有完成核验的新发现', '按首次可用时间收录当天核验完成的动态、技术资料和研究成果。', 'clock') %}<a class="button" href="/admin/sources">查看信源{{ icon('arrow-right') }}</a>{% endcall %}
       {% endif %}
+      {% for category, groups in discoveries|groupby('category') %}
+      <h3>{{ category }}</h3><div class="stack-sm">
+        {% for group in groups %}<article class="event-card">
+          <h3>{{ group.title }}</h3>
+          {% for item in group.entries %}{% if loop.index==4 %}<details><summary>其余 {{ group.entries|length - 3 }} 条</summary>{% endif %}<p>{{ item.summary }} <a class="text-link" href="{% if item.fact_id %}/map/fact/{{ item.fact_id }}{% elif item.document_id %}/documents/{{ item.document_id }}?version={{ item.version_id }}{% else %}/tasks/{{ item.task_id }}{% endif %}">查看依据</a></p>{% if loop.last and loop.index>=4 %}</details>{% endif %}{% endfor %}
+          <small>首次可用 {{ group.available_at|localtime }}{% if group.published_at %} · 原文 {{ group.published_at[:10] }}{% endif %}</small>
+        </article>{% endfor %}
+      </div>{% endfor %}
     </section>
 
     <section aria-labelledby="revisions-title">
@@ -117,30 +128,20 @@
       </div>
     </section>
 
-    {% if background_events %}
-    <section class="panel">
-      <div class="panel-head"><h2>{{ icon('archive') }}归档背景资料</h2></div>
-      <div class="list">{% for item in background_events %}
-        <a class="list-item" {% if item.event_id %}href="/events/{{ item.event_id }}"{% elif item.document_id %}href="/documents/{{ item.document_id }}"{% else %}href="{{ item.canonical_url }}" target="_blank" rel="noopener noreferrer"{% endif %}><strong>{{ item.title }}</strong><small>{{ item.tier }} · {{ item.published_at|localtime }}</small></a>
-      {% endfor %}</div>
-    </section>
-    {% endif %}
   </div>
 
   <aside class="stack">
     <section class="panel">
-      <div class="panel-head"><h2>{{ icon('chip') }}硬件对比</h2><a class="text-link" href="/compare{{ '?' ~ compare_query if compare_query else '' }}">进入对比{{ icon('arrow-right') }}</a></div>
+      <div class="panel-head"><h2>{{ icon('chip') }}硬件对比</h2><a class="text-link" href="/map?view=compare">进入对比{{ icon('arrow-right') }}</a></div>
       {% if products %}
       <div class="product-rows">
         {% for product in products %}
-        <a class="product-row" href="/entities/{{ product.id }}">
-          <span class="product-row-head"><strong>{{ product.name }}</strong><span class="mono">{{ product.dimensions }}/{{ dimension_total }}</span></span>
-          <span class="product-row-spec">{{ icon('bolt') }}<span>{{ product.performance or '尚无性能资料' }}</span></span>
-          {{ bar(product.dimensions, dimension_total, 'success' if product.dimensions == dimension_total else 'accent') }}
+        <a class="product-row" href="/map/entity/{{ product.id }}">
+          <span class="product-row-head"><strong>{{ product.name }}</strong><span class="mono">{{ product.dimensions }} 项事实</span></span>
+          <span class="product-row-spec">{{ product.kind }}</span>
         </a>
         {% endfor %}
       </div>
-      <p class="panel-note section-space">条形表示 {{ dimension_total }} 个对比维度中已有资料的维度数。</p>
       {% else %}
       <p class="muted">尚无产品记录。采集行业动态后可从厂商资料进入。</p>
       {% endif %}

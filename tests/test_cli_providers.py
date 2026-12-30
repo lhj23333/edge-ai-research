@@ -7,8 +7,9 @@ import sys
 from pathlib import Path
 
 import pytest
+from lxml import html
 
-from researcher import db, research
+from researcher import db
 from researcher.cli_providers import (
     AGY_ARG_LIMIT_BYTES,
     CliTransientError,
@@ -22,6 +23,7 @@ from researcher.cli_providers import (
 )
 from researcher.config import (
     MODEL_STEPS,
+    ROOT,
     Profile,
     active_cli_profile,
     fingerprint,
@@ -30,7 +32,7 @@ from researcher.config import (
     settings,
     write_json,
 )
-from researcher.providers import BudgetExceeded, Gateway, ResearchError, UnknownOutcome
+from researcher.providers import Gateway, ResearchError
 from researcher.service import enqueue_test
 from researcher.worker import perform
 
@@ -178,7 +180,7 @@ print(json.dumps(envelope, ensure_ascii=False))
     return _make_executable(tmp_path / "codebuddy", body)
 
 
-def test_single_cli_profile_unifies_all_six_routes_and_restores_api_on_switch(tmp_path):
+def test_single_cli_profile_unifies_all_routes_and_restores_api_on_switch(tmp_path):
     codex_bin = _write_codex_fixture(tmp_path)
     api_eco = Profile(id="api_eco", name="千问廉价", provider="qwen", base_url="https://dashscope.aliyuncs.com/api/v1", model="qwen-turbo", tier="economy", chat_verified=db.now())
     api_pri = Profile(id="api_pri", name="智谱主力", provider="zhipu", base_url="https://open.bigmodel.cn/api/paas/v4", model="glm-5", tier="primary", chat_verified=db.now())
@@ -268,14 +270,15 @@ def test_cli_multi_tool_bridging_large_prompt_sandbox_and_cost_redline(tmp_path)
     assert len(calls) == 1 and calls[0]["function"]["name"] == "search_knowledge"
     assert json.loads(calls[0]["function"]["arguments"])["query"] == "Hailo-10H 算力"
 
-    # 2. 超大 Prompt（> 180KB）经 stdin 传递与空沙箱目录隔离（cwd 独立于仓库目录之外）。
+    # 2. 超大 Prompt（> 180KB）经 stdin 传递与空沙箱目录隔离（cwd 使用独立的系统临时目录）。
     huge = "端侧推理测试数据 " * 15000
     huge_reply = asyncio.run(gw.complete([{"role": "user", "content": huge}], request_key="huge:0"))
     assert "连接成功" in huge_reply.text
     sandbox_cwd = Path(huge_reply.text.split("|cwd=")[1].split("|")[0])
-    repo_root = Path(__file__).resolve().parents[1]
-    assert "researcher-cli-" in str(sandbox_cwd)
-    assert repo_root != sandbox_cwd and repo_root not in sandbox_cwd.parents
+    assert not sandbox_cwd.resolve().is_relative_to(ROOT.resolve())
+    assert sandbox_cwd.parent.stat().st_mode & 0o077 == 0
+    assert not sandbox_cwd.is_relative_to(db.DATA)
+    assert not sandbox_cwd.exists()
 
     # 3. Antigravity 超大 Prompt 自动走临时目录 prompt.txt，避免 ARG_MAX 限制。
     agy_gw = Gateway(agy_profile, task_id)
@@ -338,14 +341,12 @@ def test_cli_auth_error_cancellation_and_path_security(tmp_path):
 
 def test_settings_web_form_saves_and_activates_cli_profile(client, csrf, tmp_path):
     codex_bin = _write_codex_fixture(tmp_path)
-    # 1. 验证 CLI 模型目录 JSON 接口正常返回三家 CLI 结构。
     catalog_resp = client.get("/api/cli/catalog")
     assert catalog_resp.status_code == 200
     payload = catalog_resp.json()
     assert set(payload["catalogs"]) == {"cli_codex", "cli_antigravity", "cli_codebuddy"}
     assert "xhigh" in payload["effort_labels"]
 
-    # 2. 验证独立 CLI 配置入口 /settings/cli 保存模型与扩展推理强度并自动激活统一 6 槽位。
     response = client.post(
         "/settings/cli",
         data={
@@ -369,16 +370,16 @@ def test_settings_web_form_saves_and_activates_cli_profile(client, csrf, tmp_pat
     assert all(resolve_route(step).reasoning_effort == "xhigh" for step in MODEL_STEPS)
 
     page = client.get("/settings")
-    assert page.status_code == 200
-    assert "本机 CLI Agent 接入" in page.text
-    assert "云端 API 服务商配置" in page.text
-    assert "单 CLI 统一驱动模式" in page.text
-    assert "cli-workbench-data" in page.text
+    document = html.fromstring(page.content)
+    workbench = json.loads(document.get_element_by_id("cli-workbench-data").text)
+    assert workbench["active_profile_id"] == saved["id"]
+    assert document.xpath("//*[@data-cli-refresh]")
+    providers = document.xpath("//form[@action='/settings/profiles']//select[@name='provider']/option/@value")
+    assert providers and not set(providers).intersection(payload["catalogs"])
 
-    # 3. 确认 API 配置面板只包含 API 服务商，不混入 CLI 配置项。
-    assert "cli_codex" in research.TOOL_PROVIDERS and "cli_codex" in research.SEARCH_PROVIDERS
-    assert extract_json_text('前置说明\n```json\n{"a": 1}\n```\n后记') == '{"a": 1}'
-    # 4. 确认 DeepSeek DSML 泄漏文本与尾随逗号可被正确容错解析。
+
+def test_cli_extracts_structured_responses():
+    assert json.loads(extract_json_text('前置说明\n```json\n{"a": 1}\n```\n后记')) == {"a": 1}
     dsml_raw = '<｜DSML｜ calls>\n<｜DSML｜ invoke name="StructuredOutput">\n<｜DSML｜ parameter name="keep" string="false">false</｜DSML｜ parameter>\n<｜DSML｜ parameter name="reason" string="true">无有效摘要</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>'
     assert json.loads(extract_json_text(dsml_raw)) == {"keep": False, "reason": "无有效摘要"}
     assert json.loads(extract_json_text('{"a": 1, "b": [2, 3,],}')) == {"a": 1, "b": [2, 3]}
@@ -413,15 +414,15 @@ def test_codebuddy_is_error_raises_or_avoids_returning_error_as_text():
     # 联网检索已采集 raw_sources 后若触达 max_turns，保留 sources 且不把错误字符串当作正文。
     partial_search_envelope = json.dumps([
         {"type": "tool_result", "content": {"url": "https://hailo.ai/products/", "title": "Hailo"}},
-        {"type": "result", "is_error": True, "result": "Reached max turns"},
+        {"type": "result", "is_error": True, "result": "Reached max turns", "structured_output": {"error": "incomplete"}},
     ])
-    parsed = _parse_codebuddy_output(partial_search_envelope)
+    with pytest.raises(CliUnavailableError):
+        _parse_codebuddy_output(partial_search_envelope)
+    parsed = _parse_codebuddy_output(partial_search_envelope, search=True)
     assert parsed.raw_sources and parsed.text == ""
 
 
 def test_settings_custom_cli_path_discovery_and_script_escape(client, csrf, tmp_path, monkeypatch):
-    import re
-
     custom_dir = tmp_path / "isolated_bin"
     custom_dir.mkdir()
     codex_bin = _write_codex_fixture(custom_dir)
@@ -442,6 +443,13 @@ def test_settings_custom_cli_path_discovery_and_script_escape(client, csrf, tmp_
     )
     assert resp.status_code == 303
 
+    # 末尾的旧配置不能覆盖当前激活的自定义路径。
+    save_profile(Profile(id="inactive", name="历史配置", provider="cli_codex", cli_path=str(tmp_path / "missing" / "codex")))
+    initial = html.fromstring(client.get("/settings").content)
+    data = json.loads(initial.get_element_by_id("cli-workbench-data").text)
+    assert data["catalogs"]["cli_codex"]["pending"] is True
+    assert data["profiles"]["cli_codex"]["cli_path"] == str(codex_bin)
+
     catalog_resp = client.get("/api/cli/catalog?refresh=1")
     assert catalog_resp.status_code == 200
     codex_cat = catalog_resp.json()["catalogs"]["cli_codex"]
@@ -451,9 +459,7 @@ def test_settings_custom_cli_path_discovery_and_script_escape(client, csrf, tmp_
     page = client.get("/settings")
     assert page.status_code == 200
     assert "</script><img" not in page.text
-    match = re.search(r'<script type="application/json" id="cli-workbench-data">(.*?)</script>', page.text, flags=re.DOTALL)
-    assert match is not None
-    embedded = json.loads(match.group(1))
+    embedded = json.loads(html.fromstring(page.content).get_element_by_id("cli-workbench-data").text)
     assert embedded["profiles"]["cli_codex"]["model"] == xss_model
     assert embedded["catalogs"]["cli_codex"]["available"] is True
 
@@ -479,33 +485,21 @@ def test_execute_cli_oserror_marks_usage_and_operation_failed(tmp_path):
 
 
 def test_run_cli_prompt_offloads_build_command_off_event_loop(tmp_path, monkeypatch):
-    import time as time_mod
+    import threading
     from researcher import cli_providers
 
     codex_bin = _write_codex_fixture(tmp_path)
     profile = Profile(id="codex_async", name="Codex", provider="cli_codex", cli_path=str(codex_bin))
     orig_build = cli_providers._build_command
 
-    def slow_build(*args, **kwargs):
-        time_mod.sleep(0.15)
+    event_loop_thread = threading.get_ident()
+    build_threads = []
+
+    def record_build_thread(*args, **kwargs):
+        build_threads.append(threading.get_ident())
         return orig_build(*args, **kwargs)
 
-    monkeypatch.setattr(cli_providers, "_build_command", slow_build)
-
-    async def scenario():
-        ticks = 0
-
-        async def ticker():
-            nonlocal ticks
-            for _ in range(5):
-                await asyncio.sleep(0.02)
-                ticks += 1
-
-        tick_task = asyncio.create_task(ticker())
-        result = await run_cli_prompt(profile, "hello", timeout=15.0)
-        await tick_task
-        return result, ticks
-
-    result, ticks = asyncio.run(scenario())
+    monkeypatch.setattr(cli_providers, "_build_command", record_build_thread)
+    result = asyncio.run(run_cli_prompt(profile, "hello", timeout=15.0))
     assert "连接成功" in result.text
-    assert ticks == 5
+    assert build_threads and event_loop_thread not in build_threads

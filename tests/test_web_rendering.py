@@ -1,13 +1,18 @@
 import secrets
-from shutil import copytree
 from urllib.parse import urlsplit
 
 import pytest
 from lxml import html
 
 from researcher import db, research, station
-from researcher.app import HERE, load_templates
-from researcher.config import MODEL_STEPS, Profile, fingerprint, resolve_route, save_profile, settings, write_json
+from researcher.app import load_templates
+from researcher.config import (
+    MODEL_STEPS,
+    Profile,
+    resolve_route,
+    save_profile,
+    settings,
+)
 from researcher.ingest import benchmark
 from researcher.providers import Gateway
 from researcher.worker import claim_task
@@ -24,25 +29,13 @@ def settings_post(client, csrf, section, **values):
 
 
 def test_running_renderer_keeps_its_templates(tmp_path):
-    directory = tmp_path / "templates"
-    copytree(HERE / "templates", directory)
-    renderer = load_templates(directory)
-    for name in ("settings.html", "base.html", "ui.html"):
-        source = directory / name
-        original = source.read_text()
-        source.unlink()
-        assert renderer.env.loader.get_source(renderer.env, name)[0] == original
-
-
-@pytest.mark.parametrize(("path", "template"), [
-    ("/", "home.html"), ("/research", "research.html"), ("/admin/eval", "admin_eval.html"),
-    ("/admin/funnel", "admin_funnel.html"), ("/admin/sources", "admin_sources.html"),
-    ("/evidence", "evidence.html"), ("/compare", "compare.html"),
-])
-def test_core_pages_render(client, path, template):
-    response = client.get(path)
-    assert response.status_code == 200
-    assert response.template.name == template
+    (tmp_path / "page.html").write_text("{% include 'label.html' %}")
+    label = tmp_path / "label.html"
+    label.write_text("原版本")
+    renderer = load_templates(tmp_path)
+    label.write_text("更新版本")
+    assert renderer.get_template("page.html").render() == "原版本"
+    assert load_templates(tmp_path).get_template("page.html").render() == "更新版本"
 
 
 def test_selectbench_displays_legacy_report_without_estimated_usage(client):
@@ -58,9 +51,8 @@ def test_selectbench_displays_legacy_report_without_estimated_usage(client):
     assert response.status_code == 200
     document = html.fromstring(response.content)
     assert document.xpath("//a[@href=$path]", path=f"/tasks/{task}")
-    assert document.xpath("//th[normalize-space()='历史评测']")
     assert document.xpath("//td[normalize-space()='¥ 0']")
-    assert document.xpath("//details[summary='历史评测的模型配置与样本结果']/p[@class='meta']/text()") == ["条目预筛 prefilter · 条目评分 score"]
+    assert document.xpath("//p[contains(., 'prefilter') and contains(., 'score')]")
 
 
 def test_advanced_settings_forms_save_limits_timezone_and_research_quotas(client, csrf):
@@ -69,8 +61,8 @@ def test_advanced_settings_forms_save_limits_timezone_and_research_quotas(client
               "revise_requests": "17", "followup_requests": "16", "query_cache_hours": "8", "max_rounds": "10",
               "timeout_minutes": "42", "context_chunks": "20"}
     document = html.fromstring(client.get("/settings").content)
-    limits_form, = document.xpath("//details[@id='routes']/form[input[@name='section'][@value='limits']]")
-    quota_form, = document.xpath("//details[@id='routes']/details[summary='采集与深研细粒度配额']/form")
+    limits_form, = document.xpath("//form[input[@name='section'][@value='limits']]")
+    quota_form, = document.xpath("//form[@action='/settings/research'][.//input[@name='ingest_requests']]")
     assert not quota_form.xpath(".//input[@name='event_research_setting']")
     for form, values in ((limits_form, limits), (quota_form, quotas)):
         for name in values:
@@ -85,14 +77,14 @@ def test_advanced_settings_forms_save_limits_timezone_and_research_quotas(client
 
     document = html.fromstring(client.get("/settings").content)
     for name, value in {**limits, **quotas}.items():
-        assert document.xpath("//details[@id='routes']//input[@name=$name]/@value", name=name) == [value]
-    assert document.xpath("//aside[@id='sidebar']//small[starts-with(., '本机私有')]/text()") == ["本机私有 · Europe/London"]
-    region, = document.xpath("//section[@id='research']/form")
+        assert document.xpath("//input[@name=$name]/@value", name=name) == [value]
+    assert "Europe/London" in document.get_element_by_id("sidebar").text_content()
+    region, = document.xpath("//form[@action='/settings/research'][.//input[@name='automatic_event_research']]")
     assert region.xpath(".//input[@name='automatic_event_research'][@checked]")
-    assert region.xpath(".//details[summary='本地知识检索模型']")
+    assert region.xpath(".//input[@name='device']")
 
 
-def test_settings_renders_default_config(client, csrf):
+def test_settings_renders_default_config(client):
     response = client.get("/settings")
     assert response.status_code == 200
     assert response.template.name == "settings.html"
@@ -101,14 +93,7 @@ def test_settings_renders_default_config(client, csrf):
     assert document.xpath("//input[@name='daily_cost']/@value") == [""]
     assert document.xpath("//input[@name='monthly_cost']/@value") == [""]
     assert {item["step"] for item in response.context["routes"]} == set(MODEL_STEPS)
-    assert "尚未配置模型" in response.text
-
-
-def test_setting_alias_preserves_query(client):
-    response = client.get("/setting?notice=ready")
-    assert response.status_code == 200
-    assert [item.status_code for item in response.history] == [308]
-    assert response.url.path == "/settings" and response.context["notice"] == "ready"
+    assert not settings()["active_profile"]
 
 
 @pytest.mark.parametrize("preset", ["eco", "balanced", "deep"])

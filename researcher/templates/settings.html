@@ -44,6 +44,7 @@
           <input type="search" data-cli-search placeholder="搜索全部 CLI Agent 与模型…" autocomplete="off">
           <button type="button" class="cli-refresh-btn" data-cli-refresh title="重新扫描本机 CLI 与模型目录" aria-label="刷新模型目录">↻</button>
         </div>
+        <p class="field-help" data-cli-status role="status" hidden></p>
         <div class="cli-grid">
           <div class="cli-rail" role="tablist" aria-label="本机 CLI Agent" data-cli-rail>
             {% for key, cat in cli_catalogs.items() %}
@@ -51,7 +52,7 @@
               <span class="cli-rail-dot {{ 'is-online' if cat.available else '' }}"></span>
               <span class="cli-rail-meta">
                 <strong>{{ 'Codex' if key == 'cli_codex' else 'Antigravity' if key == 'cli_antigravity' else 'CodeBuddy' }}</strong>
-                <small class="mono">{{ cat.version or ('未安装' if not cat.available else cat.command) }}</small>
+                <small class="mono">{{ '待检测' if cat.pending else cat.version or ('未检测到' if not cat.available else cat.command) }}</small>
               </span>
             </button>
             {% endfor %}
@@ -75,7 +76,7 @@
             <input type="hidden" name="reasoning_effort" value="" data-cli-input-effort>
             <input type="hidden" name="activate" value="yes">
             <div class="cli-footer-actions">
-              <button type="submit" class="button primary" data-cli-submit>{{ icon('check') }}保存并启用该 CLI（统一 6 槽位）</button>
+              <button type="submit" class="button primary" data-cli-submit>{{ icon('check') }}保存并启用该 CLI（全部模型步骤）</button>
             </div>
             <details class="cli-advanced">
               <summary>高级：自定义可执行文件路径（可选）</summary>
@@ -163,7 +164,7 @@
       <form action="/settings" method="post" class="stack-form section-space">{{ token() }}<input type="hidden" name="section" value="routes">
         <h3>模型槽位覆盖</h3>
         {% if active_cli %}
-        <p class="field-help">当前已启用单 CLI 统一驱动模式（<strong>{{ active_cli.name }}</strong> · {{ presets[active_cli.provider].name }}），全部 6 个槽位统一通过该 CLI 入口执行。各槽位的思考强度与输出上限仍可分别调整；切回 API 模型后将恢复多模型分层与槽位覆盖。</p>
+        <p class="field-help">当前使用 <strong>{{ active_cli.name }}</strong> · {{ presets[active_cli.provider].name }} 执行全部 {{ routes|length }} 个步骤。每个步骤可单独调整思考强度和输出上限。切换到 API 后恢复各步骤的模型配置。</p>
         {% endif %}
         <input type="hidden" name="override_switches" value="yes">
         {% set efforts=[('disabled','关闭'),('none','None'),('minimal','Minimal'),('low','Low'),('medium','Medium'),('high','High'),('xhigh','Extra high'),('max','Max'),('ultra','Ultra'),('default','服务商默认')] %}
@@ -202,6 +203,13 @@
     <section class="panel" id="operation">
       <div class="panel-head"><h2>{{ icon('terminal') }}本机运行</h2><span class="badge dot tone-{{ 'success' if worker_alive else 'warning' }}">{{ '后台研究服务运行中' if worker_alive else '后台研究服务未运行' }}</span></div>
       <p>网站与后台研究服务需要同时运行。关闭浏览器不影响已经启动的后台服务。</p>
+      <dl class="usage-list section-space">
+        <div><dt>网站版本</dt><dd class="mono">{{ runtime.build_id }}</dd></div>
+        <div><dt>后台版本</dt><dd class="mono">{{ runtime.worker_build or '暂无记录' }}</dd></div>
+        <div><dt>数据库版本</dt><dd>{{ runtime.schema_version }}</dd></div>
+        <div><dt>最近心跳</dt><dd>{{ runtime.heartbeat|localtime if runtime.heartbeat else '暂无记录' }}</dd></div>
+        <div><dt>任务队列</dt><dd><a href="/tasks?status=active">{{ runtime.queued }} 个等待中 · {{ runtime.running }} 个执行中</a></dd></div>
+      </dl>
       <p class="muted">在项目目录运行：</p>
       <pre><code>.venv/bin/researcher run</code></pre>
       <p>后台常驻与开机登录后启动：</p>

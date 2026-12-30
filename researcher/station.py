@@ -3,12 +3,12 @@ import json
 import re
 import unicodedata
 from contextlib import nullcontext
+from urllib.parse import unquote, urlsplit
 
 from . import db
 from .industry import selection
 from .providers import ResearchError, source_url
 
-ENTITY_KINDS = {"厂商", "产品", "应用场景", "技术路线", "软件生态"}
 PURPOSES = {"行业竞争", "部署决策"}
 LABELS = {"公开披露", "厂商宣称", "分析判断", "待核实"}
 
@@ -48,15 +48,104 @@ def link_document(connection, document_id, task_id, version_id):
     connection.execute("INSERT INTO document_task_links(document_id,task_id,recorded_version_id) VALUES(?,?,?) "
                        "ON CONFLICT(document_id,task_id) DO UPDATE SET recorded_version_id=excluded.recorded_version_id",
                        (document_id, task_id, version_id))
+    from .atlas_jobs import CURRENT, queue_version
+    if connection.execute("""SELECT 1 FROM tasks WHERE id=? AND kind IN
+            ('feed','interactive','event_research','onboard','question','followup','revise')""",(task_id,)).fetchone() and connection.execute(CURRENT,(version_id,)).fetchone():
+        queue_version(connection,version_id)
 
 
-def save_document(source, task_id):
+def document_title(title, url, document_id, version_id):
+    filename = unquote(urlsplit(url).path.rstrip("/").rsplit("/", 1)[-1])
+    return ((title or "").strip() or filename.strip() or f"文档 #{document_id}（版本 #{version_id}）")[:300]
+
+
+def repair_catalog(c):
+    from .atlas import audit, refresh_conflicts
+    from .document_text import blocked_body, html_content
+
+    for row in c.execute("""SELECT d.id,d.url,v.id vid FROM documents d JOIN document_versions v
+            ON v.document_id=d.id AND v.content_hash=d.content_hash WHERE trim(d.title)=''""").fetchall():
+        snapshot = c.execute("""SELECT body FROM source_snapshots WHERE version_id=?
+            AND content_type LIKE '%html%' AND length(body)>0 ORDER BY id DESC LIMIT 1""", (row["vid"],)).fetchone()
+        metadata = html_content(snapshot[0])[1] if snapshot else ""
+        title = document_title(metadata, row["url"], row["id"], row["vid"])
+        c.execute("UPDATE documents SET title=? WHERE id=?", (title, row["id"]))
+        c.execute("UPDATE document_chunks SET heading=? WHERE version_id=? AND trim(heading)=''", (title,row["vid"]))
+    for row in c.execute("""SELECT v.id,v.content FROM document_versions v WHERE v.extent LIKE '%原文%'
+                           AND length(v.content)<3000""").fetchall():
+        if issue := blocked_body(row["content"]):
+            c.execute("UPDATE document_versions SET extent='获取失败',verification=? WHERE id=?", (issue,row["id"]))
+            c.execute("UPDATE documents SET extent='获取失败',verification=? WHERE (id,content_hash) IN "
+                      "(SELECT document_id,content_hash FROM document_versions WHERE id=?)", (issue,row["id"]))
+            c.execute("DELETE FROM industry_queue WHERE version_id=?", (row["id"],))
+            c.execute("UPDATE industry_sources SET message=? WHERE version_id=?", (issue,row["id"]))
+    for node in c.execute("SELECT * FROM entities WHERE kind='软件版本' AND canonical_entity_id IS NULL").fetchall():
+        releases = c.execute("SELECT id,subject FROM current_facts WHERE object=? AND predicate='发布版本'", (node["id"],)).fetchall()
+        owners = {r["subject"] for r in releases}
+        if len(owners) == 1:
+            c.execute("UPDATE OR IGNORE entities SET variant=? WHERE id=?", (software_scope(owners.pop()),node["id"]))
+        elif owners:
+            for r in releases:
+                target = entity("软件版本",node["name"],brand=node["brand"],software_id=r["subject"],connection=c)
+                c.execute("UPDATE facts SET object=?,revision=revision+1 WHERE id=?", (target,r["id"]))
+                audit(c,"绑定所属软件",fact=r["id"])
+            for r in c.execute("UPDATE facts SET status='pending',reason='所属软件待核对',revision=revision+1 "
+                               "WHERE status='published' AND manual=0 AND (subject=? OR object=?) RETURNING id", (node["id"],node["id"])).fetchall():
+                audit(c,"所属软件待核对",fact=r[0])
+
+    for row in c.execute("SELECT id FROM facts WHERE status='pending'").fetchall():
+        refresh_conflicts(c, row["id"])
+
+
+def release_key(name, owner):
+    """仅规范完整的数字版本，保留预发布标识及其他后缀。"""
+    key = entity_key(name)
+    label = entity_key(owner)
+    if key.startswith(label + " "):
+        key = key[len(label):].strip()
+    return key.removeprefix("v") if re.fullmatch(r"v?\d+(?:\.\d+)+", key) else key
+
+
+VERSION_RELATIONS = {"发布版本", "关联版本"}
+VERSION_OWNERS = """SELECT subject software_id,object version_id,id fact_id
+                    FROM current_facts WHERE predicate IN ('发布版本','关联版本')"""
+
+
+def full_version_name(key):
+    return bool(re.search(r"[a-zA-Z\u3400-\u9fff].*?\d+(?:\.\d+)+", key.removeprefix("v")))
+
+
+def release_match(tx, key, brand, owner=None):
+    targets = set()
+    for row in tx.execute(f"""WITH owners AS ({VERSION_OWNERS})
+            SELECT e.id,e.name,e.brand,s.software_id,o.name owner FROM owners s
+            JOIN entities e ON e.id=s.version_id JOIN entities o ON o.id=s.software_id
+            WHERE (? IS NULL OR s.software_id=?) AND (?='' OR e.brand='' OR e.brand=?)
+            AND e.id NOT IN (SELECT version_id FROM owners GROUP BY version_id
+                             HAVING count(DISTINCT software_id)>1)""",
+            (owner, owner, brand, brand)):
+        label = entity_key(row["owner"])
+        if not owner and not (key.startswith(label+" ") or
+                              entity_key(row["name"]) == key and (label in key or full_version_name(key))):
+            continue
+        if release_key(key, label) == release_key(row["name"], label):
+            targets.add(row["id"])
+    if len(targets) > 1:
+        raise ValueError("同名版本存在多个档案，请核对所属软件和版本")
+    return next(iter(targets), None)
+
+
+def software_scope(identifier):
+    return f"软件 #{identifier}"
+
+
+def save_document(source, task_id, *, transaction=None, pages=(), chunks=()):
     from .continuity import canonical_url
     original_url = source_url(source.url)
     url = canonical_url(original_url)
     content_hash = hashlib.sha256(source.content.encode()).hexdigest()
     timestamp = db.now()
-    with db.transaction() as connection:
+    with (nullcontext(transaction) if transaction is not None else db.transaction()) as connection:
         previous = connection.execute("SELECT d.* FROM source_aliases a JOIN documents d ON d.id=a.document_id WHERE a.url IN (?,?) LIMIT 1", (url, original_url)).fetchone()
         if not previous:
             previous = connection.execute("SELECT * FROM documents WHERE url=?", (url,)).fetchone()
@@ -66,25 +155,40 @@ def save_document(source, task_id):
         connection.execute(
             "INSERT INTO documents(url,title,published_at,first_seen_at,last_fetched_at,extent,content,content_hash) VALUES(?,?,?,?,?,?,?,?) "
             "ON CONFLICT(url) DO NOTHING",
-            (url, source.title[:300], source.published_at, timestamp, timestamp, source.extent, source.content, content_hash),
+            (url, (source.title or "")[:300], source.published_at, timestamp, timestamp, source.extent, source.content, content_hash),
         )
         document_id = connection.execute("SELECT id FROM documents WHERE url=?", (url,)).fetchone()[0]
         for alias in {original_url, canonical_url(original_url), url}:
             connection.execute("INSERT OR IGNORE INTO source_aliases(url,document_id) VALUES(?,?)", (alias, document_id))
         if previous and not preserve:
-            connection.execute("UPDATE documents SET title=?,published_at=coalesce(?,published_at),last_fetched_at=?,extent=?,content=?,content_hash=? WHERE id=?", (source.title[:300], source.published_at, timestamp, source.extent, source.content, content_hash, document_id))
+            changed = previous["content_hash"] != content_hash
+            connection.execute("UPDATE documents SET title=?,published_at=coalesce(?,published_at),last_fetched_at=?,extent=?,content=?,content_hash=?,"
+                               "verified_at=CASE WHEN ? THEN NULL ELSE verified_at END,verification=CASE WHEN ? THEN '未核验' ELSE verification END WHERE id=?",
+                               ((source.title or "")[:300], source.published_at, timestamp, source.extent, source.content, content_hash, changed, changed, document_id))
         connection.execute(
-            "INSERT OR IGNORE INTO document_versions(document_id,content_hash,content,extent,fetched_at,verification) VALUES(?,?,?,?,?,?)",
+            "INSERT INTO document_versions(document_id,content_hash,content,extent,fetched_at,verification) VALUES(?,?,?,?,?,?) "
+            "ON CONFLICT(document_id,content_hash) DO UPDATE SET extent=excluded.extent,fetched_at=excluded.fetched_at,"
+            "verification=CASE WHEN verified_at IS NULL THEN excluded.verification ELSE verification END "
+            "WHERE instr(excluded.extent,'原文') AND NOT instr(document_versions.extent,'原文')",
             (document_id, content_hash, source.content, source.extent, timestamp, "已保存原文，未人工核验" if "原文" in source.extent else "未核对原网页"),
         )
         version_id = connection.execute("SELECT id FROM document_versions WHERE document_id=? AND content_hash=?", (document_id, content_hash)).fetchone()[0]
+        title = document_title(source.title, url, document_id, version_id)
+        if not preserve:
+            connection.execute("UPDATE documents SET title=? WHERE id=?", (title,document_id))
         if task_id is not None:
             link_document(connection, document_id, task_id, version_id)
         connection.execute("INSERT OR IGNORE INTO ingestion_queue(version_id,task_id,updated_at) VALUES(?,?,?)", (version_id, task_id, timestamp))
-    if previous and not preserve and previous["extent"] == source.extent and previous["content_hash"] != content_hash:
-        from .knowledge import invalidate
-        invalidate(document_id, "同一来源的内容版本发生变化，需要重新检查相关知识")
-        db.execute("UPDATE research_cache SET status='expired' WHERE kind='search_web' AND status='success' AND EXISTS (SELECT 1 FROM json_each(outputs_json,'$.sources') s JOIN source_aliases a ON a.url=json_extract(s.value,'$.url') WHERE a.document_id=?)", (document_id,))
+        if previous and not preserve and previous["content_hash"] != content_hash:
+            from .atlas import migrate_evidence
+            from .ingest.discoveries import sync_manual_events
+            from .knowledge import invalidate
+            for row in chunks:
+                save_document_chunk(connection,version_id,row["position"],row["start"],row["page"],title,row["content"])
+            migrate_evidence(connection, previous, version_id, source.content, title, pages)
+            invalidate(document_id, "同一来源的内容版本发生变化，需要重新检查相关知识", connection=connection)
+            sync_manual_events(connection, document_id)
+            connection.execute("UPDATE research_cache SET status='expired' WHERE kind='search_web' AND status='success' AND EXISTS (SELECT 1 FROM json_each(outputs_json,'$.sources') s JOIN source_aliases a ON a.url=json_extract(s.value,'$.url') WHERE a.document_id=?)", (document_id,))
     return document_id, version_id
 
 
@@ -129,15 +233,28 @@ def save_claim(document_id, version_id, statement, excerpt, label, *, manual_exc
         return claim_id
 
 
-def product_model(name):
-    value = normalized(unicodedata.normalize("NFKC", name))
-    value = re.sub(r"[‐‑–—]", "-", value)
-    value = re.sub(r"[\s-]+(?:dnpu|npu|soc|chip)$", "", value)
-    match = re.fullmatch(r"([a-z]{2,24})(?:[ -]([a-z]{1,8}))?[ -]?(\d+[a-z0-9]*)", value)
-    if not match:
-        return None
-    prefix, series, model = match.groups()
-    return prefix + (series or ""), model
+def verify_claim(connection, claim, choice):
+    from .ingest.discoveries import sync_manual_events
+    from .knowledge import invalidate
+
+    verified_at = None if choice == "待核实" else db.now()
+    connection.execute("UPDATE claims SET verification=?,verified_at=? WHERE id=?", (choice, verified_at, claim["id"]))
+    sync_manual_events(connection, claim["document_id"])
+    if choice == "人工核对发现不符":
+        invalidate(claim["document_id"], "人工核对发现原文与既有说法不符", connection=connection)
+
+    version = claim["document_version_id"]
+    latest = connection.execute("""SELECT max(verified_at) FROM claims
+        WHERE document_version_id=? AND verification='人工核对原网页摘录'""", (version,)).fetchone()[0]
+    connection.execute("""UPDATE document_versions SET verified_at=?, verification=CASE
+        WHEN ? IS NOT NULL THEN '至少一条摘录已人工核对'
+        WHEN instr(extent,'原文') THEN '已保存原文，未人工核验' ELSE '未核对原网页' END
+        WHERE id=? AND (? IS NOT NULL OR verification='至少一条摘录已人工核对')""",
+        (latest, latest, version, latest))
+    connection.execute("""UPDATE documents SET verified_at=?,verification=?
+        WHERE id=? AND content_hash=(SELECT content_hash FROM document_versions WHERE id=?)
+        AND (? IS NOT NULL OR verification='至少一条摘录已人工核对')""",
+        (latest, "至少一条摘录已人工核对" if latest else "未核验", claim["document_id"], version, latest))
 
 
 def canonical_entity_id(connection, identifier):
@@ -145,273 +262,49 @@ def canonical_entity_id(connection, identifier):
     return row[0] if row else None
 
 
-def product_owners(connection, item):
-    owners = {row[0] for row in connection.execute(
-        "SELECT r.from_entity_id FROM relations r JOIN entities e ON e.id=r.from_entity_id "
-        "WHERE r.to_entity_id=? AND r.relation_type='提供产品' AND e.kind='厂商'", (item["id"],))}
-    if item["parent_id"] is not None:
-        owners.add(item["parent_id"])
-    return owners
-
-
-def entity(kind, name, state="active", parent_id=None, summary="", *, connection=None):
-    if kind not in ENTITY_KINDS or not name.strip():
+def entity(kind, name, state="active", summary="", *, brand="", variant="", connection=None, origin="", software_id=None):
+    from .atlas import KINDS, vendor_names
+    if kind not in KINDS or not name.strip():
         raise ValueError("研究对象类别或名称无效")
-    key = entity_key(name)
-    raw_key = normalized(name)
+    key, brand, variant = map(entity_key, (name, brand, variant))
     timestamp = db.now()
-    with (db.transaction() if connection is None else nullcontext(connection)) as connection:
-        if parent_id is not None:
-            parent_id = canonical_entity_id(connection, parent_id)
-        exact = connection.execute(
-            "SELECT id FROM entities WHERE kind=? AND normalized_name IN (?,?) AND state!='archived' ORDER BY canonical_entity_id IS NOT NULL,id LIMIT 1",
-            (kind, key, raw_key),
-        ).fetchone()
-        alias = connection.execute(
-            "SELECT a.entity_id FROM entity_aliases a JOIN entities e ON e.id=a.entity_id WHERE a.normalized_name IN (?,?) AND e.kind=? LIMIT 1",
-            (key, raw_key, kind),
-        ).fetchone()
-        if exact or alias:
-            identifier = canonical_entity_id(connection, (exact or alias)[0])
-            connection.execute("UPDATE entities SET updated_at=?,parent_id=coalesce(parent_id,?) WHERE id=?",
-                               (timestamp, parent_id, identifier))
-            return identifier
-        if kind == "产品":
-            model = product_model(name)
-            if model:
-                candidates = [row for row in connection.execute("SELECT * FROM entities WHERE kind='产品' AND canonical_entity_id IS NULL AND state!='archived'")
-                              if product_model(row["name"]) == model]
-                if len(candidates) == 1:
-                    candidate = candidates[0]
-                    owners = product_owners(connection, candidate) | ({parent_id} if parent_id else set())
-                    if len(owners) <= 1:
-                        connection.execute("INSERT OR IGNORE INTO entity_aliases(normalized_name,name,entity_id) VALUES(?,?,?)",
-                                           (key, name.strip(), candidate["id"]))
-                        connection.execute("UPDATE entities SET updated_at=?,parent_id=coalesce(parent_id,?) WHERE id=?",
-                                           (timestamp, parent_id, candidate["id"]))
-                        return candidate["id"]
-        connection.execute(
-            "INSERT INTO entities(kind,name,normalized_name,summary,parent_id,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?) "
-            "ON CONFLICT(kind,normalized_name) DO UPDATE SET updated_at=excluded.updated_at,parent_id=coalesce(entities.parent_id,excluded.parent_id)",
-            (kind, name.strip(), key, summary, parent_id, state, timestamp, timestamp),
-        )
-        return connection.execute("SELECT id FROM entities WHERE kind=? AND normalized_name=?", (kind, key)).fetchone()[0]
+    with (db.transaction() if connection is None else nullcontext(connection)) as tx:
+        if kind == "软件版本":
+            owner = None
+            if software_id or re.fullmatch(r"软件\s*#\d+", variant):
+                owner = canonical_entity_id(tx, software_id or int(variant.split("#")[1]))
+                if not tx.execute("SELECT 1 FROM entities WHERE id=? AND kind='软件' AND state='active'", (owner,)).fetchone():
+                    raise ValueError("所属软件不存在")
+                variant = software_scope(owner)
+            if match := release_match(tx, key, brand, owner):
+                return match
+            if not owner and not full_version_name(key):
+                raise ValueError("软件版本需要所属软件或软件全名与完整版本号")
+        names = vendor_names(tx)
+        def equivalents(value):
+            canonical = names.get(value, value)
+            return encode(sorted({canonical, value} | {k for k, v in names.items() if v == canonical}))
 
-
-def merge_preview(connection, duplicate_id, target_id):
-    duplicate_id, target_id = (canonical_entity_id(connection, identifier) for identifier in (duplicate_id, target_id))
-    duplicate = connection.execute("SELECT * FROM entities WHERE id=?", (duplicate_id,)).fetchone()
-    target = connection.execute("SELECT * FROM entities WHERE id=?", (target_id,)).fetchone()
-    if not duplicate or not target or duplicate_id == target_id or duplicate["kind"] != target["kind"]:
-        return None
-    return {
-        "duplicate": dict(duplicate),
-        "target": dict(target),
-        "fields": connection.execute("SELECT count(*) FROM entity_fields WHERE entity_id=?", (duplicate_id,)).fetchone()[0],
-        "relations": connection.execute("SELECT count(*) FROM relations WHERE from_entity_id=? OR to_entity_id=?", (duplicate_id, duplicate_id)).fetchone()[0],
-        "events": connection.execute("SELECT count(*) FROM event_entities WHERE entity_id=?", (duplicate_id,)).fetchone()[0],
-        "knowledge": connection.execute("SELECT count(*) FROM knowledge_items WHERE entity_id=?", (duplicate_id,)).fetchone()[0],
-        "sdk_releases": connection.execute("SELECT count(*) FROM sdk_releases WHERE entity_id=?", (duplicate_id,)).fetchone()[0],
-    }
-
-
-def merge_entity(connection, duplicate_id, target_id):
-    duplicate_id, target_id = (canonical_entity_id(connection, identifier) for identifier in (duplicate_id, target_id))
-    if not duplicate_id or not target_id or duplicate_id == target_id:
-        raise ValueError("请选择两条不同的对象记录")
-    duplicate, target = (connection.execute("SELECT * FROM entities WHERE id=?", (identifier,)).fetchone()
-                         for identifier in (duplicate_id, target_id))
-    if not duplicate or not target or target["state"] == "archived":
-        raise ValueError("归并目标必须是未归档的对象")
-    if duplicate["kind"] != target["kind"]:
-        raise ValueError("只能归并同一类别的对象，请先调整对象类别")
-    owners = set()
-    if target["kind"] == "产品":
-        owners = product_owners(connection, duplicate) | product_owners(connection, target)
-        if len(owners) > 1:
-            raise ValueError("两条产品记录的归属厂商不同或存疑")
-        models = [product_model(row["name"]) for row in (duplicate, target)]
-        if all(models) and models[0][0] == models[1][0] and models[0] != models[1]:
-            raise ValueError("同一型号前缀下的产品代号不同，无法归并")
-
-    tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    connection.execute("""INSERT OR IGNORE INTO entity_claims(entity_id,claim_id)
-                           SELECT ?,claim_id FROM (
-                             SELECT claim_id FROM entity_claims WHERE entity_id=?
-                             UNION SELECT claim_id FROM entity_fields WHERE entity_id=?
-                             UNION SELECT claim_id FROM relations WHERE from_entity_id=? OR to_entity_id=?
-                           ) WHERE claim_id IS NOT NULL""",
-                       (target_id, duplicate_id, duplicate_id, duplicate_id, duplicate_id))
-    connection.execute("""INSERT INTO entity_fields(entity_id,field_name,value,claim_id,updated_at)
-                           SELECT ?,field_name,value,claim_id,updated_at FROM entity_fields WHERE entity_id=?
-                           ON CONFLICT(entity_id,field_name,value) DO UPDATE
-                           SET claim_id=coalesce(entity_fields.claim_id,excluded.claim_id)""", (target_id, duplicate_id))
-    if "sdk_releases" in tables:
-        connection.execute("""INSERT OR IGNORE INTO sdk_releases(entity_id,version,released_at,target_chips,compiler_runtime,operator_changes,quantization_support,model_coverage,performance_notes,claim_id,event_id,created_at,updated_at)
-                               SELECT ?,version,released_at,target_chips,compiler_runtime,operator_changes,quantization_support,model_coverage,performance_notes,claim_id,event_id,created_at,updated_at
-                               FROM sdk_releases WHERE entity_id=?""", (target_id, duplicate_id))
-    connection.execute("""WITH moved AS (
-                             SELECT CASE WHEN from_entity_id=:old THEN :target ELSE from_entity_id END AS a,
-                                    CASE WHEN to_entity_id=:old THEN :target ELSE to_entity_id END AS b,
-                                    relation_type,explanation,claim_id,created_at
-                             FROM relations WHERE from_entity_id=:old OR to_entity_id=:old
-                           ) INSERT INTO relations(from_entity_id,to_entity_id,relation_type,explanation,claim_id,created_at)
-                           SELECT a,b,relation_type,explanation,claim_id,created_at FROM moved WHERE a!=b
-                           ON CONFLICT(from_entity_id,to_entity_id,relation_type) DO UPDATE
-                           SET claim_id=coalesce(relations.claim_id,excluded.claim_id)""", {"old": duplicate_id, "target": target_id})
-    connection.execute("""INSERT INTO event_entities(event_id,entity_id,feed_only)
-                           SELECT event_id,?,feed_only FROM event_entities WHERE entity_id=?
-                           ON CONFLICT(event_id,entity_id) DO UPDATE SET feed_only=min(feed_only,excluded.feed_only)""",
-                       (target_id, duplicate_id))
-    for table in ("entity_claims", "entity_fields", "event_entities", *(("sdk_releases",) if "sdk_releases" in tables else ())):
-        connection.execute(f"DELETE FROM {table} WHERE entity_id=?", (duplicate_id,))
-    connection.execute("DELETE FROM relations WHERE from_entity_id=? OR to_entity_id=?", (duplicate_id, duplicate_id))
-    relink = [("entities", "parent_id"), ("feed_sources", "owner_entity_id"), ("feed_items", "owner_entity_id"),
-              ("knowledge_items", "entity_id"), ("knowledge_facets", "entity_id"), ("entity_aliases", "entity_id"),
-              ("entities", "canonical_entity_id")]
-    if "adoption_cases" in tables:
-        connection.execute("""
-            WITH moved AS (
-              SELECT topic_id,
-                     CASE WHEN vendor_entity_id=:old THEN :target ELSE vendor_entity_id END AS vendor_id,
-                     CASE WHEN product_entity_id=:old THEN :target ELSE product_entity_id END AS product_id,
-                     partner_name, partner_role, scenario, stage, evaluation_criteria, evidence_grade,
-                     summary, claim_id, created_at, updated_at
-              FROM adoption_cases
-              WHERE vendor_entity_id=:old OR product_entity_id=:old
-            )
-            INSERT INTO adoption_cases(topic_id,vendor_entity_id,product_entity_id,partner_name,partner_role,scenario,stage,evaluation_criteria,evidence_grade,summary,claim_id,created_at,updated_at)
-            SELECT topic_id,vendor_id,product_id,partner_name,partner_role,scenario,stage,evaluation_criteria,evidence_grade,summary,claim_id,created_at,updated_at FROM moved WHERE true
-            ON CONFLICT(coalesce(vendor_entity_id, 0), coalesce(product_entity_id, 0), partner_name, scenario, stage) DO UPDATE SET
-              topic_id=coalesce(adoption_cases.topic_id,excluded.topic_id),
-              partner_role=CASE WHEN adoption_cases.partner_role!='' THEN adoption_cases.partner_role ELSE excluded.partner_role END,
-              evaluation_criteria=CASE WHEN adoption_cases.evaluation_criteria!='' THEN adoption_cases.evaluation_criteria ELSE excluded.evaluation_criteria END,
-              claim_id=coalesce(adoption_cases.claim_id,excluded.claim_id),
-              updated_at=max(adoption_cases.updated_at,excluded.updated_at)
-        """, {"old": duplicate_id, "target": target_id})
-        connection.execute("DELETE FROM adoption_cases WHERE vendor_entity_id=? OR product_entity_id=?", (duplicate_id, duplicate_id))
-    for table, column in relink:
-        connection.execute(f"UPDATE {table} SET {column}=? WHERE {column}=?", (target_id, duplicate_id))
-    connection.execute("UPDATE annotations SET target_id=? WHERE target_kind='entity' AND target_id=?", (target_id, duplicate_id))
-    connection.execute("UPDATE research_questions SET target_id=? WHERE target_kind='entity' AND target_id=?", (target_id, duplicate_id))
-    for alias_key in {duplicate["normalized_name"], entity_key(duplicate["name"])}:
-        connection.execute("INSERT INTO entity_aliases(normalized_name,name,entity_id) VALUES(?,?,?) "
-                           "ON CONFLICT(normalized_name) DO UPDATE SET entity_id=excluded.entity_id", (alias_key, duplicate["name"], target_id))
-    connection.execute("UPDATE entities SET state='archived',followed=0,canonical_entity_id=?,normalized_name=?,updated_at=? WHERE id=?",
-                       (target_id, f"{duplicate['normalized_name']}#merged-{duplicate_id}", db.now(), duplicate_id))
-    connection.execute("""UPDATE entities SET followed=max(followed,?),parent_id=coalesce(?,nullif(parent_id,id)),
-                           state=CASE WHEN ?='active' THEN 'active' ELSE state END,
-                           summary=CASE WHEN summary='' THEN ? ELSE summary END,updated_at=? WHERE id=?""",
-                       (duplicate["followed"], next(iter(owners), None), duplicate["state"], duplicate["summary"], db.now(), target_id))
-    return target_id
-
-
-def merge_product(connection, duplicate_id, target_id):
-    return merge_entity(connection, duplicate_id, target_id)
-
-
-def reclassify_entity(connection, entity_id, new_kind):
-    if new_kind not in ENTITY_KINDS:
-        raise ValueError("研究对象类别无效")
-    item = connection.execute("SELECT * FROM entities WHERE id=? AND canonical_entity_id IS NULL", (entity_id,)).fetchone()
-    if not item:
-        raise ValueError("对象不存在或已归并")
-    if item["kind"] == new_kind:
-        return entity_id
-    key = entity_key(item["name"])
-    existing = connection.execute("SELECT id FROM entities WHERE kind=? AND normalized_name IN (?,?) AND id!=? AND state!='archived' LIMIT 1",
-                                  (new_kind, key, item["normalized_name"], entity_id)).fetchone()
-    if existing:
-        raise ValueError("目标类别下已存在同名对象，请先归并或更改名称")
-    connection.execute("UPDATE entities SET kind=?,normalized_name=?,parent_id=CASE WHEN ?='产品' THEN parent_id ELSE NULL END,updated_at=? WHERE id=?",
-                       (new_kind, key, new_kind, db.now(), entity_id))
-    return entity_id
-
-
-def find_duplicate_candidates(connection=None):
-    rows = (db.query("SELECT * FROM entities WHERE state!='archived' AND canonical_entity_id IS NULL ORDER BY kind,id")
-            if connection is None else [dict(r) for r in connection.execute("SELECT * FROM entities WHERE state!='archived' AND canonical_entity_id IS NULL ORDER BY kind,id")])
-    pairs = []
-    by_kind = {}
-    for row in rows:
-        by_kind.setdefault(row["kind"], []).append(row)
-    for kind, items in by_kind.items():
-        for i, left in enumerate(items):
-            lk = entity_key(left["name"])
-            lm = product_model(left["name"]) if kind == "产品" else None
-            for right in items[i + 1:]:
-                rk = entity_key(right["name"])
-                rm = product_model(right["name"]) if kind == "产品" else None
-                reason = ""
-                if lk == rk:
-                    reason = "名称归一化后一致"
-                elif lm and rm and lm == rm:
-                    reason = "产品型号标识一致"
-                elif len(lk) >= 4 and len(rk) >= 4 and (lk in rk or rk in lk) and abs(len(lk) - len(rk)) <= 6:
-                    reason = "名称高度相近"
-                if reason:
-                    pairs.append({"left": left, "right": right, "kind": kind, "reason": reason})
-    return pairs
-
-
-def merge_existing_product_aliases(connection):
-    groups = {}
-    for item in connection.execute("SELECT * FROM entities WHERE kind='产品' AND state!='archived' ORDER BY length(normalized_name),id"):
-        model = product_model(item["name"])
-        if model:
-            groups.setdefault(model, []).append(item)
-    for items in groups.values():
-        if len(items) > 1 and len(set().union(*(product_owners(connection, item) for item in items))) <= 1:
-            for duplicate in items[1:]:
-                merge_entity(connection, duplicate["id"], items[0]["id"])
-
-
-def save_sdk_release(entity_id, version, *, released_at=None, target_chips="", compiler_runtime="",
-                     operator_changes="", quantization_support="", model_coverage="", performance_notes="",
-                     claim_id=None, event_id=None, connection=None):
-    now = db.now()
-    with (db.transaction() if connection is None else nullcontext(connection)) as connection:
-        entity_id = canonical_entity_id(connection, entity_id) or entity_id
-        connection.execute("""
-            INSERT INTO sdk_releases(entity_id,version,released_at,target_chips,compiler_runtime,operator_changes,quantization_support,model_coverage,performance_notes,claim_id,event_id,created_at,updated_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(entity_id,version) DO UPDATE SET
-              released_at=coalesce(excluded.released_at,sdk_releases.released_at),
-              target_chips=CASE WHEN excluded.target_chips!='' THEN excluded.target_chips ELSE sdk_releases.target_chips END,
-              compiler_runtime=CASE WHEN excluded.compiler_runtime!='' THEN excluded.compiler_runtime ELSE sdk_releases.compiler_runtime END,
-              operator_changes=CASE WHEN excluded.operator_changes!='' THEN excluded.operator_changes ELSE sdk_releases.operator_changes END,
-              quantization_support=CASE WHEN excluded.quantization_support!='' THEN excluded.quantization_support ELSE sdk_releases.quantization_support END,
-              model_coverage=CASE WHEN excluded.model_coverage!='' THEN excluded.model_coverage ELSE sdk_releases.model_coverage END,
-              performance_notes=CASE WHEN excluded.performance_notes!='' THEN excluded.performance_notes ELSE sdk_releases.performance_notes END,
-              claim_id=coalesce(excluded.claim_id,sdk_releases.claim_id),
-              event_id=coalesce(excluded.event_id,sdk_releases.event_id),
-              updated_at=excluded.updated_at
-        """, (entity_id, version.strip(), released_at, target_chips, compiler_runtime, operator_changes,
-              quantization_support, model_coverage, performance_notes, claim_id, event_id, now, now))
-
-
-def save_adoption_case(*, partner_name, scenario, stage, evidence_grade, summary, partner_role="",
-                       evaluation_criteria="", topic_id=None, vendor_entity_id=None, product_entity_id=None,
-                       claim_id=None, connection=None):
-    now = db.now()
-    with (db.transaction() if connection is None else nullcontext(connection)) as connection:
-        if vendor_entity_id is not None:
-            vendor_entity_id = canonical_entity_id(connection, vendor_entity_id)
-        if product_entity_id is not None:
-            product_entity_id = canonical_entity_id(connection, product_entity_id)
-        connection.execute("""
-            INSERT INTO adoption_cases(topic_id,vendor_entity_id,product_entity_id,partner_name,partner_role,scenario,stage,evaluation_criteria,evidence_grade,summary,claim_id,created_at,updated_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(coalesce(vendor_entity_id, 0), coalesce(product_entity_id, 0), partner_name, scenario, stage) DO UPDATE SET
-              topic_id=coalesce(excluded.topic_id,adoption_cases.topic_id),
-              partner_role=CASE WHEN excluded.partner_role!='' THEN excluded.partner_role ELSE adoption_cases.partner_role END,
-              evaluation_criteria=CASE WHEN excluded.evaluation_criteria!='' THEN excluded.evaluation_criteria ELSE adoption_cases.evaluation_criteria END,
-              evidence_grade=excluded.evidence_grade,
-              summary=excluded.summary,
-              claim_id=coalesce(excluded.claim_id,adoption_cases.claim_id),
-              updated_at=excluded.updated_at
-        """, (topic_id, vendor_entity_id, product_entity_id, partner_name.strip(), partner_role, scenario.strip(),
-              stage, evaluation_criteria, evidence_grade, summary.strip(), claim_id, now, now))
+        matches = tx.execute("""
+            SELECT DISTINCT coalesce(e.canonical_entity_id,e.id) FROM entities e
+            LEFT JOIN entity_aliases a ON e.id=a.entity_id AND a.brand=e.brand AND (a.origin=:origin OR (a.origin=\'\' AND e.kind=\'厂商\'))
+            WHERE e.kind=:kind AND (e.normalized_name IN (SELECT value FROM json_each(:keys))
+                OR a.normalized_name IN (SELECT value FROM json_each(:keys)))
+                AND e.brand IN (SELECT value FROM json_each(:brands)) AND e.variant=:variant
+        """, {"kind": kind, "keys": equivalents(key) if kind == "厂商" else encode([key]),
+              "origin": origin, "brands": equivalents(brand), "variant": variant}).fetchall()
+        if len(matches) > 1:
+            exact = tx.execute("""SELECT coalesce(canonical_entity_id,id) FROM entities
+                WHERE kind=? AND normalized_name=? AND brand=? AND variant=?""", (kind,key,brand,variant)).fetchone()
+            if exact:
+                return exact[0]
+            raise ValueError("存在多个同名对象，需要核对身份")
+        if matches:
+            return matches[0][0]
+        return tx.execute("""
+            INSERT INTO entities(kind,name,normalized_name,state,summary,brand,variant,created_at,updated_at)
+            VALUES(?,?,?,?,?,?,?,?,?)
+        """, (kind,name.strip(),key,state,summary,brand,variant,timestamp,timestamp)).lastrowid
 
 
 def sync_event_tags(connection, event_id, event_type, extra_tags=()):
@@ -453,6 +346,8 @@ def add_event(item, claim_ids, entity_ids, topic_ids, existing_event_id=None):
                 (key, item["event_type"], item["title"], item["what_happened"], item["why_important"], item.get("competitive_impact", ""), item.get("occurred_at"), publication, item.get("importance", 1), int(item.get("background", False)), db.now(), db.now(), item.get("version", "")),
             )
             event_id = cursor.lastrowid
+            if item.get("pending_verification"):
+                connection.execute("UPDATE events SET state='pending' WHERE id=?",(event_id,))
         connection.execute("INSERT OR IGNORE INTO event_aliases(identity_key,event_id) VALUES(?,?)", (key, event_id))
         sync_event_tags(connection, event_id, item["event_type"], item.get("tags"))
         for claim_id in claim_ids:

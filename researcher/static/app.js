@@ -8,13 +8,32 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
-  // Orca 风格本机 CLI Agent 三栏交互面板
+  const predicate = document.querySelector("#add-fact [name=predicate]");
+  if (predicate) {
+    const describe = () => {
+      const hint = {"规格":"主体与对象须相同，参数需填写 field、value","兼容设备":"参数需填写验证依据 level","参与方":"参数需填写角色 role","发布版本":"主体为软件，目标为已发布版本","关联版本":"参数 role 填写版本用途，例如最低版本、开发分支或测试版本"};
+      document.querySelector("#add-fact [data-required]").textContent = hint[predicate.value] || "请填写关系双方、片段编号、引文和核对说明";
+    };
+    predicate.addEventListener("change",describe);
+    describe();
+  }
+  const owners = document.querySelector("[data-owner-query]");
+  if (owners) {
+    owners.oninput = () => document.querySelectorAll("[data-owner]").forEach(row=>{
+      row.hidden = !row.textContent.toLowerCase().includes(owners.value.trim().toLowerCase());
+    });
+    for (const button of document.querySelectorAll("[data-choose]")) button.onclick = () => {
+      document.querySelectorAll("input[list=entity-targets]").forEach(input=>{ input.value=button.dataset.choose; });
+      button.textContent="已选择 #"+button.dataset.choose;
+    };
+  }
   const cliRoot = document.querySelector("[data-cli-workbench]");
   const cliDataTag = document.getElementById("cli-workbench-data");
   if (cliRoot && cliDataTag) {
     const state = JSON.parse(cliDataTag.textContent);
     const searchInput = cliRoot.querySelector("[data-cli-search]");
     const refreshBtn = cliRoot.querySelector("[data-cli-refresh]");
+    const scanStatus = cliRoot.querySelector("[data-cli-status]");
     const rail = cliRoot.querySelector("[data-cli-rail]");
     const modelsBox = cliRoot.querySelector("[data-cli-models]");
     const effortsBox = cliRoot.querySelector("[data-cli-efforts]");
@@ -69,7 +88,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
     const currentModelEntry = (catalog) => {
       const models = (catalog && catalog.models) || [];
-      return models.find((m) => m.id === selectedModel) || models[0] || {id: "", label: "CLI 默认模型", efforts: ["default"]};
+      return models.find((m) => m.id === selectedModel) ||
+        {id: selectedModel, label: selectedModel ? "已保存的模型" : "CLI 默认模型", efforts: [selectedEffort]};
     };
 
     const renderRail = () => {
@@ -81,7 +101,7 @@ document.addEventListener("DOMContentLoaded", () => {
         const dot = btn.querySelector(".cli-rail-dot");
         if (dot) dot.classList.toggle("is-online", Boolean(cat.available));
         const small = btn.querySelector("small");
-        if (small) small.textContent = cat.version || (cat.available ? cat.command : "未安装");
+        if (small) small.textContent = cat.pending ? "待检测" : cat.version || (cat.available ? cat.command : "未检测到");
       });
     };
 
@@ -137,7 +157,8 @@ document.addEventListener("DOMContentLoaded", () => {
       if (!items.length) {
         const empty = document.createElement("div");
         empty.className = "cli-empty";
-        empty.textContent = term ? "未找到匹配的 CLI 模型" : "未读取到可选模型（请确认本机已安装并登录该 CLI）";
+        empty.textContent = state.catalogs[selectedProvider].pending ? "等待本机模型目录" :
+          term ? "未找到匹配的 CLI 模型" : "未读取到可选模型，请确认本机已安装并登录该 CLI";
         modelsBox.append(empty);
         return;
       }
@@ -217,7 +238,8 @@ document.addEventListener("DOMContentLoaded", () => {
       } else {
         const hint = document.createElement("span");
         hint.className = "muted";
-        hint.textContent = catalog && catalog.available ? "尚未保存，点击下方按钮即可保存并启用" : "未检测到该 CLI 可执行文件";
+        hint.textContent = catalog.pending ? "尚未检测" :
+          catalog.available ? "尚未保存，点击下方按钮即可保存并启用" : "未检测到该 CLI 可执行文件";
         verifyBox.append(hint);
       }
 
@@ -228,7 +250,8 @@ document.addEventListener("DOMContentLoaded", () => {
       const isCurrentActive = Boolean(saved && saved.id === state.active_profile_id);
       const savedMatch = saved ? findMatchingModel(catalog, saved.model || "", saved.reasoning_effort || "default") : null;
       const dirty = !saved || savedMatch.modelId !== selectedModel || savedMatch.effort !== selectedEffort || (saved.cli_path || "") !== (inputPath.value || "").trim();
-      submitBtn.textContent = isCurrentActive && !dirty ? "已启用当前配置（重新保存）" : "保存并启用该 CLI（统一 6 槽位）";
+      submitBtn.textContent = isCurrentActive && !dirty ? "已启用当前配置（重新保存）" : "保存并启用该 CLI（全部模型步骤）";
+      submitBtn.disabled = Boolean(catalog.pending);
 
       if (testPids.length) {
         for (const hidden of testPids) hidden.value = saved ? saved.id : "";
@@ -257,27 +280,39 @@ document.addEventListener("DOMContentLoaded", () => {
     searchInput.addEventListener("input", renderModels);
     inputPath.addEventListener("input", () => renderFooter(state.catalogs[selectedProvider] || {}));
 
-    if (refreshBtn) {
-      refreshBtn.addEventListener("click", async () => {
-        refreshBtn.classList.add("is-loading");
-        try {
-          const resp = await fetch("/api/cli/catalog?refresh=1");
-          if (resp.ok) {
-            const payload = await resp.json();
-            state.catalogs = payload.catalogs || state.catalogs;
-            state.effort_labels = payload.effort_labels || state.effort_labels;
-            render();
-          }
-        } finally {
-          refreshBtn.classList.remove("is-loading");
-        }
-      });
-    }
+    const refreshCatalogs = async (force) => {
+      if (refreshBtn.disabled) return;
+      refreshBtn.disabled = true;
+      refreshBtn.classList.add("is-loading");
+      scanStatus.hidden = false;
+      scanStatus.textContent = "正在检测本机 CLI 和可用模型，其他设置可继续使用。";
+      try {
+        const resp = await fetch(force ? "/api/cli/catalog?refresh=1" : "/api/cli/catalog");
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        const payload = await resp.json();
+        state.catalogs = payload.catalogs;
+        state.effort_labels = payload.effort_labels;
+        const catalog = state.catalogs[selectedProvider];
+        const match = findMatchingModel(catalog, selectedModel, selectedEffort);
+        selectedModel = match.modelId;
+        selectedEffort = match.effort;
+        inputPath.placeholder = catalog.path ? "自动探测路径 " + catalog.path : "留空自动探测本机路径";
+        render();
+        scanStatus.hidden = true;
+      } catch (error) {
+        scanStatus.textContent = "无法读取模型目录，请点击刷新重试（" + error.message + "）。";
+      } finally {
+        refreshBtn.disabled = false;
+        refreshBtn.classList.remove("is-loading");
+      }
+    };
 
+    refreshBtn.addEventListener("click", () => refreshCatalogs(true));
     loadSavedSelection(selectedProvider);
     render();
+    refreshCatalogs(false);
   }
-  document.querySelectorAll("form[method='post']").forEach((form) => {
+  document.querySelectorAll("form[method='post']:not([data-download])").forEach((form) => {
     form.addEventListener("submit", (event) => {
       if (form.dataset.submitting) {
         event.preventDefault();
@@ -442,30 +477,16 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
-  document.querySelectorAll("[data-table-filter]").forEach((input) => {
-    const table = document.getElementById(input.dataset.tableFilter);
-    const group = document.querySelector(`[data-table-status="${table.id}"]`);
-    const empty = document.querySelector(`[data-filter-empty="${table.id}"]`);
-    let status = "";
-    const apply = () => {
-      const needle = input.value.trim().toLowerCase();
-      let shown = 0;
-      for (const row of table.tBodies[0].rows) {
-        const match = (!status || row.dataset.status === status) && (!needle || row.textContent.toLowerCase().includes(needle));
-        row.hidden = !match;
-        if (match) shown += 1;
-      }
-      empty.hidden = shown > 0;
-    };
-    input.addEventListener("input", apply);
-    group?.querySelectorAll("button[data-value]").forEach((button) => {
-      button.addEventListener("click", () => {
-        status = button.dataset.value;
-        group.querySelectorAll("button[data-value]").forEach((other) => other.setAttribute("aria-pressed", String(other === button)));
-        apply();
-      });
-    });
-  });
+  function revealTarget() {
+    const target = document.getElementById(location.hash.slice(1));
+    const details = target?.closest("details");
+    if (details && !details.open) {
+      details.open = true;
+      target.scrollIntoView({ block: "center" });
+    }
+  }
+  revealTarget();
+  window.addEventListener("hashchange", revealTarget);
 
   document.querySelectorAll("[data-compare-picker]").forEach((form) => {
     const boxes = [...form.querySelectorAll("input[name='id']")];

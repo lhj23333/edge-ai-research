@@ -1,14 +1,14 @@
 import asyncio
-from datetime import datetime, timedelta
 import os
+from datetime import datetime, timedelta
 
 import httpx
 import pytest
 
 from researcher import db, station
+from researcher.industry import selection
 from researcher.ingest.collectors import Entry, FeedConfig, collect, save_source, stamp
 from researcher.ingest.gate import archive_cutoff, gate_date, observe, preview
-from researcher.industry import selection
 from researcher.providers import ResearchError, Source
 
 RASPBERRY_ARTICLE = "https://www.raspberrypi.com/news/citizen-science-with-raspberry-pi/"
@@ -23,9 +23,8 @@ def test_publication_boundaries():
     assert gate_date(published, limit + timedelta(seconds=1), limit, None, False, policy) == ("discovered", "history_track")
     assert gate_date(published, published + timedelta(days=policy.history_window_days + 1), published + timedelta(days=policy.history_window_days + 1), None, False, policy) == ("gated_archive", "expired")
     assert gate_date(published, limit, limit, published, False, policy) == ("gated_archive", "published_after")
-    # 收集优先：首次导入与缺失日期均直接进入 discovered，不卡在 gated_archive / pending_date
     assert gate_date(published, limit, limit, published - timedelta(seconds=1), True, policy) == ("discovered", "")
-    assert gate_date(None, limit, limit, None, False, policy) == ("discovered", "inferred_date")
+    assert gate_date(None, limit, limit, None, False, policy) == ("pending_date", "missing_date")
     cutoff = archive_cutoff(limit, policy.backfill_months)
     assert gate_date(cutoff - timedelta(seconds=1), limit, limit, None, True, policy) == ("gated_archive", "before_backfill_window")
 

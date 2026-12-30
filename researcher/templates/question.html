@@ -2,7 +2,7 @@
 {% from 'macros.html' import token, task_badge with context %}
 {% from 'ui.html' import icon %}
 {% block content %}
-{% set question_states = {'needs_input':'需要补充条件','ready':'等待执行','running':'研究中','answered':'已回答','partial':'部分回答','failed':'执行失败'} %}
+{% set question_states = dict(states, needs_input='需要补充条件', ready='等待执行', running='研究中', answered='已回答', partial='部分回答') %}
 {% set condition_names = {'scenario':'应用场景','model':'模型或任务','hardware':'设备环境','power':'功耗限制','software':'软件要求'} %}
 <header class="page-header">
   <a class="back-link" href="/questions">{{ icon('arrow-left') }}定向研究</a>
@@ -26,7 +26,7 @@
       <div class="alert tone-danger">{{ icon('alert') }}<p>{{ task.error }}</p></div>
       <div class="form-actions"><a class="button" href="/tasks/{{ task.id }}">查看资料与继续执行入口{{ icon('arrow-right') }}</a></div>
       {% elif task %}
-      <div class="task-progress compact-progress"><p>研究任务{{ states.get(task.status, task.status) }}：{{ task.progress }}</p><div class="progress-track"><div></div></div></div>
+      <div class="task-progress compact-progress" data-task-events="/tasks/{{ task.id }}/events"><p id="task-progress" aria-live="polite">{{ task.progress }}</p><div class="progress-track"><div></div></div></div>
       <a class="text-link" href="/tasks/{{ task.id }}">查看任务进度{{ icon('arrow-right') }}</a>
       {% else %}
       <p class="muted">{{ '需要补充应用场景后才能检索。' if item.status=='needs_input' else '问题已保存，确认模型配置后可开始检索。' }}</p>
@@ -35,7 +35,7 @@
     <section class="panel">
       <div class="panel-head"><h2>{{ icon('database') }}检索资料</h2><span class="panel-note mono">{{ documents|length }}</span></div>
       <div class="list">
-        {% for document in documents %}<a class="list-item" href="/documents/{{ document.id }}"><strong>{{ document.title }}</strong><small>{{ document.extent }} · <span class="mono">{{ document.url }}</span></small></a>{% else %}<p class="muted">尚无资料。</p>{% endfor %}
+        {% for document in documents %}<a class="list-item" href="/documents/{{ document.id }}?version={{ document.version_id }}"><strong>{{ document.title }}</strong><small>{{ document.extent }} · <span class="mono">{{ document.url }}</span></small></a>{% else %}<p class="muted">尚无资料。</p>{% endfor %}
       </div>
     </section>
   </div>

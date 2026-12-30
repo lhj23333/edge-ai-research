@@ -9,22 +9,40 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
-from . import continuity, db, knowledge, research, station
-from .config import COST_PROFILES, DATA, ResearchSettings, routes_fingerprint, settings
+from . import continuity, db, knowledge, research, station, task_state
+from .config import COST_PROFILES, DATA, ResearchSettings, settings
 from .industry import selection
-from .providers import BudgetExceeded, Cancelled, Gateway, ResearchError, UnknownOutcome, structured_json, yield_to_manual
-from .research_models import (
-    AdoptionCaseProposal, Draft, DraftSubmission, ExtractEvent, FACT_LABELS, FieldProposal, Finding, Gap,
-    JudgmentProposal, PLANNING, Point, PROMPT_VERSION, RelationProposal, SYNTHESIS, SdkReleaseProposal, TOOLS,
-    WatchProposal, tool_definitions,
+from .providers import (
+    BudgetExceeded,
+    Cancelled,
+    Gateway,
+    ResearchError,
+    UnknownOutcome,
+    structured_json,
+    yield_to_manual,
 )
-
+from .research_models import (
+    FACT_LABELS,
+    PLANNING,
+    PROMPT_VERSION,
+    SYNTHESIS,
+    TOOLS,
+    Draft,
+    DraftSubmission,
+    ExtractEvent,
+    Finding,
+    Gap,
+    JudgmentProposal,
+    Point,
+    WatchProposal,
+    tool_definitions,
+)
 
 REQUEST_SNAPSHOT_VERSION = 4
 MAX_SYNTHESIS_CHUNKS = 32
 CORE_JOB_KEYS = (
     "main_question", "subquestions", "conditions", "target_kind", "target_id", "topic_id",
-    "purpose", "completion", "selected_note_ids", "scope", "chunk_ids", "trigger_event_id",
+    "purpose", "completion", "selected_note_ids", "scope", "chunk_ids", "pinned_document_ids", "pinned_version_ids", "pinned_entity_ids", "trigger_event_id",
 )
 
 LABEL_ALIASES = {
@@ -89,7 +107,10 @@ def validate_and_salvage_draft(raw_text, allowed_chunk_ids, scope):
             ref = f"{ref}_{idx + 1}"
             repairs.append(f"重复的说法编号已重命名为 {ref}")
         candidate["ref"] = ref
-        candidate["label"] = LABEL_ALIASES.get(str(candidate.get("label") or "").strip(), "公开披露")
+        label = str(candidate.get("label") or "").strip()
+        if label not in LABEL_ALIASES:
+            repairs.append(f"发现 {ref} 缺少有效证据类别，已标为待核实")
+        candidate["label"] = LABEL_ALIASES.get(label, "待核实")
         raw_kind = str(candidate.get("kind") or "事实").strip()
         candidate["kind"] = raw_kind if raw_kind in KIND_ALIASES else "事实"
         candidate["conditions"] = _normalize_conditions(candidate.get("conditions"))
@@ -183,22 +204,6 @@ def validate_and_salvage_draft(raw_text, allowed_chunk_ids, scope):
         return None
 
     valid_judgments = salvage_list("judgments", JudgmentProposal, check_judgment)
-    valid_fields = salvage_list(
-        "fields", FieldProposal,
-        lambda item: None if (not item.finding_ref or item.finding_ref in seen_refs) else f"finding_ref={item.finding_ref!r} 不存在",
-    )
-    valid_relations = salvage_list(
-        "relations", RelationProposal,
-        lambda item: None if (not item.finding_ref or item.finding_ref in seen_refs) else f"finding_ref={item.finding_ref!r} 不存在",
-    )
-    valid_sdk_releases = salvage_list(
-        "sdk_releases", SdkReleaseProposal,
-        lambda item: None if (not item.finding_ref or item.finding_ref in seen_refs) else f"finding_ref={item.finding_ref!r} 不存在",
-    )
-    valid_adoption_cases = salvage_list(
-        "adoption_cases", AdoptionCaseProposal,
-        lambda item: None if (not item.finding_ref or item.finding_ref in seen_refs) else f"finding_ref={item.finding_ref!r} 不存在",
-    )
     valid_proposals = salvage_list(
         "proposals", WatchProposal,
         lambda item: None if (not item.finding_ref or item.finding_ref in seen_refs) else f"finding_ref={item.finding_ref!r} 不存在",
@@ -210,9 +215,16 @@ def validate_and_salvage_draft(raw_text, allowed_chunk_ids, scope):
 
     raw_uncertainties = payload.get("uncertainties") or []
     uncertainties = [str(item).strip() for item in raw_uncertainties if isinstance(item, str) and item.strip()][:20] if isinstance(raw_uncertainties, list) else []
-    notes = str(payload.get("completion_notes") or "").strip() or "已基于收集到的资料完成整理。"
     answer = str(payload.get("answer") or payload.get("summary") or "").strip()[:16000]
-    complete = bool(payload.get("complete", True))
+    complete = payload.get("complete", True)
+    if isinstance(complete, str) and complete.strip().lower() in {"true", "false"}:
+        complete = complete.strip().lower() == "true"
+    if not isinstance(complete, bool):
+        errors.append("draft.complete 必须是布尔值，已按未完成处理")
+        complete = False
+    notes = str(payload.get("completion_notes") or "").strip()
+    if not notes:
+        notes = "已基于收集到的资料完成整理。" if complete else "研究尚未完成。"
 
     draft = Draft(
         answer=answer,
@@ -220,10 +232,6 @@ def validate_and_salvage_draft(raw_text, allowed_chunk_ids, scope):
         points=valid_points[:12],
         events=valid_events[:12],
         judgments=valid_judgments[:12],
-        fields=valid_fields[:30],
-        relations=valid_relations[:30],
-        sdk_releases=valid_sdk_releases[:12],
-        adoption_cases=valid_adoption_cases[:12],
         proposals=valid_proposals[:9],
         gaps=valid_gaps[:8],
         uncertainties=uncertainties,
@@ -231,6 +239,14 @@ def validate_and_salvage_draft(raw_text, allowed_chunk_ids, scope):
         complete=complete,
     )
     return draft, errors, repairs
+
+
+def unverified_draft(text):
+    prose = text.strip()
+    if not prose:
+        raise ResearchError("模型未返回有效研究内容")
+    return Draft(answer=prose[:16000], complete=False,
+                 completion_notes="未取得可核验的结构化引文，以下正文仅供复核。")
 
 
 class State(TypedDict, total=False):
@@ -268,7 +284,7 @@ class ResearchRun:
         self.cost_profile = self.job.get("cost_profile", config["cost_profile"])
         self.cost = COST_PROFILES[self.cost_profile]
         plan, write = research.check_routes(task, config)
-        self.routes_fingerprint = self.job.get("routes_fingerprint") or routes_fingerprint((plan, write))
+        self.routes_fingerprint = self.job["routes_fingerprint"]
         self.gateway = Gateway(plan.profile, task["id"], plan)
         self.writer = Gateway(write.profile, task["id"], write)
         self.prompt_version = self.job.get("prompt_version", PROMPT_VERSION)
@@ -286,7 +302,7 @@ class ResearchRun:
         self.goal = self.job["main_question"]
         self.scope = self.job.get("scope", station.station_scope())
         self.started = datetime.fromisoformat(task["started_at"] or db.now())
-        # 取消多轮审阅后，仅需为最终整理保留 2~3 次调用额度，把额度留给信息收集。
+        # 为最终整理保留请求额度。
         self.final_reserve = min(3, max(2, self.gateway.limits.task_requests - 2))
         self.web_lock = asyncio.Lock()
         self.target_kind = self.job.get("target_kind", "topic" if self.job.get("topic_id") else None)
@@ -344,7 +360,7 @@ class ResearchRun:
                   "routes_fingerprint": self.routes_fingerprint, "automatic": bool(self.task.get("automatic")),
                   "can_read": self.can_read, "can_search": self.can_search}
         return continuity.digest([continuity.processing_context(self.job), self.task.get("context_brief"),
-                                  self.job.get("trigger_event_id"), self.job.get("chunk_ids"), self.scope, policy])
+                                  self.job.get("trigger_event_id"), self.pins(), self.scope, policy])
 
     def saved_request(self, key):
         previous = db.one("SELECT * FROM research_operations WHERE task_id=? AND operation_key=?", (self.task["id"], "request_inputs:" + key))
@@ -419,10 +435,33 @@ class ResearchRun:
                 context["trigger_event"] = db.one("SELECT id,title,event_type,what_happened,published_at,product_version,first_party_confirmed FROM events WHERE id=?", (self.event_id,))
         return context
 
+    def pins(self):
+        return {k: self.job.get(k,[]) for k in research.PIN_KEYS}
+
     def load_archive(self):
-        if self.job.get("chunk_ids"):
-            return [{**item, "chunk_id": item["id"]} for item in (knowledge.chunk_row(identifier) for identifier in self.job["chunk_ids"]) if item]
-        return knowledge.search(self.goal, self.config.context_chunks)
+        pins = self.pins()
+        if not any(pins.values()):
+            return knowledge.search(self.goal, self.config.context_chunks)
+        chunks = {item["id"]: {**item,"chunk_id":item["id"]} for item in knowledge.ranked_chunks(pins["chunk_ids"])}
+        versions = dict.fromkeys(pins["pinned_version_ids"])
+        for doc in pins["pinned_document_ids"]:
+            versions[knowledge.current_version(doc)] = None
+        groups = []
+        for version in versions:
+            row = db.one("SELECT document_id FROM document_versions WHERE id=?", (version,))
+            groups.append(knowledge.search_in_document(row["document_id"],self.goal, version_id=version))
+        for entity in pins["pinned_entity_ids"]:
+            rows = db.query("""SELECT DISTINCT e.chunk_id FROM current_facts f JOIN fact_evidence e ON f.id=e.fact_id
+                JOIN claims cl ON cl.id=e.claim_id JOIN document_versions v ON v.id=cl.document_version_id
+                JOIN documents d ON d.id=v.document_id WHERE ? IN (f.subject,f.object)
+                AND e.verdict='支持' AND v.content_hash=d.content_hash AND cl.verification!='人工核对发现不符'
+                ORDER BY e.chunk_id DESC LIMIT 6""",(entity,))
+            groups.append([{**item,"chunk_id":item["id"]} for item in knowledge.ranked_chunks([r["chunk_id"] for r in rows])])
+        for i in range(max(map(len,groups),default=0)):
+            for group in groups:
+                if i<len(group):
+                    chunks.setdefault(group[i]["chunk_id"],group[i])
+        return [{**item,"pinned":True} for item in chunks.values()]
 
     async def ranked_archive(self):
         if self.topic_archive is not None:
@@ -432,7 +471,7 @@ class ResearchRun:
     async def recall(self, state):
         self.checkpoint("检索已有领域知识与完整原文")
         chunks = await self.ranked_archive()
-        if self.event_id and not self.job.get("chunk_ids"):
+        if self.event_id and not any(self.pins().values()):
             seed = knowledge.event_chunks(self.event_id, max(4, self.config.context_chunks // 2))
             present = {item["chunk_id"] for item in seed}
             chunks = (seed + [item for item in chunks if item["chunk_id"] not in present])[:self.config.context_chunks]
@@ -500,6 +539,7 @@ class ResearchRun:
         prepared = await self.prepare_request(request_key, build)
         messages = prepared["messages"]
         try:
+            self.gateway.preflight()
             reply = await self.gateway.complete(messages, tools=prepared["tools"], request_key=request_key, operation="plan")
         except BudgetExceeded as error:
             return {"finish": {"reason": str(error), "complete": False}, "calls": [],
@@ -546,32 +586,25 @@ class ResearchRun:
             if not available:
                 return {"error": "已达到本档位的网页检索上限", "signature": signature}
             sources = await self.gateway.search(arguments.query, request_key="search:" + signature, reuse_query_key=arguments.reuse_query_key,
-                                                reserve_requests=self.final_reserve, max_results=min(6, available) if self.job.get("routes") else 6)
-            documents = []
-            for source in sources:
-                if not self.reserve_page(source.url):
-                    continue
-                previous_document = continuity.document_for_url(source.url)
-                previous_version = db.one("SELECT id FROM document_versions WHERE document_id=? AND content_hash=?", (previous_document["id"], hashlib.sha256(source.content.encode()).hexdigest())) if previous_document else None
-                identifier, version = station.save_document(source, self.task["id"])
-                raw = station.encode({"title": source.title, "url": source.url, "content": source.content, "extent": source.extent, "published_at": source.published_at}).encode()
-                db.execute("INSERT OR IGNORE INTO source_snapshots(version_id,content_type,content_hash,body,method,created_at) VALUES(?,'application/json',?,?,'provider_search',?)", (version, hashlib.sha256(raw).hexdigest(), raw, db.now()))
-                documents.append({"document_id": identifier, "version_id": version, "url": source.url, "title": source.title, "extent": source.extent, "published_at": source.published_at, "change_type": "existing" if previous_version else "updated" if previous_document else "new"})
-            chunks = await asyncio.to_thread(knowledge.search, arguments.query)
-            new_ids = {item["document_id"] for item in documents}
-            result = {"documents": documents, "chunks": [item for item in chunks if item["document_id"] in new_ids], "status": "checked" if sources else "no_results", **self.gateway.search_checks.get("search:" + signature, {})}
+                                                reserve_requests=self.final_reserve, max_results=min(6, available))
+            documents = [dict(url=s.url,title=s.title,published_at=s.published_at) for s in sources if self.reserve_page(s.url)]
+            new_ids = {doc["id"] for item in documents if (doc := continuity.document_for_url(item["url"]))}
+            result = {"documents":documents,"chunks":[],"status":"checked" if sources else "no_results",
+                      **self.gateway.search_checks.get("search:"+signature,{})}
             query_key = hashlib.sha256(station.encode([arguments.query, self.scope]).encode()).hexdigest()
             db.execute("INSERT INTO research_experiences(query_key,query,scope_json,document_ids_json,last_result,last_used_at) VALUES(?,?,?,?,?,?) ON CONFLICT(query_key) DO UPDATE SET document_ids_json=excluded.document_ids_json,last_result=excluded.last_result,last_used_at=excluded.last_used_at", (query_key, arguments.query, station.encode(self.scope), station.encode(list(new_ids)), "检索取得资料" if sources else "本次查询未取得结果", db.now()))
         elif name == "read_source":
             if not self.reserve_page(arguments.url):
                 return {"error": "已达到本档位的网页检索上限，只能读取本次已计数的 URL", "signature": signature}
-            result = await knowledge.fetch(arguments.url, self.task["id"], force=self.job.get("force_refresh", False))
-            relevant = await asyncio.to_thread(knowledge.search, self.goal)
-            selected = [item for item in relevant if item["document_id"] == result["document_id"]]
-            result["chunks"] = selected or [{**item, **{key: value for key, value in knowledge.chunk_row(item["chunk_id"]).items() if key != "id"}} for item in result["chunks"][:4]]
+            from .ingest import pipeline
+            result = await pipeline.fetch(arguments.url, self.task["id"], force=self.job.get("force_refresh", False))
+            result["chunks"] = await asyncio.to_thread(knowledge.search_in_document,result["document_id"],self.goal,
+                                                        version_id=result["version_id"])
+        elif name == "search_in_document":
+            result = {"chunks":await asyncio.to_thread(knowledge.search_in_document,arguments.document_id,
+                                                      arguments.query,version_id=arguments.version_id)}
         elif name == "read_evidence":
-            chunks = [knowledge.chunk_row(identifier) for identifier in arguments.chunk_ids]
-            chunks = [item for item in chunks if item is not None]
+            chunks = knowledge.ranked_chunks(arguments.chunk_ids)
             if not chunks:
                 raise ResearchError("原文片段编号不存在")
             result = {"chunks": [{**item, "chunk_id": item["id"]} for item in chunks]}
@@ -616,12 +649,12 @@ class ResearchRun:
             if isinstance(result, BaseException):
                 if not isinstance(result, (ResearchError, httpx.HTTPError, OSError, ValueError)):
                     raise result
-                message = str(result) if isinstance(result, ResearchError) else f"工具执行失败（{type(result).__name__}）"
+                message = knowledge.fetch_error(result)
                 result = {"error": message}
                 errors.append(message)
                 self.record(f"工具失败 {state['round'] + 1} {call['function']['name']}", "failed", outputs=result)
             for chunk in result.get("chunks", []):
-                chunks[chunk["chunk_id"]] = chunk
+                chunks[chunk["chunk_id"]] = {**chunks.get(chunk["chunk_id"],{}),**chunk,"tool":call["function"]["name"]}
             if result.get("signature"):
                 visited.append(result["signature"])
             if result.get("finish"):
@@ -637,35 +670,22 @@ class ResearchRun:
                 "errors": errors, "finish": finish or ({"reason": degradation["degraded_detail"]} if degradation else {}), **degradation}
 
     async def synthesis_inputs(self, state):
-        ranked = await self.ranked_archive()
-        candidates = {item["chunk_id"]: item for item in state["chunks"]}
-        ordered = []
-        seen = set()
-
-        def push(item):
-            cid = item["chunk_id"]
-            if cid not in seen:
-                seen.add(cid)
-                ordered.append(item)
-
-        if self.event_id:
-            for item in knowledge.event_chunks(self.event_id, max(4, self.config.context_chunks // 2)):
-                if item["chunk_id"] in candidates:
-                    push(item)
-        if self.job.get("chunk_ids"):
-            for item in state["chunks"]:
-                push(item)
-        else:
-            for item in ranked:
-                if item["chunk_id"] in candidates:
-                    push(item)
-            for item in reversed(state["chunks"]):
-                push(item)
-        limit = min(MAX_SYNTHESIS_CHUNKS, max(self.config.context_chunks, 16))
-        selected = ordered[:limit]
+        pinned = set(self.job.get("chunk_ids",[]))
+        def priority(item):
+            if item["chunk_id"] in pinned:
+                return 0
+            if item.get("pinned"):
+                return 1
+            if item.get("tool") in {"read_source","read_evidence","search_in_document"}:
+                return 2
+            return 3 if item.get("tool") else 4
+        ordered = sorted(state["chunks"],key=priority)
+        selected = ordered[:max(MAX_SYNTHESIS_CHUNKS, sum(priority(i)<3 for i in ordered))]
+        self.record("综合取材范围",outputs={"read":[i["chunk_id"] for i in ordered],
+                    "selected":[i["chunk_id"] for i in selected], "uncovered":[i["chunk_id"] for i in ordered[len(selected):]]})
         context = self.base_context()
         full_memory = await asyncio.to_thread(knowledge.context, self.goal)
-        memory = {key: full_memory[key] for key in ("knowledge", "judgments", "gaps") if key in full_memory}
+        memory = {key: full_memory[key] for key in ("knowledge", "judgments", "gaps", "industry") if key in full_memory}
         policy = selection()
         topic_id = self.target_id if self.target_kind == "topic" else None
         event_list = await self.recall_events(self.goal, target_id=self.event_id, topic_id=topic_id)
@@ -703,6 +723,7 @@ class ResearchRun:
         self.checkpoint("整理收集到的资料并生成研究结论")
         prepared = await self.prepare_request(request_key, lambda: self.synthesis_inputs(state))
         try:
+            self.writer.preflight()
             reply = await self.writer.complete(prepared["messages"], structured=True, request_key=request_key, operation="synthesis")
         except BudgetExceeded as error:
             return self.fallback_draft(state, error.reason, str(error))
@@ -715,7 +736,7 @@ class ResearchRun:
             draft = None
             errors = [str(first_error)]
 
-        # 仅当首次结果完全没有可用内容时，尝试一次轻量修复；若仍非 JSON，直接保留正文输出，避免整次任务白跑。
+        # 仅在缺少可用内容时请求一次格式修正。
         needs_repair = draft is None or (not draft.findings and not draft.points and not draft.answer)
         if needs_repair and self.gateway.remaining() > 1 and self.gateway.reached_cost_redline() is None:
             repair_key = request_key + ":repair"
@@ -734,30 +755,28 @@ class ResearchRun:
                 )
                 draft, repaired_errors, repaired_notes = validate_and_salvage_draft(repaired_reply.text, allowed, self.scope)
                 errors, repairs = repaired_errors, repairs + repaired_notes
-            except (BudgetExceeded, ResearchError, ValueError):
-                pass
+            except (Cancelled, UnknownOutcome):
+                raise
+            except (ResearchError, ValueError) as error:
+                errors.append(str(error))
 
-        if draft is None:
-            prose = (reply.text or "").strip()
-            if not prose:
-                raise ResearchError("模型未返回有效研究内容")
-            draft = Draft(
-                answer=prose[:16000],
-                completion_notes="模型直接返回了正文结论（未按严格 JSON 格式输出），已自动保留内容。",
-                complete=True,
-            )
-            repairs.append("已直接保留模型返回的正文结论")
+        incomplete = {}
+        if draft is None or not (draft.findings or draft.points or draft.answer):
+            draft = unverified_draft(reply.text)
+            incomplete = {"degraded_reason": "invalid_output", "degraded_detail": draft.completion_notes}
+            repairs.append(draft.completion_notes)
 
         if errors or repairs:
             self.record("结果整理与容错修复", "success", outputs={"errors": errors[:10], "repairs": repairs[:10]})
         self.record("研究结果整理", "success", {"chunk_ids": allowed, "prompt_version": self.prompt_version}, {"draft": draft.model_dump()})
-        return {"draft": draft.model_dump(), "chunks": prepared["chunks"], "memory": prepared["memory"]}
+        return {"draft": draft.model_dump(), "chunks": prepared["chunks"], "memory": prepared["memory"], **incomplete}
 
     def fallback_draft(self, state, reason, detail):
         if state.get("draft"):
             return {"degraded_reason": reason, "degraded_detail": detail}
         findings, points = [], []
-        for chunk in state["chunks"][:4]:
+        material = sorted(state["chunks"], key=lambda c: not (c.get("pinned") or c.get("tool")))
+        for chunk in material[:12]:
             statement = chunk["content"].strip()[:500]
             if len(statement) < 2:
                 continue
@@ -812,15 +831,8 @@ class ResearchRun:
             )
             knowledge_ids.append(identifier)
 
-        default_fact_claim_id = next((ids[0] for ids in fact_references.values() if ids), None)
-        default_claim_id = default_fact_claim_id or next((ids[0] for ids in references.values() if ids), None)
-
-        def resolve_claims(refs):
-            ids = [cid for r in refs for cid in (fact_references.get(r) or references.get(r) or [])]
-            return list(dict.fromkeys(ids))
-
         def resolve_fact_claims(refs):
-            ids = [cid for r in refs for cid in (fact_references.get(r) or [])]
+            ids = [cid for r in refs for cid in fact_references.get(r, [])]
             return list(dict.fromkeys(ids))
 
         event_ids, revision_ids = [], []
@@ -834,9 +846,7 @@ class ResearchRun:
             event_ids.append(self.event_id)
 
         for event in draft.events:
-            claim_ids = resolve_claims(event.claim_refs)
-            if not claim_ids and default_claim_id:
-                claim_ids = [default_claim_id]
+            claim_ids = resolve_fact_claims(event.claim_refs)
             if not claim_ids:
                 continue
             try:
@@ -853,11 +863,8 @@ class ResearchRun:
                 continue
             supports = resolve_fact_claims(proposal.supporting_refs)
             opposes = resolve_fact_claims(proposal.opposing_refs)
-            if not proposal.supporting_refs and not proposal.opposing_refs and default_fact_claim_id:
-                supports = [default_fact_claim_id]
             if not supports and not opposes:
-                if proposal.supporting_refs or proposal.opposing_refs:
-                    update_errors.append("专题判断缺少公开披露或厂商宣称依据，未保存：" + proposal.conclusion[:80])
+                update_errors.append("专题判断缺少公开披露或厂商宣称依据，未保存：" + proposal.conclusion[:80])
                 continue
             revision_event_id = self.job.get("trigger_event_id") or (event_ids[0] if event_ids else None)
             try:
@@ -878,71 +885,10 @@ class ResearchRun:
                 topic_id=proposal.topic_id, reason=proposal.reason,
             ))
 
-        for proposal in draft.fields:
-            claim_ids = resolve_claims([proposal.finding_ref]) if proposal.finding_ref else ([default_claim_id] if default_claim_id else [])
-            if not claim_ids:
-                continue
-            with db.transaction() as connection:
-                entity_id = station.entity(proposal.entity.kind, proposal.entity.name, connection=connection)
-                connection.execute(
-                    "INSERT OR IGNORE INTO entity_fields(entity_id,field_name,value,claim_id,updated_at) VALUES(?,?,?,?,?)",
-                    (entity_id, proposal.field_name, proposal.value, claim_ids[0], db.now()),
-                )
-
-        for proposal in draft.relations:
-            claim_ids = resolve_claims([proposal.finding_ref]) if proposal.finding_ref else ([default_claim_id] if default_claim_id else [])
-            if not claim_ids:
-                continue
-            with db.transaction() as connection:
-                source = station.entity(proposal.source.kind, proposal.source.name, connection=connection)
-                parent_id = source if proposal.relation_type == "提供产品" and proposal.source.kind == "厂商" and proposal.target.kind == "产品" else None
-                target = station.entity(proposal.target.kind, proposal.target.name, parent_id=parent_id, connection=connection)
-                if source != target:
-                    connection.execute(
-                        "INSERT OR IGNORE INTO relations(from_entity_id,to_entity_id,relation_type,explanation,claim_id,created_at) VALUES(?,?,?,?,?,?)",
-                        (source, target, proposal.relation_type, proposal.explanation, claim_ids[0], db.now()),
-                    )
-
-        for proposal in draft.sdk_releases:
-            claim_ids = resolve_claims([proposal.finding_ref]) if proposal.finding_ref else ([default_claim_id] if default_claim_id else [])
-            if not claim_ids:
-                continue
-            with db.transaction() as connection:
-                sw_id = station.entity("软件生态", proposal.software.name, connection=connection)
-                station.save_sdk_release(
-                    sw_id, proposal.version, released_at=proposal.released_at,
-                    target_chips=proposal.target_chips, compiler_runtime=proposal.compiler_runtime,
-                    operator_changes=proposal.operator_changes, quantization_support=proposal.quantization_support,
-                    model_coverage=proposal.model_coverage, performance_notes=proposal.performance_notes,
-                    claim_id=claim_ids[0], event_id=event_ids[0] if event_ids else None, connection=connection,
-                )
-
-        for proposal in draft.adoption_cases:
-            claim_ids = resolve_claims([proposal.finding_ref]) if proposal.finding_ref else ([default_claim_id] if default_claim_id else [])
-            if not claim_ids:
-                continue
-            with db.transaction() as connection:
-                vendor_id = station.entity("厂商", proposal.vendor.name, connection=connection) if proposal.vendor else None
-                product_id = station.entity("产品", proposal.product.name, connection=connection) if proposal.product else None
-                topic_id = proposal.topic_id if proposal.topic_id in scope_topic_ids else (self.target_id if self.target_kind == "topic" else None)
-                station.save_adoption_case(
-                    partner_name=proposal.partner_name, partner_role=proposal.partner_role,
-                    scenario=proposal.scenario, stage=proposal.stage,
-                    evaluation_criteria=proposal.evaluation_criteria, evidence_grade=proposal.evidence_grade,
-                    summary=proposal.summary, topic_id=topic_id, vendor_entity_id=vendor_id,
-                    product_entity_id=product_id, claim_id=claim_ids[0], connection=connection,
-                )
-                if proposal.scenario:
-                    scenario_id = station.entity("应用场景", proposal.scenario, connection=connection)
-                    subject = product_id or vendor_id
-                    if subject and subject != scenario_id:
-                        connection.execute(
-                            "INSERT OR IGNORE INTO relations(from_entity_id,to_entity_id,relation_type,explanation,claim_id,created_at) VALUES(?,?,?,?,?,?)",
-                            (subject, scenario_id, "面向场景", proposal.summary[:400], claim_ids[0], db.now()),
-                        )
-
         for proposal in draft.proposals:
-            ref_finding = accepted.get(proposal.finding_ref) if proposal.finding_ref else next(iter(accepted.values()), None)
+            if proposal.finding_ref not in fact_references:
+                continue
+            ref_finding = accepted[proposal.finding_ref]
             document_id = chunks[ref_finding.chunk_ids[0]]["document_id"] if ref_finding and ref_finding.chunk_ids else None
             db.execute(
                 "INSERT INTO watchlist_proposals(kind,name,reason,document_id,created_at) VALUES(?,?,?,?,?) "
@@ -952,7 +898,7 @@ class ResearchRun:
 
         gaps = []
         for gap in draft.gaps:
-            claim_ids = resolve_claims(gap.finding_refs)
+            claim_ids = resolve_fact_claims(gap.finding_refs)
             try:
                 gaps.append(research.save_gap(gap, self.task, claim_ids))
             except ResearchError:
@@ -1106,7 +1052,7 @@ class ResearchRun:
                 else "部分完成（已保存收集到的资料与草稿）"
             )
             task_status = "success" if result["complete"] else "partial"
-            connection.execute("UPDATE tasks SET status=?,result_json=?,result_text=?,progress=?,finished_at=? WHERE id=?", (task_status, station.encode(result), body, progress, db.now(), self.task["id"]))
+            task_state.complete(connection,self.task["id"],progress,status=task_status,result=result,body=body)
             if not connection.execute("SELECT id FROM research_messages WHERE task_id=? AND role='assistant'", (self.task["id"],)).fetchone():
                 connection.execute("INSERT INTO research_messages(session_id,task_id,role,body,created_at) VALUES(?,?,'assistant',?,?)", (self.task["session_id"], self.task["id"], body, db.now()))
             else:
@@ -1123,10 +1069,11 @@ class ResearchRun:
                     "ON CONFLICT(target_kind,target_id,request_hash) DO UPDATE SET evidence_hash=excluded.evidence_hash,task_id=excluded.task_id",
                     (self.target_kind, self.target_id, self.evidence_request(), self.evidence_hash, self.task["id"]),
                 )
-        if self.private:
-            return True
-        research.finish_gap(self.task, result["complete"])
-        if result.get("skipped_reason"):
+            if not self.private:
+                from .ingest import discoveries
+                discoveries.research(connection,self.task["id"],result.get("knowledge_ids",[]),result.get("event_ids",[]))
+                research.finish_gap(self.task, result["complete"], connection=connection)
+        if self.private or result.get("skipped_reason"):
             return True
         used_documents = set(result["document_ids"])
         for experience in db.query("SELECT id,document_ids_json FROM research_experiences"):
@@ -1184,12 +1131,14 @@ class ResearchRun:
             checked_at = result.get("checked_at") or candidate["finished_at"]
             if not checked_at or datetime.fromisoformat(checked_at) < datetime.now(timezone.utc) - timedelta(hours=self.config.query_cache_hours):
                 continue
+            if any(job.get(k,[]) != self.job.get(k,[]) for k in research.PIN_KEYS):
+                continue
             if not result.get("complete") or result.get("prompt_version") != PROMPT_VERSION or not result.get("knowledge_ids") or job.get("conditions", {}) != self.job.get("conditions", {}) or job.get("target_kind") != self.job.get("target_kind") or job.get("target_id") != self.job.get("target_id"):
                 continue
             if job.get("selected_note_ids") or job.get("scope") != self.scope or any(job.get(key) != self.job.get(key) for key in ("purpose", "completion", "subquestions")):
                 continue
             items = [continuity.canonical_knowledge(identifier) for identifier in result["knowledge_ids"]]
-            chunks = [knowledge.chunk_row(identifier) for identifier in result.get("chunk_ids", [])]
+            chunks = knowledge.ranked_chunks(result.get("chunk_ids", []))
             if not chunks or any(item is None or item["status"] != "supported" for item in items) or any(item is None or not knowledge.fresh(item) for item in chunks):
                 continue
             if any(knowledge.current_version(item["document_id"]) != item["version_id"] for item in chunks):
@@ -1202,35 +1151,42 @@ class ResearchRun:
         return None
 
 
+def _research_event_target(event, event_type):
+    # 模型提供的编号可能缺失或指向其他事件。按实际写入时使用的别名核对目标。
+    def lookup(key):
+        row = db.one("""
+            SELECT id, state, canonical_event_id, event_type, product_version FROM events
+            WHERE id=coalesce((SELECT event_id FROM event_aliases WHERE identity_key=?),
+                              (SELECT id FROM events WHERE identity_key=?))
+        """, (key, key))
+        if not row:
+            return None, ""
+        if row["state"] != "active" or row["canonical_event_id"] is not None:
+            raise ResearchError("事件已停用或尚未确认，未关联新证据")
+        suffix = []
+        if row["event_type"] != event_type:
+            suffix.append(event_type)
+        if version and row["product_version"] and version != station.normalized(row["product_version"]):
+            suffix.append(version)
+        return row["id"], "|".join(suffix)
+
+    version = station.normalized(event.version)
+    key = station.normalized(event.identity_key)
+    identifier, suffix = lookup(key)
+    if suffix:
+        key = f"{key}|{suffix}"
+        identifier, conflict = lookup(key)
+        if conflict:
+            raise ResearchError("事件别名对应的类型或版本不一致，未关联新证据")
+    return key, identifier
+
+
 def save_research_event(event, chunks, claim_ids, scope):
     event_type = event.event_type if event.event_type in selection().event_types else "其他"
     valid_topics = sorted(set(event.topic_ids) & {item["id"] for item in scope.get("topics", [])})
-    existing_event_id = event.existing_event_id
-    identity_key = event.identity_key
-    if existing_event_id:
-        existing = db.one("SELECT identity_key,event_type,product_version FROM events WHERE id=? AND state='active' AND canonical_event_id IS NULL", (existing_event_id,))
-        normalized_key = station.normalized(identity_key)
-        aliases = {
-            row["identity_key"]
-            for row in db.query("SELECT identity_key FROM event_aliases WHERE event_id=?", (existing_event_id,))
-        } if existing else set()
-        if existing:
-            aliases.add(existing["identity_key"])
-        version_conflict = bool(
-            existing
-            and event.version
-            and existing["product_version"]
-            and station.normalized(event.version) != station.normalized(existing["product_version"])
-        )
-        type_conflict = bool(existing and event_type != existing["event_type"])
-        incompatible = not existing or normalized_key not in aliases or type_conflict or version_conflict
-        if incompatible:
-            if existing and normalized_key in aliases:
-                suffix = event.version if version_conflict else event_type
-                identity_key = f"{identity_key}|{suffix}"
-            existing_event_id = None
+    identity_key, existing_event_id = _research_event_target(event, event_type)
     occurred = supported_event_date(event.occurred_at, chunks)
-    entities = [station.entity(item.kind, item.name) for item in event.entities]
+    entities = [station.entity(item.kind, item.name, brand=item.brand, variant=item.variant) for item in event.entities]
     return station.add_event(
         {**event.model_dump(), "identity_key": identity_key, "event_type": event_type, "topic_ids": valid_topics, "occurred_at": occurred, "background": True},
         claim_ids, entities, valid_topics, existing_event_id,

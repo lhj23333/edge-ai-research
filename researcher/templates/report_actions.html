@@ -1,0 +1,11 @@
+<form method="post" action="/tasks/{{ task.id }}/save" id="save-report" class="stack-form">
+  {{ token() }}
+  <label>成果标题<input name="title" value="{{ '研究来源 #' ~ task.id if private else (task.prompt or '研究成果')[:180] }}" maxlength="180" required></label>
+  <label>专题<select name="topic_id"><option value="">独立保存</option>{% for t in topics %}<option value="{{ t.id }}">{{ t.title }}</option>{% endfor %}</select></label>
+  {% if private %}<label class="alert tone-warning"><input name="include_private" type="checkbox" value="yes">确认包含私人批注和相关回答。默认仅保存来源，勾选后请勿公开分享。</label>{% endif %}
+  <button class="button primary">保存为可修订成果</button>
+</form>
+{% if private %}<form method="post" action="/tasks/{{ task.id }}/export" data-download>{{ token() }}
+<label class="check-row"><input name="include_private" type="checkbox" value="yes">确认导出含私人批注及相关回答的内容</label>
+<button class="button">导出 Markdown</button></form>
+{% else %}<a class="button" href="/tasks/{{ task.id }}/export">导出 Markdown</a>{% endif %}

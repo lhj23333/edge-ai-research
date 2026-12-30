@@ -1,5 +1,5 @@
 {% extends 'base.html' %}
-{% from 'ui.html' import icon, page_header, empty %}
+{% from 'ui.html' import icon, page_header, empty, pagination %}
 {% block content %}
 {{ page_header('Research library', '积累的认识', '回看结论、依据与尚未回答的问题，让研究接续下去。') }}
 
@@ -9,16 +9,19 @@
   <button class="button primary" type="submit">搜索</button>
 </form>
 
-<section id="library-results" class="library-grid" aria-live="polite">
+<section id="library-results" aria-live="polite">
+  <div class="library-grid">
   {% for artifact in artifacts %}
   <a href="/artifacts/{{ artifact.id }}" class="panel artifact-card">
-    <div class="meta"><span class="badge tone-accent">{{ artifact.topic_title }}</span><span class="mono">v{{ artifact.version }}</span></div>
+    <div class="meta"><span class="badge tone-accent">{{ artifact.topic_title or '独立成果' }}</span><span class="mono">v{{ artifact.version }}</span></div>
     <h2>{{ artifact.title }}</h2>
-    <p>{{ artifact.body[:140] }}…</p>
+    <p>{{ artifact.body|truncate(140, True) }}</p>
     <div class="artifact-card-foot"><time class="mono">{{ artifact.created_at|localtime }}</time><span class="entity-card-cta">阅读成果{{ icon('arrow-right') }}</span></div>
   </a>
   {% else %}
   {% call empty('没有找到相关成果' if q else '研究成果会在这里逐步积累', '调整搜索关键词，或查看其他研究主题。' if q else '阅读简报时保存内容，或在主题页面整理研究小结。', 'search' if q else 'archive', 'h2') %}<a href="/topics" class="button">查看研究主题{{ icon('arrow-right') }}</a>{% endcall %}
   {% endfor %}
+  </div>
+  {{ pagination(pager) }}
 </section>
 {% endblock %}

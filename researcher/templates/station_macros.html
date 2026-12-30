@@ -32,7 +32,7 @@
     <span class="muted">暂无资料版本与原文片段关联</span>
   {% endif %}
 {% endmacro %}
-{% macro evidence_cards(claims) %}
+{% macro evidence_cards(claims, event_id=none) %}
 <div class="evidence-list">
 {% for claim in claims %}
 <article class="evidence-card">
@@ -55,7 +55,16 @@
   <div class="evidence-actions">
     {{ claim_trace(claim) }}
     <a class="text-link" href="/questions?action=verify&claim_id={{ claim.id }}">核实这项说法{{ icon('arrow-right') }}</a>
-    <details class="verify-form"><summary>记录原网页核验结果</summary><form action="/claims/{{ claim.id }}/verify" method="post" class="inline-form">{{ token() }}<label>核对摘录<select name="verification"><option value="待核实">待核实</option><option value="人工核对原网页摘录" {{ 'selected' if claim.verification=='人工核对原网页摘录' else '' }}>摘录吻合</option><option value="人工核对发现不符" {{ 'selected' if claim.verification=='人工核对发现不符' else '' }}>摘录不符</option></select></label><button class="button small" type="submit">保存核验</button></form></details>
+    <details class="verify-form"><summary>记录原网页核验结果</summary>
+      <form action="/claims/{{ claim.id }}/verify{% if event_id %}?event_id={{ event_id }}{% endif %}" method="post" class="inline-form">{{ token() }}
+        <label>核对摘录<select name="verification">
+          <option value="待核实">待核实</option>
+          <option value="人工核对原网页摘录" {{ 'selected' if claim.verification=='人工核对原网页摘录' else '' }}>摘录吻合</option>
+          <option value="人工核对发现不符" {{ 'selected' if claim.verification=='人工核对发现不符' else '' }}>摘录不符</option>
+        </select></label>
+        <button class="button small" type="submit">保存核验</button>
+      </form>
+    </details>
   </div>
 </article>
 {% else %}<p class="muted">尚无可核对的证据记录。</p>{% endfor %}

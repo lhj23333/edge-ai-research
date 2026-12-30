@@ -9,7 +9,15 @@ from lxml import etree
 from .. import continuity, db, station
 from ..industry import selection
 from ..providers import ResearchError
-from .collectors import article_date, collect, matches_prefix, parse_date, push_entries, source_config, stamp
+from .collectors import (
+    article_date,
+    collect,
+    matches_prefix,
+    parse_date,
+    push_entries,
+    source_config,
+    stamp,
+)
 
 PREVIEW_DATE_CONCURRENCY = 5
 BODY_GATE_LABELS = {"empty_body": "缺少可提取的正文", "link_only": "仅包含跳转链接",
@@ -56,12 +64,11 @@ def archive_cutoff(now, months):
     return now.replace(year=year, month=month + 1, day=min(now.day, monthrange(year, month + 1)[1]))
 
 
-def gate_date(published, discovered, checked, published_after, is_backfill, policy, *, tier="", category=""):
-    # 收集优先策略：缺少发布日期时以发现时间兜底直接进入收集，不再卡死在 pending_date。
+def gate_date(published, discovered, checked, published_after, is_backfill, policy):
     if published is None:
-        return "discovered", "inferred_date"
-    if published > checked + timedelta(days=2):
-        return "discovered", "inferred_date"
+        return "pending_date", "missing_date"
+    if published > checked:
+        return "gated_archive", "future_date"
     if is_backfill and published < archive_cutoff(discovered, policy.backfill_months):
         return "gated_archive", "before_backfill_window"
     if published_after and published <= published_after:
@@ -73,14 +80,18 @@ def gate_date(published, discovered, checked, published_after, is_backfill, poli
     return "discovered", ""
 
 
+def stored_publication(item):
+    # 旧版曾将发现时间填入发布日期，只有信源或原文提供的日期可用于判断时效。
+    return None if item["gate_reason"] == "inferred_date" else parse_date(item["published_at"])
+
+
 def publication_state(connection, item, published, checked, policy):
     if item["manual_release"] and published and published <= checked:
         return "discovered", ""
     cutoff = connection.execute("SELECT CASE WHEN count(*)=count(s.published_after) THEN min(s.published_after) END "
                                 "FROM feed_items i CROSS JOIN feed_sources s WHERE i.id=? AND "
                                 + OBSERVED_SOURCE, (item["id"],)).fetchone()[0]
-    return gate_date(published, parse_date(item["discovered_at"]), checked, parse_date(cutoff), item["is_backfill"], policy,
-                     tier=item["tier"], category=item["category"])
+    return gate_date(published, parse_date(item["discovered_at"]), checked, parse_date(cutoff), item["is_backfill"], policy)
 
 
 def publishers(connection):
@@ -147,10 +158,7 @@ def observe(connection, source, entries, checked, policy):
                 state, reason = "duplicate", "historical_document"
                 published = document["published_at"] or published
             else:
-                state, reason = gate_date(entry.published_at, checked, checked, parse_date(source["published_after"]), first, policy,
-                                          tier=owner["tier"], category=owner["category"])
-                if reason == "inferred_date":
-                    published = timestamp
+                state, reason = gate_date(entry.published_at, checked, checked, parse_date(source["published_after"]), first, policy)
             track_mode = "history" if reason == "history_track" else "briefing"
             item_id = connection.execute(
                 "INSERT INTO feed_items(source_id,canonical_url,original_url,title,summary,published_at,discovered_at,is_backfill,state,gate_reason,tier,category,publisher_key,owner_entity_id,document_id,version_id,updated_at,track_mode) "
@@ -160,13 +168,16 @@ def observe(connection, source, entries, checked, policy):
                  document["id"] if document else None, document["version_id"] if document else None, timestamp, track_mode),
             ).lastrowid
             new += 1
-            eligible += state == "discovered"
+            eligible += state in {"discovered","pending_date"}
         connection.execute("INSERT OR IGNORE INTO feed_observations(source_id,item_id,seen_at) VALUES(?,?,?)", (source["id"], item_id, timestamp))
         if existing and (existing["state"] == "pending_date" or
-                         (existing["state"] == "gated_archive" and existing["gate_reason"] == "published_after")):
-            published = parse_date(existing["published_at"]) or entry.published_at
+                         (existing["state"] == "discovered" and existing["gate_reason"] == "inferred_date") or
+                         (existing["state"] == "gated_archive" and existing["gate_reason"] in {"published_after", "future_date"})):
+            published = stored_publication(existing)
+            if entry.published_at and (not published or existing["gate_reason"] == "future_date"):
+                published = entry.published_at
             state, reason = publication_state(connection, existing, published, checked, policy)
-            published_at = (existing["discovered_at"] or timestamp) if reason == "inferred_date" else (stamp(published) if published else None)
+            published_at = stamp(published) if published else None
             if (published_at, state, reason) != (existing["published_at"], existing["state"], existing["gate_reason"]):
                 track_mode = "history" if reason == "history_track" else existing["track_mode"]
                 connection.execute("UPDATE feed_items SET published_at=?,state=?,gate_reason=?,track_mode=?,error='',next_attempt_at=NULL,updated_at=? WHERE id=?",
@@ -215,8 +226,7 @@ async def preview(source, payload=None, current=None):
                         date_status = "confirmed" if published else "date_not_found"
                         if not published:
                             error = "详情页已读取，未找到有效发布日期，请检查 detail_date 或 date_format"
-                state, reason = gate_date(published, checked, checked, parse_date(source.published_after), first, policy,
-                                          tier=source.tier, category=source.category)
+                state, reason = gate_date(published, checked, checked, parse_date(source.published_after), first, policy)
             return {"url": canonical, "title": entry.title, "published_at": stamp(published) if published else None,
                     "state": state, "gate_reason": reason, "date_status": date_status, "error": error}
 

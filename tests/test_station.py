@@ -1,11 +1,13 @@
+from datetime import datetime, timedelta, timezone
+
 import pytest
 from lxml import html
-from pydantic import ValidationError
 
 from researcher import db, station
+from researcher.config import settings, write_json
+from researcher.providers import ResearchError, Source
 from researcher.research_engine import save_research_event
 from researcher.research_models import Draft, ExtractEvent
-from researcher.providers import ResearchError, Source
 
 
 def test_event_sources_aggregate_and_distinct_milestones(topic):
@@ -26,7 +28,7 @@ def test_event_sources_aggregate_and_distinct_milestones(topic):
     claim_a = station.save_claim(document_a, version_a, "资料报道 Hailo 推出第二代加速器 Hailo-10H", "宣布推出第二代AI加速器Hailo-10H", "待核实")
     claim_b = station.save_claim(document_b, version_b, "资料报道 Hailo-10H 正式商用", "Hailo-10H 现已正式投入商用", "待核实")
     company_id = station.entity("厂商", "Hailo")
-    product_id = station.entity("产品", "Hailo-10H")
+    product_id = station.entity("芯片", "Hailo-10H")
     release_event = {"identity_key": "Hailo|Hailo-10H|推出|2025", "event_type": "产品发布", "title": "Hailo-10H 发布", "what_happened": "资料报道 Hailo 推出 Hailo-10H", "why_important": "端侧生成式 AI 产品继续增加", "importance": 2, "occurred_at": "2025-07-23T00:00:00+00:00"}
     first, created = station.add_event(release_event, [claim_a], [company_id, product_id], [topic["id"]])
     assert created
@@ -124,16 +126,58 @@ def test_manual_update_binds_claim_to_saved_excerpt_and_preserves_legacy_claim(c
     assert db.query("SELECT chunk_id FROM claim_evidence WHERE claim_id=?", (claim["id"],)) == [{"chunk_id": evidence["id"]}]
 
 
-def test_personal_annotation_is_separate_and_comparison_needs_conditions(client, csrf, topic):
+def test_manual_event_visibility_follows_verification_and_version(client, csrf):
+    config = settings()
+    config["limits"]["timezone"] = "America/Los_Angeles"
+    write_json("config.json", config)
+    form = dict(csrf=csrf, company="测试厂商", title="测试设备正式发布", event_type="产品发布",
+                what_happened="设备已发布", why_important="记录发布时间", url="https://example.org/device",
+                excerpt="厂商公布设备规格。", occurred_at="2020-01-01", published_at="2020-01-03")
+    page = client.post("/updates/manual", data=form)
+    path = page.url.path
+    denied = client.post(path + "/research", data={"csrf": csrf})
+    assert "待核实" in denied.context["error"] and not db.query("SELECT id FROM tasks")
+    yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    db.execute("UPDATE events SET created_at=?", (yesterday,))
+    claim = db.one("SELECT id,document_version_id FROM claims")
+
+    def verify(choice):
+        return client.post(f"/claims/{claim['id']}/verify", data={"csrf": csrf, "verification": choice})
+
+    verify("人工核对原网页摘录")
+    discovery = db.one("SELECT available_at FROM discoveries")
+    today = db.local_day(discovery["available_at"], config["limits"]["timezone"])
+    event, = client.get("/updates", params={"after": today}).context["events"]
+    assert event["first_visible"] == discovery["available_at"]
+    assert not client.get("/updates?view=published&before=2020-01-02").context["events"]
+    assert client.get("/updates?view=published&after=2020-01-03").context["events"]
+    for choice in ("待核实", "人工核对发现不符"):
+        verify(choice)
+        assert not client.get("/").context["events"] and not client.get("/updates").context["events"]
+        assert not db.one("SELECT verified_at FROM documents")["verified_at"]
+        verify("人工核对原网页摘录")
+        assert db.query("SELECT available_at FROM discoveries") == [discovery]
+    station.save_document(Source(form["title"], form["url"], "更新后的设备规格", "网页原文"), None)
+    verify("人工核对原网页摘录")
+    assert db.one("SELECT verified_at FROM document_versions WHERE id=?", (claim["document_version_id"],))["verified_at"]
+    assert not db.one("SELECT verified_at FROM documents")["verified_at"]
+    assert not client.get("/updates").context["events"]
+    url = "https://example.org/new"
+    station.save_document(Source(form["title"], url, "新版公告。" + form["excerpt"], "网页原文"), None)
+    other = client.post("/updates/manual", data=dict(form, url=url))
+    second = other.context["claims"][-1]["id"]
+    client.post(f"/claims/{second}/verify", data={"csrf": csrf, "verification": "人工核对原网页摘录"})
+    verify("人工核对发现不符")
+    assert client.get("/updates").context["events"][0]["id"] == event["id"]
+    assert client.get("/").context["events"][0]["id"] == event["id"]
+    assert db.query("SELECT available_at FROM discoveries") == [discovery]
+
+
+def test_personal_annotation_is_separate(client, csrf, topic):
     body = "希望核查软件迁移如何影响产品竞争力。"
     client.post("/annotations", data={"csrf": csrf, "target_kind": "topic", "target_id": topic["id"], "body": body})
     assert not db.query("SELECT id FROM claims WHERE statement=?", (body,))
     assert db.one("SELECT body FROM annotations WHERE target_kind='topic' AND target_id=?", (topic["id"],))["body"] == body
-    first = station.entity("产品", "Hailo-8")
-    second = station.entity("产品", "Hailo-10H")
-    response = client.get("/compare", params=[("id", first), ("id", second)])
-    assert response.status_code == 200
-    assert "测试条件不完整或不一致" in response.text
 
 
 def test_deployment_question_waits_for_scenario_and_note_has_versions(client, csrf, topic):
@@ -156,172 +200,6 @@ def test_deployment_question_waits_for_scenario_and_note_has_versions(client, cs
     assert not db.query("SELECT id FROM claims WHERE statement=?", (body,))
 
 
-def test_comparison_rejects_more_than_three_products(client):
-    names = ["Hailo-8", "Hailo-10H", "BrainChip AKD1500", "Axelera Metis"]
-    ids = [station.entity("产品", name) for name in names]
-    response = client.get("/compare", params=[("id", identifier) for identifier in ids])
-    assert response.status_code == 200
-    assert "一次最多选择三款产品" in response.text
-
-
-def test_map_excludes_relationships_at_both_ends_of_archived_entity(client, csrf):
-    hailo = station.entity("厂商", "Hailo")
-    accelerator = station.entity("产品", "Hailo-10H")
-    raspberry = station.entity("厂商", "Raspberry Pi")
-    hat = station.entity("产品", "Raspberry Pi AI HAT+ 2")
-    edges = ((hailo, accelerator, "产品", "Hailo 发布 Hailo-10H"),
-             (accelerator, hat, "组件", "Hailo-10H 用于 Raspberry Pi AI HAT+ 2"),
-             (raspberry, hat, "产品", "Raspberry Pi 发布 AI HAT+ 2"))
-    for source, target, relation, explanation in edges:
-        db.execute("INSERT INTO relations(from_entity_id,to_entity_id,relation_type,explanation,created_at) VALUES(?,?,?,?,?)",
-                   (source, target, relation, explanation, db.now()))
-
-    assert len(client.get("/map/data").json()["relations"]) == 3
-    assert len(html.fromstring(client.get("/map").content).xpath("//div[contains(@class, 'relation-item')]")) == 3
-    response = client.post(f"/entities/{accelerator}/archive", data={"csrf": csrf}, follow_redirects=False)
-    assert response.status_code == 303
-    data = client.get("/map/data").json()
-    assert {entity["id"] for entity in data["entities"]} == {hailo, raspberry, hat}
-    assert [(row["from_entity_id"], row["to_entity_id"]) for row in data["relations"]] == [(raspberry, hat)]
-    rendered = html.fromstring(client.get("/map").content)
-    assert rendered.xpath("//div[contains(@class, 'relation-item')]/strong/a/@href") == [f"/entities/{raspberry}", f"/entities/{hat}"]
-
-
-def test_comparison_excludes_non_products_archived_and_missing_ids(client):
-    manufacturer = station.entity("厂商", "Hailo")
-    first = station.entity("产品", "Hailo-8")
-    second = station.entity("产品", "Hailo-10H")
-    archived = station.entity("产品", "Hailo-8R")
-    db.execute("UPDATE entities SET state='archived' WHERE id=?", (archived,))
-    response = client.get("/compare", params=[("id", identifier) for identifier in (manufacturer, first, second, archived, 999999, second)])
-    assert response.status_code == 200
-    assert [row["id"] for row in response.context["selected"]] == [second, first]
-    assert "2 款产品" in response.text
-    assert "一次最多选择三款产品" not in response.text
-
-
-def test_product_aliases_merge_evidence_and_count_as_one_comparison_slot(client, csrf):
-    nxp = station.entity("厂商", "NXP Semiconductors")
-    ara = station.entity("产品", "Ara240", parent_id=nxp)
-    assert station.entity("产品", "Ara240 DNPU", parent_id=nxp) == ara
-    dupe = station.entity("产品", "Ara240 独立神经处理单元", parent_id=nxp)
-    hailo = station.entity("厂商", "Hailo")
-    older = station.entity("产品", "Hailo-8", parent_id=hailo)
-    newer = station.entity("产品", "Hailo-10H", parent_id=hailo)
-    assert station.entity("产品", "Hailo 10H", parent_id=hailo) == newer != older
-    deepx = station.entity("厂商", "DEEPX")
-    dx_m1 = station.entity("产品", "DX-M1", parent_id=deepx)
-    assert station.entity("产品", "DX M1 Chip", parent_id=deepx) == dx_m1
-    assert station.entity("产品", "DX-M2", parent_id=deepx) != dx_m1
-    assert "代号不同" in client.post(f"/entities/{older}/merge", data={"csrf": csrf, "target_id": newer}).text
-    assert "归属厂商不同" in client.post(f"/entities/{newer}/merge", data={"csrf": csrf, "target_id": ara}).text
-    url = "https://www.eepw.com.cn/article/202610/484309.htm"
-    statement = "贸泽电子即日起开售NXP Semiconductors的全新Ara240独立神经处理单元。"
-    document, version = station.save_document(Source("贸泽开售 NXP Ara240", url, statement, "公开资料"), None)
-    claim = station.save_claim(document, version, statement, statement, "公开披露")
-    claim_alias = station.save_claim(document, version, "Ara240 是独立神经处理单元。", statement, "公开披露")
-    with db.transaction() as connection:
-        for identifier, claim_id in ((ara, claim), (dupe, claim_alias)):
-            connection.execute("INSERT INTO entity_fields(entity_id,field_name,value,claim_id,updated_at) VALUES(?,'业务定位','独立神经处理单元',?,?)",
-                               (identifier, claim_id, db.now()))
-            connection.execute("INSERT INTO relations(from_entity_id,to_entity_id,relation_type,explanation,claim_id,created_at) "
-                               "VALUES(?,?,'提供产品',?,?,?)", (nxp, identifier, statement, claim_id, db.now()))
-    event, _ = station.add_event({"identity_key": "nxp-ara240-availability", "event_type": "产品发布", "title": "NXP Ara240 上市",
-                                  "what_happened": statement, "why_important": "新增可购买的部署候选。"}, [claim], [dupe, ara], [])
-    assert "归并重复对象" in client.get(f"/entities/{dupe}").text
-    response = client.post(f"/entities/{dupe}/merge", data={"csrf": csrf, "target_id": ara}, follow_redirects=False)
-    assert response.headers["location"].startswith(f"/entities/{ara}?")
-    assert client.get(f"/entities/{dupe}", follow_redirects=False).headers["location"].startswith(f"/entities/{ara}?")
-    assert station.entity("产品", "Ara240 独立神经处理单元") == ara
-    assert db.query("SELECT entity_id,feed_only FROM event_entities WHERE event_id=?", (event,)) == [{"entity_id": ara, "feed_only": 0}]
-    assert db.query("SELECT entity_id FROM entity_fields") == [{"entity_id": ara}]
-    assert db.query("SELECT to_entity_id FROM relations") == [{"to_entity_id": ara}]
-    assert db.query("SELECT entity_id,claim_id FROM entity_claims") == [{"entity_id": ara, "claim_id": claim_alias}]
-    view = client.get(f"/entities/{ara}")
-    assert "Ara240 DNPU" in view.text and "归并保留的证据" in view.text
-    assert f'/documents/{document}?version={version}' in view.text
-    result = client.get("/compare", params=[("id", identifier) for identifier in (ara, dupe, ara, older, newer)])
-    assert {item["id"] for item in result.context["selected"]} == {ara, older, newer}
-    assert "已选择 3 / 3" in result.text and "一次最多选择三款产品" not in result.text
-    assert not html.fromstring(result.content).xpath(f"//input[@name='id'][@value='{dupe}']")
-
-
-RESNET_CONDITIONS = "模型 ResNet-50；INT8；批量 1；功耗 5W；设备 Raspberry Pi 5"
-
-
-@pytest.mark.parametrize(("first", "second", "comparable"), [
-    ("典型", "典型", False),
-    ("模型 ResNet-50；INT8；批量 1；设备 Raspberry Pi 5", "模型 ResNet-50；INT8；批量 1；设备 Raspberry Pi 5", False),
-    (RESNET_CONDITIONS, RESNET_CONDITIONS, True),
-    (RESNET_CONDITIONS, "设备: Raspberry Pi 5, batch=1, INT8, 功耗上限=5W, 模型: ResNet-50", True),
-    (RESNET_CONDITIONS.replace("5W", "2.5W"), "host Raspberry Pi 5; workload ResNet-50; batch_size=1; precision=int8; tdp=2500mW", True),
-    (RESNET_CONDITIONS, RESNET_CONDITIONS.replace("批量 1", "批量 2"), False),
-    (RESNET_CONDITIONS, RESNET_CONDITIONS.replace("5W", "2.5W"), False),
-    (RESNET_CONDITIONS, RESNET_CONDITIONS.replace("Pi 5", "Pi 4"), False),
-    (RESNET_CONDITIONS, RESNET_CONDITIONS.replace("INT8", "FP16"), False),
-    (RESNET_CONDITIONS, RESNET_CONDITIONS.replace("ResNet-50", "YOLOv8"), False),
-    (RESNET_CONDITIONS, RESNET_CONDITIONS.replace("ResNet-50", "默认模型"), False),
-    (RESNET_CONDITIONS, RESNET_CONDITIONS.replace("Raspberry Pi 5", "unknown"), False),
-    (RESNET_CONDITIONS, RESNET_CONDITIONS.replace("批量 1", "批量 1/2"), False),
-    (RESNET_CONDITIONS, RESNET_CONDITIONS.replace("INT8", "INT8；FP16"), False),
-    (RESNET_CONDITIONS.replace("Raspberry Pi 5", "Raspberry Pi 4 Model B"),
-     "设备 Raspberry Pi 4 Model B，负载 ResNet-50，功率 5 瓦，批量大小 1，精度 INT8", True),
-    (RESNET_CONDITIONS.replace("Raspberry Pi 5", "Raspberry Pi 4 Model B"),
-     RESNET_CONDITIONS.replace("Raspberry Pi 5", "Raspberry Pi 4 Model B+"), False),
-    *((RESNET_CONDITIONS, "；".join(part for index, part in enumerate(RESNET_CONDITIONS.split("；")) if index != missing), False)
-      for missing in range(5)),
-])
-def test_comparison_requires_complete_and_matching_dimensions(client, first, second, comparable):
-    products = [station.entity("产品", name) for name in ("Hailo-8", "Hailo-10H")]
-    for identifier, value in zip(products, (first, second)):
-        db.execute("INSERT INTO entity_fields(entity_id,field_name,value,updated_at) VALUES(?,'测试条件',?,?)",
-                   (identifier, value, db.now()))
-    response = client.get("/compare", params=[("id", identifier) for identifier in products])
-    assert response.context["comparable"] is comparable
-    assert ("暂不能直接排名" in response.text) is not comparable
-
-
-def test_comparison_lists_multiple_workloads_with_their_evidence(client, csrf):
-    first = station.entity("产品", "Hailo-8")
-    second = station.entity("产品", "Hailo-10H")
-    yolo_conditions = RESNET_CONDITIONS.replace("ResNet-50", "YOLOv8")
-    reports = [
-        ("ResNet-50", RESNET_CONDITIONS, "https://docs.pytorch.org/vision/stable/models/generated/torchvision.models.resnet50.html"),
-        ("YOLOv8", yolo_conditions, "https://docs.ultralytics.com/models/yolov8/"),
-    ]
-    timestamp = db.now()
-    claims = []
-    for model, conditions, url in reports:
-        statement = f"{model} 的性能测试记录"
-        document_id, version_id = station.save_document(Source(model, url, model), None)
-        claim_id = station.save_claim(document_id, version_id, statement, model, "公开披露")
-        claims.append(claim_id)
-        for field, value in (("实测性能", statement), ("测试条件", conditions)):
-            db.execute("INSERT INTO entity_fields(entity_id,field_name,value,claim_id,updated_at) VALUES(?,?,?,?,?)",
-                       (first, field, value, claim_id, timestamp))
-    db.execute("INSERT INTO entity_fields(entity_id,field_name,value,updated_at) VALUES(?,'测试条件',?,?)",
-               (second, RESNET_CONDITIONS, timestamp))
-
-    response = client.get("/compare", params=[("id", first), ("id", second)])
-    assert response.context["comparable"] is True
-    assert len(response.context["matched_conditions"]) == 1
-    assert "已匹配到一致的五要素测试条件" in response.text and "请结合原始来源核对版本与测量方法" in response.text
-    page = html.fromstring(response.content)
-    for field, values in (("实测性能", [f"{model} 的性能测试记录" for model, _, _ in reports]),
-                          ("测试条件", [conditions for _, conditions, _ in reports])):
-        cell, = page.xpath(f"//tr[th='{field}']/td[2]")
-        assert cell.xpath(".//p[@class='compare-value']/text()") == values[::-1]
-        assert cell.xpath(".//a/@href") == [item[2] for item in reversed(reports)]
-        assert cell.xpath(".//span[starts-with(text(),'依据 #')]/text()") == [f"依据 #{claim_id}" for claim_id in reversed(claims)]
-        assert cell.xpath(".//span[contains(@class,'badge')]/text()") == ["公开披露", "公开披露"]
-
-    assert client.post(f"/claims/{claims[0]}/verify", data={"csrf": csrf, "verification": "人工核对发现不符"}, follow_redirects=False).status_code == 303
-    response = client.get("/compare", params=[("id", first), ("id", second)])
-    assert response.context["matched_conditions"] == []
-    assert response.context["comparable"] is False
-    assert "已匹配到一致的五要素测试条件" not in response.text
-
-
 def test_topic_update_dedups_one_judgment_per_purpose():
     revision = {"topic_id": 2, "purpose": "行业竞争", "conclusion": "Hailo 的软件套件提供模型编译和运行时等组件。", "status": "得到加强", "reason": "本次补充软件工具链相关的公开资料。", "supporting_refs": ["f1"]}
     draft = Draft.model_validate({"judgments": [revision, revision], "completion_notes": "已检查软件条件和适用范围。", "complete": True})
@@ -334,7 +212,7 @@ def test_event_date_saves_valid_iso_date(topic):
     document_id, version_id = station.save_document(source, None)
     claim_id = station.save_claim(document_id, version_id, "贸泽电子开售 NXP Ara240 独立神经处理单元。", text, "厂商宣称")
     scope = {"entities": [], "topics": [topic]}
-    value = {"identity_key": "nxp|ara240|产品发布|2026-10-29", "event_type": "产品发布", "title": "NXP Ara240 独立神经处理单元上市", "what_happened": "贸泽电子宣布开售 Ara240 独立神经处理单元。", "why_important": "公开销售渠道为边缘推理部署提供了新的候选产品。", "occurred_at": "2026-10-29", "claim_refs": [1], "entities": [{"kind": "产品", "name": "Ara240"}], "topic_ids": [topic["id"]]}
+    value = {"identity_key": "nxp|ara240|产品发布|2026-10-29", "event_type": "产品发布", "title": "NXP Ara240 独立神经处理单元上市", "what_happened": "贸泽电子宣布开售 Ara240 独立神经处理单元。", "why_important": "公开销售渠道为边缘推理部署提供了新的候选产品。", "occurred_at": "2026-10-29", "claim_refs": [1], "entities": [{"kind": "芯片", "name": "Ara240"}], "topic_ids": [topic["id"]]}
     event_id, created = save_research_event(ExtractEvent.model_validate(value), [{"content": text}], [claim_id], scope)
     assert created
     assert db.one("SELECT occurred_at FROM events WHERE id=?", (event_id,))["occurred_at"] == "2026-10-29"

@@ -1,0 +1,54 @@
+{% from 'macros.html' import token with context %}
+{% macro detail(d) %}
+{% for key in ['role','interface','level','date','field','value'] %}{% if d[key] %}<span>{{ d[key] }}</span> {% endif %}{% endfor %}
+{% if d.quantity %}<span>× {{ d.quantity }}</span>{% endif %}
+{% for a in d.attributes %}<span>{{ a.field }} · {{ a.value }} {% for fid in a.facts %}<a href="/map/fact/{{ fid }}">#{{ fid }}</a>{% endfor %}</span>{% endfor %}
+{% for k,v in d.get('conditions',{}).items() %}<span class="badge">{{ k }} · {{ v }}</span> {% endfor %}
+{% endmacro %}
+
+{% macro relation(f) %}
+<div class="industry-link">
+  {% if f.conflict %}<strong class="badge tone-warning">存在冲突</strong>{% endif %}
+  <a href="/map/entity/{{ f.subject }}">{{ f.source }}<small>{{ [f.source_kind,f.source_brand,f.source_variant]|select|join(" · ") }} #{{ f.subject }}</small></a>
+  <a class="industry-verb" href="/map/fact/{{ f.id }}">{{ f.predicate }} →<small>查看依据</small></a>
+  {% if f.predicate!='规格' %}<a href="/map/entity/{{ f.object }}">{{ f.target }}<small>{{ [f.target_kind,f.target_brand,f.target_variant]|select|join(" · ") }} #{{ f.object }}</small></a>{% endif %}
+  {% if f.details %}<div class="industry-detail">{{ detail(f.details) }}</div>{% endif %}
+  {% for fid in f.facts if fid != f.id %}<a href="/map/fact/{{ fid }}">补充依据 #{{ fid }}</a>{% endfor %}
+</div>
+{% endmacro %}
+
+{% macro editor(catalog,kinds,f=none) %}
+{% set values=draft or {} %}
+{% set issue_id=values.get('issue_id',request.query_params.get('issue_id','')) %}
+<details class="panel" id="add-fact" {{ 'open' if values or issue_id or request.query_params.get('chunk') }}>
+  <summary>{{ '更正这条事实' if f else '从原文补充事实' }}</summary>
+  <form class="stack-form section-space" action="/api/industry/edits" method="post">
+    {{ token() }}<input type="hidden" name="action" value="fact">
+    {% if values.release_id %}<label>核实版本 #{{ values.release_id }} 的所属软件。仅在发布说明中选择“发布版本”，其他用途选择“关联版本”并填写 role。<input type="hidden" name="release_id" value="{{ values.release_id }}"></label>{% endif %}
+    {% if issue_id %}<label>补录提取异常 #{{ issue_id }}<input type="hidden" name="issue_id" value="{{ issue_id }}"></label>{% endif %}
+    {% if f %}<input type="hidden" name="replace" value="{{ f.id }}"><input type="hidden" name="revision" value="{{ values.get('revision',f.revision) }}">{% endif %}
+    {% for side,label in [('source','主体'),('target','对象')] %}
+      {% if loop.last %}<label>关系<select name="predicate">{% for verb in catalog.relations %}<option {{ 'selected' if values.get("predicate",f.predicate if f else "")==verb }}>{{ verb }}</option>{% endfor %}</select></label><strong data-required></strong>{% endif %}
+      <div class="industry-fields">
+        <label>{{ label }}类别<select name="{{ side }}_kind">{% for k in kinds %}<option {{ 'selected' if values.get(side+"_kind",f[side+"_kind"] if f else "")==k }}>{{ k }}</option>{% endfor %}</select></label>
+        <label>名称或型号<input required name="{{ side }}_name" value="{{ values.get(side+'_name',f[side] if f else '') }}"></label>
+        {% for key,title in [('brand','品牌'),('variant','具体版本')] %}<label>{{ title }}<input name="{{ side }}_{{ key }}" value="{{ values.get(side+'_'+key,f[side+'_'+key] if f else '') }}"></label>{% endfor %}
+      </div>
+    {% endfor %}
+    <label>条件与参数 JSON<textarea name="details" rows="2">{{ values.details if 'details' in values else (f.details if f else {})|tojson }}</textarea></label>
+    <small>可填写 role、quantity、interface、date、level、conditions。规格的主体和对象相同，需提供 field 和 value。兼容依据 level 可填厂商声明、厂商验证、第三方实测或商业集成。</small>
+    <label>当前版本片段编号<input name="chunk_id" type="number" min="1" required value="{{ values.get('chunk_id',f.references[0].chunk_id if f and f.references else request.query_params.get('chunk','')) }}"></label>
+    <label>连续原文<textarea name="quote" required minlength="4" rows="3">{{ values.get('quote',f.references[0].excerpt if f and f.references else '') }}</textarea></label>
+    <label>核对说明<input name="reason" value="{{ values.get('reason','') }}" required></label>
+    <button class="button primary">保存人工核对结果</button>
+  </form>
+</details>
+{% endmacro %}
+
+{% macro entity_form(item,action,label) %}
+<form action="/api/industry/edits" method="post" class="actions">{{ token() }}
+<input type="hidden" name="id" value="{{ item.id }}"><input type="hidden" name="stamp" value="{{ item.updated_at }}">
+{% if action=='merge' %}<input list="entity-targets" required name="target" aria-label="保留档案编号" placeholder="保留档案编号">{% endif %}
+<button class="button" name="action" value="{{ action }}">{{ label }}</button>
+</form>
+{% endmacro %}

@@ -15,6 +15,7 @@
   <script src="/static/htmx.min.js?v={{ asset_version }}" defer></script>
   <script src="/static/app.js?v={{ asset_version }}" defer></script>
   <script src="/static/station.js?v={{ asset_version }}" defer></script>
+  {% block page_assets %}{% endblock %}
 </head>
 <body>
   <a class="skip-link" href="#content">跳到正文</a>
@@ -75,7 +76,8 @@
       <div class="page">
         {% if notice %}<div class="alert tone-success">{{ icon('check-circle') }}<p role="status">{{ notice }}</p></div>{% endif %}
         {% if error %}<div class="alert tone-danger">{{ icon('alert') }}<p role="alert">{{ error }}</p></div>{% endif %}
-        {% if not worker_alive %}<div class="alert tone-warning">{{ icon('info') }}<p>后台研究服务未运行。阅读和保存可正常使用；排队任务将在后台服务启动后执行。<a href="/settings#operation">查看启动方式</a></p></div>{% endif %}
+        {% if not worker_alive %}<div class="alert tone-warning">{{ icon('info') }}<p>后台研究服务未运行。阅读和保存可正常使用。排队任务将在后台服务启动后执行。<a href="/settings#operation">查看启动方式</a></p></div>
+        {% elif runtime.status != 'ready' %}<div class="alert tone-warning">{{ icon('alert') }}<p>网站、后台服务或数据库版本不一致，请同时重启网站与后台服务。<a href="/settings#operation">查看运行状态</a></p></div>{% endif %}
         {% block content %}{% endblock %}
         <footer class="page-footer"><span class="mono">Researcher Web</span><span>行业变化、来源证据与认知修订均保留记录。</span></footer>
       </div>
@@ -94,7 +96,7 @@
         </div>
         <div class="command-section" data-command-section="scopes" hidden>
           <p class="command-group">检索范围</p>
-          {% for href, label, symbol in [('/updates', '行业动态', 'pulse'), ('/companies', '厂商与产品', 'chip'), ('/evidence', '证据管理', 'evidence'), ('/library', '成果库', 'archive'), ('/personal', '个人批注', 'note'), ('/admin/funnel', '漏斗条目', 'filter')] %}
+          {% for href, label, symbol in [('/updates', '行业动态', 'pulse'), ('/evidence', '证据管理', 'evidence'), ('/library', '成果库', 'archive'), ('/personal', '个人批注', 'note'), ('/admin/funnel', '漏斗条目', 'filter')] %}
           <a class="command-item" href="{{ href }}" data-command-search="{{ href }}" hidden>{{ icon(symbol) }}<span>在{{ label }}中查找“<b data-command-term></b>”</span><small>{{ href }}</small></a>
           {% endfor %}
         </div>

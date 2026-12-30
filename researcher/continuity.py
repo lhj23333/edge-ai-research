@@ -58,6 +58,7 @@ def evidence_hash(connection, kind, identifier, *, archive_versions=None):
     """, (identifier, kind, kind, identifier, kind, identifier, kind, identifier,
           encode(archive_versions or []), archive_versions is None))
     documents = [tuple(row) for row in rows]
+    documents.extend(tuple(row) for row in connection.execute("SELECT id,revision,subject,object FROM current_facts ORDER BY id"))
     return digest(documents if archive_versions is None else [documents, archive_versions])
 
 
@@ -94,11 +95,11 @@ def document_for_url(url):
 def context_for_task(task):
     job = json.loads(task.get("job_json") or "{}")
     scope = job.get("scope", {})
-    return {"scope": {"entities": sorted(item["id"] for item in scope.get("entities", [])), "topics": sorted(item["id"] for item in scope.get("topics", [])), "sources": scope.get("sources", {})}, "conditions": job.get("conditions", {}), "topic_id": task.get("topic_id"), "profile": task.get("profile_fingerprint")}
+    return {"scope": {"entities": sorted(item["id"] for item in scope.get("entities", [])), "topics": sorted(item["id"] for item in scope.get("topics", [])), "sources": scope.get("sources", {})}, "conditions": job.get("conditions", {}), "topic_id": task.get("topic_id"), "profile": task.get("profile_fingerprint"), "pins": {k:job[k] for k in ("pinned_document_ids","pinned_version_ids","pinned_entity_ids","chunk_ids") if job.get(k)}}
 
 
 def processing_context(job):
-    return digest({key: job.get(key) for key in ("main_question", "conditions", "target_kind", "target_id", "topic_id", "purpose", "completion", "subquestions")})
+    return digest({key: job.get(key) for key in ("main_question", "conditions", "target_kind", "target_id", "topic_id", "purpose", "completion", "subquestions","pinned_document_ids","pinned_version_ids","pinned_entity_ids","chunk_ids")})
 
 
 def cache_candidates(task, kind="search_web"):

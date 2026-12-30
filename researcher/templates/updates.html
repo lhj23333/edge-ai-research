@@ -1,6 +1,6 @@
 {% extends 'base.html' %}
 {% from 'macros.html' import token with context %}
-{% from 'ui.html' import icon, page_header, empty %}
+{% from 'ui.html' import icon, page_header, empty, pagination %}
 {% block content %}
 {% set run_states = {'complete':'已完成','partial':'部分完成','failed':'采集失败','running':'正在采集','never':'未运行'} %}
 {% call page_header('', '行业动态', '查看精选事件、评分达到浏览门槛的资料和近期热度。') %}
@@ -23,7 +23,7 @@
 </section>
 
 <form action="/updates" method="get" class="toolbar" aria-label="筛选行业动态">
-  <label>查看<select name="view">{% for key,label in [('selected','精选'),('all','全部（' ~ browse_floor ~ ' 分以上）'),('heat','热度榜')] %}<option value="{{ key }}" {{ 'selected' if filters.view==key }}>{{ label }}</option>{% endfor %}</select></label>
+  <label>查看<select name="view">{% for key,label in [('selected','精选 · 按首次可用'),('all','全部已核验'),('published','按原文发布'),('heat','热度榜')] %}<option value="{{ key }}" {{ 'selected' if filters.view==key }}>{{ label }}</option>{% endfor %}</select></label>
   <label class="toolbar-grow">关键词<span class="input-icon">{{ icon('search') }}<input type="search" name="q" value="{{ filters.q }}" placeholder="标题或事件内容"></span></label>
   <label>事件类别<select name="event_type"><option value="">全部</option>{% for value in event_types %}<option value="{{ value }}" {{ 'selected' if filters.event_type==value else '' }}>{{ value }}</option>{% endfor %}</select></label>
   <label>厂商<input name="company" value="{{ filters.company }}" placeholder="厂商名称"></label>
@@ -38,18 +38,21 @@
 
 <div class="layout-split">
   <section aria-labelledby="events-title">
-    <div class="section-title"><h2 id="events-title">{{ icon('pulse') }}事件</h2><span class="panel-note mono">{{ events|length }} 项</span></div>
+    <div class="section-title"><h2 id="events-title">{{ icon('pulse') }}事件</h2><span class="panel-note mono">{{ pager.total }} 项</span></div>
     <div class="stack-sm">
       {% for event in events %}
       <article class="event-card">
         <div class="event-meta">
           {% for tag in event.get('tags') or [event.event_type] %}<span class="badge tone-accent">{{ tag }}</span>{% endfor %}
-          <time class="mono">{{ (event.occurred_at or event.published_at or event.created_at)[:10] }}</time>
+          <time class="mono">首次可用 {{ (event.first_visible or event.created_at)|localtime }}</time>
+          {% set publication = event.get('latest_publication', event.published_at) %}
+          {% if publication %}<span>原文 {{ publication[:10] }}</span>{% endif %}
+          {% if event.inferred_date and not event.occurred_at %}<span class="badge tone-warning">按发现时间收录</span>{% endif %}
           {% if event.background %}<span class="badge">背景资料</span>{% endif %}
           <span class="event-count">{{ icon('evidence') }}{{ event.evidence_count }} 条证据</span>
           {% if event.get('feed_score') is not none %}
             <span class="badge">{{ '%g'|format(event.feed_score) }} 分</span>
-            {% if event.get('independent_source_count') is not none and event.get('heat_score') is not none %}<span class="event-count">近 48 小时 {{ event.independent_source_count }} 个独立来源 · 热度 {{ '%.2f'|format(event.heat_score) }}</span>{% endif %}
+            {% if event.get('independent_source_count') is not none and event.get('heat_score') is not none %}<span class="event-count">近 {{ event.freshness_hours }} 小时 {{ event.independent_source_count }} 个独立来源 · 热度 {{ '%.2f'|format(event.heat_score) }}</span>{% endif %}
           {% endif %}
           {% if event.get('first_party_confirmed') %}<span class="badge tone-success">T1 一手</span>{% endif %}
         </div>
@@ -62,9 +65,7 @@
       {{ empty('当前筛选下没有事件', '', 'filter') }}
       {% endfor %}
     </div>
-    {% if candidates %}<section class="panel section-space"><div class="panel-head"><h2>达到浏览门槛的其他资料</h2></div><div class="list">
-      {% for item in candidates %}<a class="list-item" href="{% if item.document_id is not none %}/documents/{{ item.document_id }}{% if item.version_id is not none %}?version={{ item.version_id }}{% endif %}{% else %}/admin/funnel?item_id={{ item.id }}{% endif %}"><strong>{{ item.title }}</strong><small>{{ item.tier }}{% if item.get('feed_score') is not none %} · {{ item.feed_score }} 分{% endif %} · {{ item.published_at|localtime }}</small></a>{% endfor %}
-    </div></section>{% endif %}
+    {{ pagination(pager) }}
   </section>
 
   <aside class="stack">

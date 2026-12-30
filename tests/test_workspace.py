@@ -1,11 +1,10 @@
 import json
+import os
 import secrets
 import sqlite3
-import os
 import subprocess
 import sys
 import time
-import zipfile
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlsplit
 
@@ -16,19 +15,27 @@ from researcher import db
 from researcher.app import BUILD_ID, render_markdown
 from researcher.cli import backup, lock_file, restore
 from researcher.config import DATA, Profile, save_profile, settings
+from researcher.providers import source_url, structured_json
 from researcher.research_engine import ResearchRun
-from researcher.providers import source_url
 from researcher.scheduler import next_run, next_topic_run, tick
 from researcher.service import save_artifact
-from researcher.providers import structured_json
 
 
-@pytest.mark.parametrize("path", ["/", "/updates", "/map", "/map/data", "/companies", "/compare", "/evidence", "/questions", "/personal", "/watchlist", "/topics", "/library", "/settings", "/tasks", "/health", "/static/style.css", "/static/station.css", "/static/station.js", "/static/app.js", "/static/htmx.min.js"])
+@pytest.mark.parametrize("path", [
+    "/", "/updates", "/updates?view=all", "/updates?view=heat", "/updates?view=published",
+    "/map", "/map?view=vendor", "/map?view=compare", "/map?view=market", "/map?view=software",
+    "/map?view=deployment", "/map?view=sources", "/map?view=review", "/evidence", "/questions",
+    "/personal", "/watchlist", "/topics", "/library", "/settings", "/tasks", "/research",
+    "/admin/sources", "/admin/funnel", "/admin/eval", "/api/industry/overview", "/health",
+    "/static/style.css", "/static/station.css", "/static/station.js", "/static/app.js", "/static/htmx.min.js",
+])
 def test_routes_and_headers(client, path):
     response = client.get(path)
     assert response.status_code == 200
     assert response.headers["x-frame-options"] == "DENY"
     assert "frame-ancestors 'none'" in response.headers["content-security-policy"]
+    if not path.startswith(("/api/", "/static/", "/health")):
+        assert "<main" in response.text and "<h1" in response.text
 
 
 def test_health_exposes_loaded_build_and_database_schema(client):
@@ -56,7 +63,7 @@ def test_record_ids_are_rejected_before_querying_sqlite(client, csrf, topic, inv
         ("GET", f"/admin/sources?edit={invalid}"),
         ("GET", f"/admin/funnel?item_id={invalid}"),
         ("POST", f"/admin/sources/{invalid}/push"),
-        ("GET", f"/compare?id={topic['id']}&id={invalid}"),
+        ("GET", f"/api/industry/compare?id={topic['id']}&id={invalid}"),
     )
     for method, path in paths:
         response = client.request(method, path, data={"csrf": csrf} if method == "POST" else None)
@@ -71,7 +78,7 @@ def test_empty_id_filters_and_question_action_links_remain_usable(client, topic)
     assert f'target_id={topic["id"]}&action=verify' in response.text
     assert "event_id=None" not in response.text and "claim_id=None" not in response.text
     assert client.get(f"/questions?target_id={topic['id']}&action=verify").status_code == 200
-    assert client.get("/compare?id=9223372036854775807").status_code == 200
+    assert client.get("/api/industry/compare?id=9223372036854775807").status_code == 404
 
 
 def test_create_edit_observation_and_context(client, csrf, topic):
@@ -115,7 +122,7 @@ def test_historical_topic_schedule_stays_parked_until_explicitly_enabled(client,
     assert "历史定时计划已停用" in client.get(path).text
     assert client.post(path + "/schedule", data={"schedule": "weekly"}).status_code == 403
     tick()
-    assert not db.query("SELECT id FROM tasks")
+    assert db.query("SELECT kind,automatic FROM tasks")==[{"kind":"source_discovery","automatic":0}]
 
     fields = {"csrf": csrf, "schedule": "weekly", "schedule_time": "09:00", "weekday": 0}
     response = client.post(path + "/schedule", data={**fields, "action": "save"})
@@ -129,7 +136,7 @@ def test_historical_topic_schedule_stays_parked_until_explicitly_enabled(client,
     db.execute("UPDATE topic_research_schedules SET next_run=?", (due,))
     tick()
     tick()
-    tasks = db.query("SELECT * FROM tasks")
+    tasks = db.query("SELECT * FROM tasks WHERE kind='revise'")
     assert len(tasks) == 1
     task = tasks[0]
     assert task["kind"] == "revise" and task["automatic"] and task["topic_id"] == identifier
@@ -141,10 +148,10 @@ def test_historical_topic_schedule_stays_parked_until_explicitly_enabled(client,
     response = client.post(path + "/schedule", data={"csrf": csrf, "schedule": "manual"})
     assert "专题定向更新计划已停用" in response.text
     assert db.one("SELECT frequency,next_run FROM topic_research_schedules") == {"frequency": "weekly", "next_run": None}
-    assert db.one("SELECT status FROM tasks")["status"] == "cancelled"
+    assert db.one("SELECT status FROM tasks WHERE kind='revise'")["status"] == "cancelled"
     assert db.one("SELECT schedule,next_run FROM topics WHERE id=?", (identifier,)) == {"schedule": "weekly", "next_run": due}
     tick()
-    assert db.query("SELECT kind FROM tasks") == [{"kind": "revise"}]
+    assert db.query("SELECT kind FROM tasks WHERE kind!='source_discovery'") == [{"kind": "revise"}]
     assert "专题定向更新计划已启用" in client.post(path + "/schedule", data={**fields, "action": "enable"}).text
     assert client.post(f"/knowledge/{identifier}/archive", data={"csrf": csrf}, follow_redirects=False).status_code == 303
     assert db.one("SELECT next_run FROM topic_research_schedules")["next_run"] is None
@@ -169,9 +176,9 @@ def test_artifact_version_search_edit_and_export(client, csrf, topic):
 
 
 def test_limits_persist_and_reject_invalid_values(client, csrf):
-    client.post("/settings/limits", data={"csrf": csrf, "daily_requests": 20, "task_requests": 5, "output_tokens": 2048})
+    client.post("/settings", data={"section":"limits", "csrf": csrf, "daily_requests": 20, "task_requests": 5, "output_tokens": 2048})
     assert settings()["limits"]["daily_requests"] == 20
-    client.post("/settings/limits", data={"csrf": csrf, "daily_requests": -1, "task_requests": 0, "output_tokens": 0})
+    client.post("/settings", data={"section":"limits", "csrf": csrf, "daily_requests": -1, "task_requests": 0, "output_tokens": 0})
     assert settings()["limits"]["daily_requests"] == 20
     assert (DATA / "config.json").stat().st_mode & 0o777 == 0o600
     assert DATA.stat().st_mode & 0o777 == 0o700
@@ -179,10 +186,10 @@ def test_limits_persist_and_reject_invalid_values(client, csrf):
 
 @pytest.mark.parametrize("invalid", ["Asia/Invalid_Audit_Zone", "", "   "])
 def test_limits_reject_invalid_timezone_without_saving_any_changes(client, csrf, invalid):
-    valid = client.post("/settings/limits", data={"csrf": csrf, "timezone": "UTC", "daily_requests": "47"}, follow_redirects=False)
+    valid = client.post("/settings", data={"section":"limits", "csrf": csrf, "timezone": "UTC", "daily_requests": "47"}, follow_redirects=False)
     assert valid.status_code == 303 and "notice=" in valid.headers["location"]
     before = (DATA / "config.json").read_bytes()
-    response = client.post("/settings/limits", data={"csrf": csrf, "timezone": invalid, "daily_requests": "48"}, follow_redirects=False)
+    response = client.post("/settings", data={"section":"limits", "csrf": csrf, "timezone": invalid, "daily_requests": "48"}, follow_redirects=False)
     assert response.status_code == 303
     location = urlsplit(response.headers["location"])
     assert location.path == "/settings"
@@ -207,36 +214,30 @@ def test_real_calendar_boundaries():
     assert next_topic_run("weekly", "09:00", 0, "Asia/Shanghai", friday) == "2026-11-02T01:00:00+00:00"
 
 
-def test_backup_restore_and_running_service_guard(topic):
+def test_backup_restore_and_running_service_guard(topic, tmp_path):
     first = save_artifact(topic["id"], "项目研究意图", topic["question"])
     db.execute("INSERT INTO topic_research_schedules(topic_id,frequency,schedule_time,weekday,next_run) VALUES(?,'weekly','09:00',0,?)",
                (topic["id"], db.now()))
-    destination = DATA.parent / "roundtrip.zip"
-    if destination.exists():
-        destination.unlink()
+    destination = tmp_path / "roundtrip.zip"
     backup(destination)
-    with zipfile.ZipFile(destination) as archive:
-        assert "secrets.json" not in archive.namelist()
-        assert json.loads(archive.read("manifest.json"))["version"] == 2
     with pytest.raises(SystemExit):
         restore(destination)
-    with lock_file("worker.lock"):
-        with pytest.raises(SystemExit):
-            restore(destination, replace=True)
+    with lock_file("worker.lock"), pytest.raises(SystemExit):
+        restore(destination, replace=True)
     db.execute("UPDATE artifacts SET title='研究意图补充' WHERE id=?", (first,))
+    (DATA/"secrets.json").write_text(json.dumps({"obsolete":secrets.token_urlsafe()}))
     restore(destination, replace=True)
+    assert json.loads((DATA/"secrets.json").read_text()) == {}
     assert db.one("SELECT title FROM artifacts WHERE id=?", (first,))["title"] == "项目研究意图"
     assert db.one("SELECT schedule FROM topics WHERE id=?", (topic["id"],))["schedule"] == "manual"
     assert db.one("SELECT frequency,next_run FROM topic_research_schedules") == {"frequency": "weekly", "next_run": None}
     assert not list(DATA.glob(".backup-*"))
     assert not list(DATA.glob(".restore-*"))
-    destination.unlink()
 
 
 def test_foreign_keys_and_transaction_rollback(topic):
-    with pytest.raises(sqlite3.IntegrityError):
-        with db.transaction() as connection:
-            connection.execute("INSERT INTO messages(topic_id,role,body,created_at) VALUES(?,?,?,?)", (topic["id"] + 10000, "observation", "项目观察", db.now()))
+    with pytest.raises(sqlite3.IntegrityError), db.transaction() as connection:
+        connection.execute("INSERT INTO messages(topic_id,role,body,created_at) VALUES(?,?,?,?)", (topic["id"] + 10000, "observation", "项目观察", db.now()))
     assert not db.query("SELECT * FROM messages")
 
 
@@ -257,8 +258,8 @@ def test_source_validation_and_malformed_model_result():
 
 
 def test_worker_restart_and_exclusive_execution(topic):
-    from researcher.config import ROOT
     from researcher.app import worker_alive
+    from researcher.config import ROOT
     for attempt in range(2):
         worker = subprocess.Popen([sys.executable, "-m", "researcher.cli", "worker"], cwd=ROOT, env=os.environ.copy(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         try:
@@ -269,7 +270,7 @@ def test_worker_restart_and_exclusive_execution(topic):
                 time.sleep(0.1)
             else:
                 pytest.fail("后台服务未产生心跳")
-            duplicate = subprocess.run([sys.executable, "-m", "researcher.cli", "worker"], cwd=ROOT, env=os.environ.copy(), capture_output=True, timeout=10)
+            duplicate = subprocess.run([sys.executable, "-m", "researcher.cli", "worker"], cwd=ROOT, env=os.environ.copy(), capture_output=True, timeout=10, check=False)
             assert duplicate.returncode != 0
             assert "已有 worker" in duplicate.stderr.decode()
             assert db.one("SELECT title FROM topics WHERE id=?", (topic["id"],))["title"] == topic["title"]

@@ -2,6 +2,7 @@ import asyncio
 import os
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 
 import httpx
@@ -9,13 +10,31 @@ import pytest
 
 from researcher import continuity, db, knowledge, research, station
 from researcher.config import DATA, ROOT, Profile, save_profile, settings, write_json
-from researcher.ingest import benchmark, briefing, jobs
-from researcher.ingest.cluster import Decision, assign, commit, confirmed, correct_assignment, shortlist
-from researcher.ingest.collectors import DATE_PROBE_BYTES, Entry, FeedConfig, save_source, stamp
-from researcher.ingest.funnel import NamedEntity, Prefilter, Score, Writeup, assessment_row, evaluate, model_request, parse_assessment, process_item, save_assessment, save_original, single_score
-from researcher.ingest.gate import body_gate, observe
 from researcher.industry import selection
-from researcher.providers import BudgetExceeded, Gateway, Source, YieldResearch
+from researcher.ingest import briefing, jobs, pipeline
+from researcher.ingest.cluster import (
+    Decision,
+    assign,
+    commit,
+    confirmed,
+    correct_assignment,
+    shortlist,
+)
+from researcher.ingest.collectors import Entry, FeedConfig, save_source, stamp
+from researcher.ingest.funnel import (
+    NamedEntity,
+    Prefilter,
+    Score,
+    Writeup,
+    assessment_row,
+    evaluate,
+    model_request,
+    parse_assessment,
+    process_item,
+    save_assessment,
+)
+from researcher.ingest.gate import body_gate, observe
+from researcher.providers import BudgetExceeded, Gateway, ResearchError, Source, YieldResearch
 from researcher.research_engine import ResearchRun
 from researcher.research_models import Gap
 from researcher.scheduler import tick
@@ -63,7 +82,7 @@ def test_retry_uses_enabled_observer_and_rechecks_initial_archive_window(tmp_pat
             row = connection.execute("SELECT * FROM feed_sources WHERE id=?", (source_id,)).fetchone()
             observe(connection, row, entries, discovered, selection())
     item = db.one("SELECT id,source_id,state,gate_reason FROM feed_items WHERE canonical_url=?", (modalix.url,))
-    assert item["source_id"] == original_id and item["state"] == "discovered" and item["gate_reason"] == "inferred_date"
+    assert item["source_id"] == original_id and item["state"] == "pending_date" and item["gate_reason"] == "missing_date"
     save_source(original.model_copy(update={"enabled": False}), original_id)
     other = jobs.enqueue(poll=False)
     response = client.post(f"/admin/funnel/{item['id']}/retry", data={"csrf": csrf}, follow_redirects=False)
@@ -79,11 +98,12 @@ def test_retry_uses_enabled_observer_and_rechecks_initial_archive_window(tmp_pat
     assert db.query("SELECT source_id FROM feed_observations WHERE item_id=? ORDER BY source_id", (item["id"],)) == [
         {"source_id": original_id}, {"source_id": observer_id},
     ]
-    assert db.one("SELECT state FROM feed_items WHERE canonical_url=?", (hailo.url,))["state"] == "discovered"
+    assert db.one("SELECT state FROM feed_items WHERE canonical_url=?", (hailo.url,))["state"] == "pending_date"
     assert not db.query("SELECT id FROM usage")
 
 
-def test_t2_item_uses_single_score_and_t1_skips_prefilter_and_score(tmp_path, served_folder):
+@pytest.mark.parametrize("tier",["T1","T1.5","T2"])
+def test_every_tier_requires_scoring_before_archive(tmp_path, served_folder,tier):
     discovered = datetime.now(timezone.utc).replace(microsecond=0)
     published = discovered - timedelta(hours=1)
     (tmp_path / "candidate.html").write_text(
@@ -91,7 +111,7 @@ def test_t2_item_uses_single_score_and_t1_skips_prefilter_and_score(tmp_path, se
         f"<body><article><h1>{HAILO_TITLE}</h1><p>{HAILO_SUMMARY}</p></article></body></html>", encoding="utf-8",
     )
     url = served_folder + "/candidate.html"
-    feed = FeedConfig(key="t2-media", name="行业媒体", kind="rss", tier="T2", publisher="t2-media",
+    feed = FeedConfig(key="t2-media", name="行业媒体", kind="rss", tier=tier, publisher="t2-media",
                       url=served_folder + "/list.xml", enabled=True)
     source_id = save_source(feed)
     policy = selection()
@@ -99,7 +119,7 @@ def test_t2_item_uses_single_score_and_t1_skips_prefilter_and_score(tmp_path, se
         row = connection.execute("SELECT * FROM feed_sources WHERE id=?", (source_id,)).fetchone()
         observe(connection, row, [Entry(url, HAILO_TITLE, HAILO_SUMMARY)], discovered, policy)
     item = db.one("SELECT * FROM feed_items")
-    assert item["state"] == "discovered" and item["gate_reason"] == "inferred_date"
+    assert item["state"] == "pending_date" and item["published_at"] is None
     task_id = jobs.enqueue(poll=False)
     assert claim_task(False)["id"] == task_id
     record_prefilter(task_id, item, Prefilter(keep=True, reason="相关产品公告"))
@@ -119,46 +139,98 @@ def test_t2_item_uses_single_score_and_t1_skips_prefilter_and_score(tmp_path, se
         asyncio.run(process())
     stages = db.query("SELECT stage,status FROM item_evaluations WHERE item_id=? ORDER BY stage", (item["id"],))
     assert stages == [{"stage": "prefilter", "status": "success"}, {"stage": "score", "status": "pending"}]
+    assert not db.query("SELECT id FROM document_versions")
+    assert not db.query("SELECT id FROM source_snapshots")
+    assert not db.query("SELECT id FROM events")
 
 
-def test_conditional_fetch_pins_the_version_used_by_the_task(tmp_path, served_folder):
-    published = datetime.fromisoformat("2026-11-23T10:26:34+00:00")
-    detail = tmp_path / "citizen-science.txt"
-    detail.write_text(RASPBERRY_SUMMARY, encoding="utf-8")
-    url = served_folder + "/" + detail.name
-    feed = FeedConfig(key="raspberry-replay", name="Raspberry Pi", kind="rss", tier="T1.5", publisher="raspberry-pi", url=served_folder + "/news.xml", enabled=True)
-    source_id = save_source(feed)
-    policy = selection()
-    with db.transaction() as connection:
-        source = connection.execute("SELECT * FROM feed_sources WHERE id=?", (source_id,)).fetchone()
-        cursor, _, _ = observe(connection, source, [], published, policy)
-        connection.execute("UPDATE feed_sources SET cursor_json=? WHERE id=?", (station.encode(cursor), source_id))
-        source = dict(connection.execute("SELECT * FROM feed_sources WHERE id=?", (source_id,)).fetchone())
-        observe(connection, source, [Entry(url, RASPBERRY_TITLE, published_at=published)], published + timedelta(minutes=1), policy)
+@pytest.fixture
+def local_article(tmp_path, served_folder, monkeypatch):
+    monkeypatch.setattr(knowledge, "get_resource", partial(knowledge.get_resource, allowed_hosts={"127.0.0.1"}))
+    return tmp_path / "article.txt", served_folder + "/article.txt"
+
+
+def test_verified_feed_publishes_facts_evidence_and_pins_version(local_article, local_gateway, cached_bge_m3):
+    base_url, endpoints, _ = local_gateway
+    save_profile(Profile(id="local", name="测试模型", provider="deepseek", base_url=base_url,
+                         model="deepseek-chat", chat_verified=db.now()), "local-test")
+    quote = "Hailo 发布 Hailo-10H 芯片，支持在边缘设备上执行生成式 AI 推理。"
+    # 仅模型回复使用受控输入。正文读取、评分规则、核验、索引和归档执行正常流程。
+    responses = iter([
+        dict(relevance=20, novelty=25, impact=18, evidence=18, timeliness=9, kind="news",
+             current=True, applicability="", addition=HAILO_SUMMARY, overlap="", quote=quote),
+        dict(title=HAILO_TITLE, summary=HAILO_SUMMARY, event_type="产品发布"),
+        dict(supported=True, reason="正文包含产品名与推理能力"),
+        dict(facts=[dict(source=dict(kind="厂商", name="Hailo"), predicate="提供产品",
+                         target=dict(kind="芯片", name="Hailo-10H"), chunk_id=1, quote=quote)]),
+        dict(checks=[dict(index=0, supported=True, grade="厂商宣称", reason="原文提及该芯片")]),
+        dict(facts=[]),
+    ])
+
+    def reply(request):
+        message = {"role": "assistant", "content": station.encode(next(responses))}
+        if request.get("stream"):
+            chunk = {"choices": [{"delta": message, "finish_reason": "stop"}]}
+            return 200, f"data: {station.encode(chunk)}\n\ndata: [DONE]\n\n".encode()
+        return 200, {"choices": [{"message": message, "finish_reason": "stop"}]}
+
+    endpoints["/chat/completions"] = reply
+    article, url = local_article
+    article.write_text(quote)
+    feed = FeedConfig(key="test", name="本地公告", kind="rss", tier="T1", publisher="test",
+                      url=url.replace("article.txt", "list.xml"), enabled=True)
+    source = save_source(feed)
+    now = datetime.now(timezone.utc)
+    with db.transaction() as c:
+        row = c.execute("SELECT * FROM feed_sources WHERE id=?", (source,)).fetchone()
+        observe(c, row, [Entry(url, HAILO_TITLE, published_at=now - timedelta(hours=1))], now, selection())
     task = jobs.enqueue(poll=False)
+    assert claim_task(False)["id"] == task
 
-    async def replay():
+    async def process():
         async with httpx.AsyncClient(trust_env=False) as client:
-            resource = await knowledge.get_resource(client, url, allowed_hosts={"127.0.0.1"})
-            document, first_version, content = knowledge.archive_resource(resource, url, None, stamp(published), fallback_title=RASPBERRY_TITLE)
-            check = db.one("SELECT * FROM source_checks WHERE document_id=?", (document,))
-            unchanged = await knowledge.get_resource(client, url, checked=check, allowed_hosts={"127.0.0.1"})
-            assert unchanged.status == 304 and content
-            item = db.one("SELECT * FROM feed_items WHERE canonical_url=?", (url,))
-            assert await save_original(item, source, task, client, None, policy) == content
-            detail.write_text(RASPBERRY_SUMMARY + " Raspberry Pi also supports sensors for temperature, humidity and water quality.", encoding="utf-8")
-            resource = await knowledge.get_resource(client, url, allowed_hosts={"127.0.0.1"})
-            _, later_version, _ = knowledge.archive_resource(resource, url, None, stamp(published), fallback_title=RASPBERRY_TITLE)
-            assert later_version != first_version
-            assert task_documents(task)[0]["version_id"] == first_version
+            await process_item(task, db.one("SELECT * FROM feed_items"), client, selection(), asyncio.Semaphore(1))
 
-    asyncio.run(replay())
+    asyncio.run(process())
+    item = db.one("SELECT state,event_id,version_id FROM feed_items")
+    assert item["state"] == "clustered" and db.one("SELECT event_id FROM discoveries")["event_id"] == item["event_id"]
+    assert db.one("SELECT target FROM current_facts WHERE predicate='提供产品'")["target"] == "Hailo-10H"
+    assert knowledge.event_chunks(item["event_id"], 1)[0]["content"] == quote
+    assert not db.query("SELECT 1 FROM candidate_batches")
+    reader = research.enqueue("interactive", {"main_question": "核对设备资料"})
+    assert claim_task(True)["id"] == reader
+    checked = asyncio.run(pipeline.fetch(url, reader))
+    assert checked["http_status"] == 304 and checked["version_id"] == item["version_id"]
+    _, later = station.save_document(Source(HAILO_TITLE, url, quote + " 新版本", "网页原文"), None)
+    assert later != item["version_id"]
+    assert all(task_documents(i)[0]["version_id"] == item["version_id"] for i in (task, reader))
+
+
+def test_direct_source_requires_verified_score_route(local_gateway, local_article):
+    base_url, endpoints, received = local_gateway
+    endpoints["/chat/completions"] = lambda request: (400, {"error": {"message": "意外收到请求"}})
+    save_profile(Profile(id="unverified", name="未验证", provider="deepseek", base_url=base_url,
+                         model="deepseek-chat"), "local-test")
+    article, url = local_article
+    article.write_text(RASPBERRY_SUMMARY)
+    task = jobs.enqueue(poll=False)
+    assert claim_task(False)["id"] == task
+
+    async def read():
+        async with httpx.AsyncClient(trust_env=False) as client:
+            resource = await knowledge.get_resource(client, url)
+            knowledge.archive_resource(resource, url, None)
+        await pipeline.fetch(url, task)
+
+    with pytest.raises(ResearchError, match="连接验证"):
+        asyncio.run(read())
+    assert not received and not db.query("SELECT id FROM usage") and not task_documents(task)
 
 
 def test_single_score_and_prompt_version():
     policy = selection()
-    assert policy.threshold("T1", "厂商公告") == 35
-    assert policy.threshold("T1", "开发者更新") == 30
+    assert policy.threshold("T1", "厂商公告") == 55
+    assert policy.threshold("T1", "开发者更新") == 55
     assert policy.threshold("T2", "垂直媒体") == 55
     one = model_request("score", {"title": HAILO_TITLE}, Score)
     assert one[0] == "score"
@@ -167,7 +239,6 @@ def test_single_score_and_prompt_version():
     task = jobs.enqueue(poll=False)
     first_call = assessment_row(item, "score", one[1], one[0], task, one[2])
     assert first_call == assessment_row(item, "score", one[1], one[0], task, one[2])
-    assert Prefilter(keep=False, reason="树莓派环境监测入门缺少推理加速器进展。").keep is False
 
 
 def test_event_clustering_keeps_one_representative_and_counts_publishers():
@@ -332,8 +403,7 @@ def test_manual_assignment_of_new_version_preserves_target_fields(client, csrf):
 def cached_bge_m3():
     source = Path(os.environ.get("RESEARCHER_TEST_MODELS_DIR", ROOT / "data/models"))
     model = source / "models--BAAI--bge-m3"
-    if not (model / "refs/main").is_file():
-        pytest.skip("未准备本地 BGE-M3，可通过 RESEARCHER_TEST_MODELS_DIR 指定模型目录")
+    assert (model / "refs/main").is_file(), "请通过 RESEARCHER_TEST_MODELS_DIR 指定 BGE-M3 模型目录"
     config = settings()
     config["research"]["device"] = "cpu"
     write_json("config.json", config)
@@ -461,7 +531,7 @@ def test_cross_version_cluster_routes_use_single_pass_local_recall(cached_bge_m3
         item = selected_report(source, "hailo", "T1", f"{HAILO_URL}?case={relation}-{confidence}", major_update, now)
         calls = []
 
-        async def replay(stage, payload, result_model):
+        async def replay(stage, payload, result_model, *, calls=calls, item=item, relation=relation, confidence=confidence):
             assert payload["item"]["version"] == "2.0"
             assert payload["candidates"][0]["product_version"] == "1.0"
             assert payload["candidates"][0]["similarity"] >= policy.cluster_similarity
@@ -569,60 +639,117 @@ def test_gap_schedules_independently_of_feed_and_yields_to_manual_work(client, c
         asyncio.run(run.recall({}))
 
 
-def test_inferred_date_backfills_future_and_pending_items_and_cluster_tolerates_null(tmp_path, served_folder):
-    from researcher.ingest.cluster import update_event
-    from researcher.ingest.funnel import resolve_publication
+@pytest.mark.parametrize("stage", ["score", "verify", "restore"])
+def test_unknown_request_requires_confirmation(client, csrf, tmp_path, stage):
+    from researcher import cli, task_state
+    from researcher.providers import UnknownOutcome
 
-    (tmp_path / "undated.html").write_text("<html><head><title>Undated</title></head><body><p>No date here.</p></body></html>", encoding="utf-8")
-    source_id = save_source(FeedConfig(key="test-inferred", name="Test Inferred", kind="rss", tier="T1", url=served_folder + "/feed.xml", publisher="test-inferred", enabled=True))
+    source = save_source(FeedConfig(key="hailo", name="Hailo", kind="external", tier="T2", publisher="hailo", enabled=True))
+    with db.transaction() as c:
+        row = c.execute("SELECT * FROM feed_sources WHERE id=?", (source,)).fetchone()
+        observe(c, row, [Entry(HAILO_URL, HAILO_TITLE, HAILO_SUMMARY)], datetime.now(timezone.utc), selection())
+    item = db.one("SELECT id FROM feed_items")["id"]
+    task = jobs.enqueue(poll=False)
+    assert claim_task(False)["id"] == task
+    if stage == "score":
+        payload = {"title": HAILO_TITLE}
+        route, version, messages = model_request("score", payload, Score)
+        assessment = assessment_row(item, "score", version, route, task, messages)
+        key = f"feed:{assessment['id']}"
+    else:
+        candidate = db.execute("""INSERT INTO ingest_candidates(url,digest,policy,discovered_at,title,status)
+            VALUES(?,?,?,?,?,'pending')""", (HAILO_URL, "digest", "policy", db.now(), HAILO_TITLE))
+        pipeline.checkpoint(candidate, task, {"id": item}, "核验核心证据")
+        key = f"candidate:{candidate}:verify"
+    db.execute("""INSERT INTO research_operations(task_id,operation_key,kind,status,inputs_json,created_at,updated_at)
+                  VALUES(?,?,?,'running','{}',?,?)""", (task, key, stage, db.now(), db.now()))
+    if stage == "restore":
+        path = tmp_path / "interrupted.zip"
+        cli.backup(path)
+        cli.restore(path, replace=True)
+    else:
+        task_state.recover()
+    assert not db.query("SELECT i.id" + jobs.READY_ITEMS, (db.now(),))
+    if stage == "score":
+        with pytest.raises(UnknownOutcome):
+            asyncio.run(evaluate(task, item, "score", payload, Score, asyncio.Semaphore(1)))
+    with pytest.raises(ValueError, match="确认"):
+        jobs.retry_item(item)
+    assert not db.query("SELECT * FROM usage")
+    assert client.get("/admin/funnel?state=unknown").context["pager"].total == 1
+    response = client.post(f"/admin/funnel/{item}/retry", data={"csrf":csrf, "confirm_charge":"yes"})
+    assert response.template.name == "task.html"
+    task_state.recover()
+    assert db.query("SELECT i.id" + jobs.READY_ITEMS, (db.now(),)) == [{"id": item}]
+
+
+def test_reobserved_dates_require_a_source_timestamp():
+    source_id = save_source(FeedConfig(key="dates", name="Dates", kind="external", tier="T1", publisher="dates", enabled=True))
+    source = db.one("SELECT * FROM feed_sources WHERE id=?", (source_id,))
     now = datetime.fromisoformat("2026-11-23T11:00:00+00:00")
     future = now + timedelta(days=365)
+    actual = now - timedelta(hours=1)
+    urls = [HAILO_URL + suffix for suffix in ("future", "pending", "legacy")]
     policy = selection()
-
     with db.transaction() as connection:
-        row = connection.execute("SELECT * FROM feed_sources WHERE id=?", (source_id,)).fetchone()
-        observe(connection, row, [Entry(url=served_folder + "/future.html", title="Future Post", summary="summary", published_at=future)], now, policy)
-    future_item = db.one("SELECT state,gate_reason,published_at,discovered_at FROM feed_items WHERE canonical_url=?", (served_folder + "/future.html",))
-    assert future_item["state"] == "discovered" and future_item["gate_reason"] == "inferred_date"
-    assert future_item["published_at"] == future_item["discovered_at"] == stamp(now)
+        entries = [Entry(urls[0], "Future", published_at=future), Entry(urls[1], "Pending"), Entry(urls[2], "Legacy")]
+        observe(connection, source, entries, now, policy)
+        connection.execute("UPDATE feed_items SET state='discovered',gate_reason='inferred_date',published_at=discovered_at "
+                           "WHERE canonical_url=?", (urls[2],))
+        observe(connection, source, entries[:2], now + timedelta(minutes=1), policy)
 
-    # 模拟升级前遗留的 pending_date + published_at IS NULL 条目，重新观察与 resolve_publication 都必须回填发布时间。
-    pending_reobs_url = served_folder + "/legacy-pending.html"
-    pending_resolve_url = served_folder + "/undated.html"
-    discovered_str = stamp(now - timedelta(hours=1))
+    def dates():
+        return db.query("SELECT state,gate_reason,published_at,discovered_at FROM feed_items ORDER BY canonical_url")
+
+    assert dates() == [
+        dict(state="gated_archive", gate_reason="future_date", published_at=stamp(future), discovered_at=stamp(now)),
+        dict(state="discovered", gate_reason="inferred_date", published_at=stamp(now), discovered_at=stamp(now)),
+        dict(state="pending_date", gate_reason="missing_date", published_at=None, discovered_at=stamp(now)),
+    ]
     with db.transaction() as connection:
-        for url in (pending_reobs_url, pending_resolve_url):
-            item_id = connection.execute(
-                "INSERT INTO feed_items(source_id,canonical_url,original_url,title,summary,published_at,discovered_at,is_backfill,state,gate_reason,tier,category,publisher_key,updated_at) "
-                "VALUES(?,?,?,?,?,NULL,?,0,'pending_date','missing_date','T1','','test-inferred',?)",
-                (source_id, url, url, "Legacy Undated", "summary", discovered_str, discovered_str),
-            ).lastrowid
-            connection.execute("INSERT INTO feed_observations(source_id,item_id,seen_at) VALUES(?,?,?)", (source_id, item_id, discovered_str))
-        row = connection.execute("SELECT * FROM feed_sources WHERE id=?", (source_id,)).fetchone()
-        observe(connection, row, [Entry(url=pending_reobs_url, title="Legacy Undated", summary="summary", published_at=None)], now, policy)
-    reobs = db.one("SELECT state,gate_reason,published_at FROM feed_items WHERE canonical_url=?", (pending_reobs_url,))
-    assert reobs == {"state": "discovered", "gate_reason": "inferred_date", "published_at": discovered_str}
+        corrected = [Entry(url, "Corrected", published_at=actual) for url in urls]
+        observe(connection, source, corrected, now + timedelta(minutes=2), policy)
+    assert dates() == [dict(state="discovered", gate_reason="", published_at=stamp(actual), discovered_at=stamp(now))] * 3
 
-    source_row = db.one("SELECT * FROM feed_sources WHERE id=?", (source_id,))
-    pending_item = db.one("SELECT * FROM feed_items WHERE canonical_url=?", (pending_resolve_url,))
-    async def run_resolve():
+
+def test_original_does_not_treat_legacy_discovery_time_as_publication(tmp_path, served_folder):
+    from researcher.ingest.funnel import prepare_original
+
+    (tmp_path / "undated.html").write_text("<html><body>No date here.</body></html>", encoding="utf-8")
+    source_id = save_source(FeedConfig(key="undated", name="Undated", kind="rss", tier="T1",
+                                       url=served_folder + "/feed.xml", publisher="undated", enabled=True))
+    source = db.one("SELECT * FROM feed_sources WHERE id=?", (source_id,))
+    policy = selection()
+    with db.transaction() as connection:
+        observe(connection, source, [Entry(served_folder + "/undated.html", "Undated")], datetime.now(timezone.utc), policy)
+        connection.execute("UPDATE feed_items SET state='discovered',gate_reason='inferred_date',published_at=discovered_at")
+
+    async def read_original():
         async with httpx.AsyncClient(trust_env=False) as client:
-            await resolve_publication(pending_item, source_row, client, policy)
-    asyncio.run(run_resolve())
-    resolved = db.one("SELECT state,gate_reason,published_at FROM feed_items WHERE canonical_url=?", (pending_resolve_url,))
-    assert resolved == {"state": "discovered", "gate_reason": "inferred_date", "published_at": discovered_str}
+            return await prepare_original(db.one("SELECT * FROM feed_items"), source, client, policy)
 
-    # 即使历史库中已存在 published_at IS NULL 的 clustered 条目，update_event 也不得抛出 TypeError。
+    _, _, published = asyncio.run(read_original())
+    assert published is None
+    assert db.one("SELECT state,gate_reason,published_at FROM feed_items") == {
+        "state": "pending_date", "gate_reason": "missing_date", "published_at": None,
+    }
+
+
+def test_cluster_keeps_known_event_date_when_all_item_dates_are_missing():
+    from researcher.ingest.cluster import update_event
+
+    source_id = save_source(FeedConfig(key="undated", name="Undated", kind="external", tier="T1", publisher="undated"))
+    now = datetime.now(timezone.utc)
     with db.transaction() as connection:
         event_id = connection.execute(
-            "INSERT INTO events(identity_key,event_type,title,what_happened,why_important,published_at,importance,created_at,updated_at) VALUES('feed:null-safe','其他','T','W','Y',?,3,?,?) RETURNING id",
-            (stamp(now), stamp(now), stamp(now)),
+            "INSERT INTO events(identity_key,event_type,title,what_happened,why_important,published_at,importance,created_at,updated_at) "
+            "VALUES('feed:null-safe','其他','T','W','Y',?,3,?,?) RETURNING id", (stamp(now), stamp(now), stamp(now)),
         ).fetchone()[0]
-        output_json = station.encode(Writeup(title="T", summary="W", importance_reason="Y", event_type="其他").model_dump())
+        summary = Writeup(title=HAILO_TITLE, summary=HAILO_SUMMARY)
         connection.execute(
-            "INSERT INTO feed_items(source_id,canonical_url,original_url,title,summary,published_at,discovered_at,is_backfill,state,tier,category,publisher_key,event_id,score,output_json,updated_at) "
-            "VALUES(?,?,?,?,?,NULL,?,0,'clustered','T1','','test-inferred',?,80,?,?)",
-            (source_id, served_folder + "/null-clustered.html", served_folder + "/null-clustered.html", "Null Clustered", "s", discovered_str, event_id, output_json, discovered_str),
+            "INSERT INTO feed_items(source_id,canonical_url,original_url,title,published_at,discovered_at,state,tier,publisher_key,event_id,score,output_json,updated_at) "
+            "VALUES(?,?,?,?,NULL,?,'clustered','T1','undated',?,80,?,?)",
+            (source_id, HAILO_URL, HAILO_URL, HAILO_TITLE, stamp(now), event_id, station.encode(summary.model_dump()), stamp(now)),
         )
-        update_event(connection, event_id, now, policy)
+        update_event(connection, event_id, now, selection())
     assert db.one("SELECT published_at FROM events WHERE id=?", (event_id,))["published_at"] == stamp(now)

@@ -120,7 +120,7 @@ def main():
                 raise RuntimeError("需要已有真实调用记录才能验证额度停止行为")
             changed = {**original, "daily_requests": before}
             try:
-                assert client.post(URL + "/settings/limits", data={"csrf": client.cookies["researcher_csrf"], **changed}).status_code == 303
+                assert client.post(URL + "/settings", data={"section": "limits", "csrf": client.cookies["researcher_csrf"], **changed}).status_code == 303
                 task_id = submit(client, "/settings/test", {"profile_id": get_profile().id, "mode": "test_chat"})
                 for _ in range(30):
                     task = db.one("SELECT status,error FROM tasks WHERE id=?", (task_id,))
@@ -131,7 +131,7 @@ def main():
                 assert usage_summary()["requests"] == before
             finally:
                 if settings()["limits"] == changed:
-                    assert client.post(URL + "/settings/limits", data={"csrf": client.cookies["researcher_csrf"], **original}).status_code == 303
+                    assert client.post(URL + "/settings", data={"section": "limits", "csrf": client.cookies["researcher_csrf"], **original}).status_code == 303
     print(f"阶段 {arguments.stage} 的真实验证已通过。", flush=True)
 
 

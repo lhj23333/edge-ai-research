@@ -29,9 +29,26 @@
   {% endif %}
   {% if task.kind in ['onboard','question','revise','interactive','followup','event_research'] and task.session_id and task.status in ['failed','interrupted','cancelled','partial'] %}<form action="/tasks/{{ task.id }}/retry" method="post" class="retry-form">{{ token() }}<button class="button primary" type="submit">{{ icon('refresh') }}继续处理已保存资料</button><p class="field-help">按当前模型设置与剩余额度继续，自动复用已取材资料与已完成步骤。</p></form>{% endif %}
   {% if task.session_id %}<p><a class="button primary" href="/research/{{ task.session_id }}">阅读研究会话并继续追问{{ icon('arrow-right') }}</a></p>{% endif %}
-  <div class="actions">{% if brief %}<a class="button" href="/briefs/{{ brief.id }}">阅读历史简报{{ icon('arrow-right') }}</a>{% endif %}{% if artifact %}<a class="button" href="/artifacts/{{ artifact.id }}">查看成果{{ icon('arrow-right') }}</a>{% endif %}{% if task.kind=='onboard' %}<a class="button primary" href="/watchlist">核对候选名单{{ icon('arrow-right') }}</a>{% elif task.kind=='feed' %}<a class="button primary" href="/">阅读今日简报{{ icon('arrow-right') }}</a><a class="button" href="/updates">查看行业动态{{ icon('arrow-right') }}</a>{% elif task.kind=='selectbench' %}<a class="button" href="/admin/eval">查看 SelectBench 评测{{ icon('arrow-right') }}</a>{% elif task.kind=='question' %}<a class="button" href="/questions">查看定向研究{{ icon('arrow-right') }}</a>{% elif task.kind=='revise' %}<a class="button primary" href="/map">阅读专题判断{{ icon('arrow-right') }}</a>{% elif task.topic_id %}<a class="button" href="/topics/{{ task.topic_id }}">返回历史主题{{ icon('arrow-right') }}</a>{% else %}<a class="button" href="/settings">返回模型设置{{ icon('arrow-right') }}</a>{% endif %}</div>
+  <div class="actions">{% if brief %}<a class="button" href="/briefs/{{ brief.id }}">阅读历史简报{{ icon('arrow-right') }}</a>{% endif %}{% if artifact %}<a class="button" href="/artifacts/{{ artifact.id }}">查看成果{{ icon('arrow-right') }}</a>{% endif %}{% if task.kind=='onboard' %}<a class="button primary" href="/watchlist">核对候选名单{{ icon('arrow-right') }}</a>{% elif task.kind=='feed' %}<a class="button primary" href="/">阅读今日简报{{ icon('arrow-right') }}</a><a class="button" href="/updates">查看行业动态{{ icon('arrow-right') }}</a>{% elif task.kind in ['local_search','archive'] %}<a class="button" href="/evidence">原文与证据</a>{% elif task.kind=='industry' %}<a class="button primary" href="/map">产业地图</a><a class="button" href="/map?view=review">复核事实</a><a class="button" href="/map?view=sources">资料维护</a>{% elif task.kind=='selectbench' %}<a class="button" href="/admin/eval">查看 SelectBench 评测{{ icon('arrow-right') }}</a>{% elif task.kind=='question' %}<a class="button" href="/questions">查看定向研究{{ icon('arrow-right') }}</a>{% elif task.kind=='revise' %}<a class="button primary" href="/map">阅读专题判断{{ icon('arrow-right') }}</a>{% elif task.topic_id %}<a class="button" href="/topics/{{ task.topic_id }}">返回历史主题{{ icon('arrow-right') }}</a>{% else %}<a class="button" href="/settings">返回模型设置{{ icon('arrow-right') }}</a>{% endif %}</div>
 </section>
 
+{% if hits %}
+<form method="post" class="panel stack-form" action="/evidence/{{ task.id }}/research">{{ token() }}
+  <h2>检索原文片段</h2>
+  {% for h in hits %}<article class="list-item">
+  <label><input type="checkbox" name="chunk_id" value="{{ h.id }}">选取片段 #{{ h.id }}</label>
+  <a href="/documents/{{ h.document_id }}?version={{ h.version_id }}#chunk-{{ h.id }}">{{ h.title }} · V{{ h.version_id }}</a>
+  <pre class="source-content">{{ h.content }}</pre></article>{% endfor %}
+  <label>研究问题<textarea name="message"></textarea></label>
+  <div class="actions"><button class="button primary" name="action" value="research">固定片段并研究</button><button class="button" name="action" value="extract">将所选片段的公开原文加入产业队列</button></div>
+</form>{% endif %}
+{% if exportable %}<section class="panel section-space">{% include 'report_actions.html' %}</section>{% endif %}
+{% if industry_facts %}
+<section class="panel section-space">
+  <h2>本次核验的行业事实</h2>
+  {% for f in industry_facts %}<a class="list-item" href="/map/fact/{{ f.id }}">{{ f.source }} · {{ f.predicate }} → {{ f.target }}<small>{{ {'published':'已确认','rejected':'已驳回','pending':'待复核'}[f.status] }}</small></a>{% endfor %}
+</section>
+{% endif %}
 {% if task.result_text %}<article class="panel prose article section-space">{{ task.result_text|markdown }}</article>{% endif %}
 
 {% if coverage %}

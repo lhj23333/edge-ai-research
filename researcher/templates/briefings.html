@@ -1,0 +1,42 @@
+{% extends 'base.html' %}
+{% from 'macros.html' import token with context %}
+{% from 'ui.html' import icon, page_header, empty, pagination %}
+{% block content %}
+{% call page_header('Daily archive', '简报档案', '按本地日期查询每日简报、采集简报和专题简报。同日的不同任务分别保留。') %}
+  <a class="button" href="/">今日简报</a>
+  <form method="post" action="/briefings">{{ token() }}<button class="button primary" type="submit">{{ icon('refresh') }}更新今日档案</button></form>
+{% endcall %}
+<form action="/briefings" method="get" class="filter-bar" role="search">
+  <div class="search-inline">
+    <label class="input-icon">{{ icon('search') }}<span class="sr-only">查找简报</span><input type="search" name="q" maxlength="200" value="{{ q }}" placeholder="日期、厂商或正文关键词"></label>
+    <button class="button" type="submit">搜索</button>
+    {% if q %}<a class="button ghost" href="/briefings">清除</a>{% endif %}
+  </div>
+  <span class="panel-note">{{ pager.total }} 期 · 手动更新只使用本地资料</span>
+</form>
+<div class="stack">
+{% for issue in issues %}
+  <article class="panel" id="day-{{ issue.archive_key }}">
+    <div class="panel-head">
+      <h2>{{ icon('calendar') }}{{ issue.day }} · {{ issue.title }}</h2>
+      <a class="text-link" href="/briefings/{{ issue.archive_key }}/export">{{ icon('download') }}下载文本</a>
+    </div>
+    <div class="meta"><span>更新于 {{ issue.created_at|localtime }}</span><span>{{ issue.events|length }} 件事件</span><span>{{ issue.background|length }} 份背景资料</span><span>{{ issue.revisions|length }} 次判断修订</span></div>
+    {% if issue.task_id %}<p><a href="/tasks/{{ issue.task_id }}">任务 #{{ issue.task_id }}</a>
+      {% if issue.until_time %} · 检索范围 {{ issue.since|localtime if issue.since else '起始日期未知' }} 至 {{ issue.until_time|localtime }}{% endif %}
+    </p>{% endif %}
+    {% if issue.polished %}<p class="section-space">{{ issue.polished }}</p>{% endif %}
+    <div class="source-content">{{ issue.body or '本期只保存了关联记录，未保留简报正文。' }}</div>
+    {% if issue.events or issue.background %}
+    <div class="actions section-space">
+      {% for id in issue.events %}<a class="chip" href="/events/{{ id }}">事件 #{{ id }}</a>{% endfor %}
+      {% for id in issue.background %}<a class="chip" href="/admin/funnel?item_id={{ id }}">资料 #{{ id }}</a>{% endfor %}
+    </div>
+    {% endif %}
+  </article>
+{% else %}
+  {{ empty('没有符合条件的简报' if q else '还没有简报档案', '可调整搜索条件，或使用当前归档资料生成今日简报。', 'calendar') }}
+{% endfor %}
+</div>
+{{ pagination(pager) }}
+{% endblock %}

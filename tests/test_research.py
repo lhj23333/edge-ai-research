@@ -8,9 +8,8 @@ import pytest
 from lxml import html
 
 from researcher import continuity, db, knowledge, research, station
-from researcher.config import COST_PROFILES, Profile, ResearchSettings, save_profile, settings, write_json
+from researcher.config import COST_PROFILES, Profile, save_profile, settings, write_json
 from researcher.ingest.collectors import FeedConfig, save_source
-from researcher.knowledge import public_url
 from researcher.providers import BudgetExceeded, Gateway, ResearchError, Source
 from researcher.research_engine import ResearchRun, perform
 from researcher.research_models import Draft, Finding, Gap, Point
@@ -33,7 +32,7 @@ def test_research_budget_and_settings_persist(client, csrf):
     assert response.status_code == 200
     assert settings()["research"]["question_requests"] == 18
     assert settings()["research"]["device"] == "cpu"
-    client.post("/settings/limits", data={"csrf": csrf, "daily_requests": 60, "task_requests": 8, "output_tokens": 4096})
+    client.post("/settings", data={"section":"limits", "csrf": csrf, "daily_requests": 60, "task_requests": 8, "output_tokens": 4096})
     assert settings()["research"]["question_requests"] == 18
     client.post("/settings/research", data={"csrf": csrf, "question_requests": 0})
     assert settings()["research"]["question_requests"] == 18
@@ -90,7 +89,7 @@ def archived_hailo():
     with db.transaction() as connection:
         station.save_document_chunk(connection, version, 0, 0, None, source.title, source.content)
     chunk = db.one("SELECT id FROM document_chunks WHERE version_id=?", (version,))["id"]
-    return source, document, version, {**knowledge.chunk_row(chunk), "chunk_id": chunk}
+    return source, document, version, {**knowledge.ranked_chunks([chunk])[0], "chunk_id": chunk}
 
 
 @pytest.fixture
@@ -154,14 +153,13 @@ def test_redline_keeps_latest_draft_without_model_calls():
 
 def test_research_keeps_evidence_labels_and_publishes_directly(client, topic, targeted_hailo):
     cost_profile_for_research()
-    source, _, _, chunk, existing_claim, enqueue = targeted_hailo
+    source, _, _, chunk, _, enqueue = targeted_hailo
     enqueue("event")
     run = ResearchRun(claim_task(True))
     chunk_id = chunk["chunk_id"]
     analysis = "标准 M.2 外形可能影响端侧设备的部署选型。"
     pending = "现有产品资料尚未明确持续运行的散热条件。"
     reason = "已对照产品资料整理原文、推断及未披露的条件。"
-    product = {"kind": "产品", "name": "Hailo-10H"}
     draft = Draft.model_validate({
         "findings": [
             Finding(ref="fact", statement=source.content, label="公开披露", chunk_ids=[chunk_id]),
@@ -173,7 +171,6 @@ def test_research_keeps_evidence_labels_and_publishes_directly(client, topic, ta
             Point(category="分析判断", text=analysis, finding_refs=["analysis"]),
             Point(category="适用边界", text=pending, finding_refs=["pending"]),
         ],
-        "fields": [{"entity": product, "field_name": "测试条件", "value": pending, "finding_ref": "fact"}],
         "complete": True, "completion_notes": reason,
     })
     result = asyncio.run(run.commit({**hailo_review_state(chunk), "draft": draft.model_dump()}))["outcome"]
@@ -182,7 +179,6 @@ def test_research_keeps_evidence_labels_and_publishes_directly(client, topic, ta
     assert {claim["label"]: claim["statement"] for claim in claims} == {"公开披露": source.content, "分析判断": analysis, "待核实": pending}
     assert result["complete"] is True
     assert db.query("SELECT body FROM knowledge_items") == [{"body": source.content}]
-    assert db.one("SELECT value FROM entity_fields WHERE field_name='测试条件'")["value"] == pending
 
 
 def test_redline_before_planning_finishes_the_graph_without_model_calls():
@@ -353,7 +349,7 @@ def test_topic_cache_tracks_recalled_unlinked_archive_versions(topic, targeted_h
     assert result["evidence_hash"] != original_hash
     assert related in result["inspected_document_ids"] and unrelated not in result["inspected_document_ids"]
     recalled = db.one("SELECT outputs_json FROM task_steps WHERE task_id=? AND stage='研究目标与已有知识'", (rerun_id,))
-    assert version in {knowledge.chunk_row(identifier)["version_id"] for identifier in station.decode(recalled["outputs_json"])["chunk_ids"]}
+    assert version in {item["version_id"] for item in knowledge.ranked_chunks(station.decode(recalled["outputs_json"])["chunk_ids"])}
 
 
 @pytest.mark.parametrize(("target_kind", "feedback_kind"), [("topic", "incorrect"), ("event", "outdated")])
@@ -522,7 +518,7 @@ def test_session_feedback_remains_visible_with_archived_citations(client, csrf, 
     page = client.get(path)
     tree = html.fromstring(page.content)
     assert all(part in page.text for part in ("历史反馈记录", "已经过时", "请复核模块形态的适用版本", "当前核验状态：需要重新核验", statement, "HTTP 404"))
-    assert tree.xpath(f"//a[normalize-space(.)='本地归档原文']/@href") == [f"/documents/{document}?version={version}#chunk-{chunk}"]
+    assert tree.xpath("//a[normalize-space(.)='本地归档原文']/@href") == [f"/documents/{document}?version={version}#chunk-{chunk}"]
     assert tree.xpath("//a[contains(.,'外部原文链接')]/@href") == [url]
     assert client.get(f"/documents/{document}?version={version}").status_code == 200
     assert "请优先查看本地归档" in client.get("/evidence").text
@@ -644,7 +640,7 @@ def test_gap_automation_form_authorizes_pauses_and_resumes(client, csrf):
     path = f"/research/gaps/{gap_id}/automation"
     db.execute("UPDATE station_settings SET auto_enabled=1,watchlist_confirmed=1,sources_confirmed=1 WHERE id=1")
     tick()
-    assert not db.query("SELECT id FROM tasks")
+    assert not db.query("SELECT id FROM tasks WHERE kind='followup'")
     assert db.one("SELECT automatic_allowed FROM research_gaps WHERE id=?", (gap_id,)) == {"automatic_allowed": 0}
     assert client.post(path, data={"action": "enable"}).status_code == 403
     assert client.post(path, data={"csrf": csrf, "action": "enable"}, headers={"Origin": "https://hailo.ai"}).status_code == 403
@@ -858,7 +854,29 @@ def test_tick_preserves_topic_due_time_and_event_key_at_cost_redline(client, csr
 @pytest.mark.parametrize("url", ["http://127.0.0.1", "http://169.254.169.254", "http://[::1]", "http://localhost"])
 def test_source_reader_rejects_private_network(url):
     with pytest.raises(ResearchError):
-        asyncio.run(public_url(url))
+        asyncio.run(knowledge.public_target(url))
+
+
+def test_pinned_reading_and_document_search(client, csrf):
+    cost_profile_for_research(limit=0.000001)
+    source, doc, version, chunk = archived_hailo()
+    message = "Hailo-10H 的部署形态"
+    response = client.post("/research", data={"csrf":csrf, "message":message, "chunk_ids":chunk["id"],
+                           "pinned_document_ids":doc, "pinned_version_ids":version})
+    assert response.template.name == "research_session.html"
+    task = claim_task(True)
+    run = ResearchRun(task)
+    chunks = run.load_archive()
+    assert [r["chunk_id"] for r in chunks] == [chunk["id"]]
+    assert chunks[0]["pinned"] and source.content in chunks[0]["content"]
+    state = {"chunks":chunks, "finish":{}, "errors":[]}
+    result = asyncio.run(run.synthesis_inputs(state))
+    assert result["chunks"] == chunks
+    assert knowledge.search_in_document(doc, message)[0]["chunk_id"] == chunk["id"]
+    assert client.get(response.url).context["coverage"]["selected"] == [chunk["id"]]
+    identity = run.request_identity()
+    run.job["chunk_ids"] = []
+    assert run.request_identity() != identity
 
 
 def test_perform_resumes_pre_upgrade_checkpoint_at_removed_review_node():
@@ -905,7 +923,10 @@ def test_perform_resumes_pre_upgrade_checkpoint_at_removed_review_node():
     assert "Hailo-10H 官方规格整理完成。" in finished["result_text"]
 
 
-def test_commit_honors_draft_complete_false_and_keeps_gap_unresolved():
+@pytest.mark.parametrize("complete", [False, "false", "unknown"])
+def test_commit_honors_draft_complete_false_and_keeps_gap_unresolved(complete):
+    from researcher.research_engine import validate_and_salvage_draft
+
     cost_profile_for_research()
     source, _, _, chunk = archived_hailo()
     gap_id = research.save_gap(
@@ -919,12 +940,13 @@ def test_commit_honors_draft_complete_false_and_keeps_gap_unresolved():
     task = claim_task(True)
     assert task["id"] == task_id
     run = ResearchRun(task)
-    draft = Draft(
-        answer="已收集初步规格，但量产交期尚待进一步核实。",
-        findings=[Finding(ref="f1", statement=source.content[:200], label="公开披露", chunk_ids=[chunk["chunk_id"]])],
-        complete=False,
-        completion_notes="仍缺官方量产时间表。",
-    )
+    raw = station.encode({"draft": {
+        "answer": "已收集初步规格，但量产交期尚待进一步核实。",
+        "findings": [{"ref": "f1", "statement": source.content[:200], "label": "公开披露", "chunk_ids": [chunk["chunk_id"]]}],
+        "complete": complete,
+        "completion_notes": "仍缺官方量产时间表。",
+    }})
+    draft, _, _ = validate_and_salvage_draft(raw, [chunk["chunk_id"]], run.scope)
     outcome = asyncio.run(run.commit({"draft": draft.model_dump(), "chunks": [chunk], "memory": {}, "finish": {}, "round": 1, "errors": []}))["outcome"]
     assert outcome["complete"] is False
     assert outcome["outcome"] == "partial"
@@ -974,6 +996,27 @@ def test_empty_topic_scope_rejects_judgments_in_salvage_and_publish(topic):
     assert outcome["complete"] is True
     assert outcome["revision_ids"] == []
     assert not db.query("SELECT id FROM judgments WHERE topic_id=?", (topic["id"],))
+
+
+def test_unclassified_findings_cannot_support_a_judgment(topic):
+    from researcher.research_engine import validate_and_salvage_draft
+
+    cost_profile_for_research()
+    _, _, _, chunk = archived_hailo()
+    research.enqueue("revise", research.topic_job(topic))
+    run = ResearchRun(claim_task(True))
+    raw = station.encode({"draft": {
+        "findings": [
+            {"ref": "a", "statement": "预计下月量产", "label": "个人推测", "chunk_ids": [chunk["chunk_id"]]},
+            {"ref": "b", "statement": "尚未公布交期", "chunk_ids": [chunk["chunk_id"]]},
+        ],
+        "judgments": [{"topic_id": topic["id"], "conclusion": "即将量产", "supporting_refs": ["a", "b"]}],
+    }})
+    draft, _, _ = validate_and_salvage_draft(raw, [chunk["chunk_id"]], run.scope)
+    assert len(draft.judgments) == 1
+    outcome = asyncio.run(run.commit({"draft": draft.model_dump(), "chunks": [chunk], "finish": {}, "round": 1, "errors": []}))["outcome"]
+    assert outcome["revision_ids"] == []
+    assert [f.label for f in draft.findings] == ["待核实", "待核实"]
 
 
 def test_non_factual_judgment_evidence_is_filtered_without_failing_commit(topic):
@@ -1027,12 +1070,14 @@ def test_non_factual_judgment_evidence_is_filtered_without_failing_commit(topic)
         ],
         judgments=[
             JudgmentProposal(topic_id=topic["id"], purpose="行业竞争", conclusion="结合公开披露更新竞争判断", supporting_refs=["f_fact", "f_ana"]),
+            JudgmentProposal(topic_id=topic["id"], purpose="部署决策", conclusion="未引用证据的判断不能借用其他事实"),
         ],
         complete=True,
     )
     outcome2 = asyncio.run(run2.commit({"draft": draft_mixed.model_dump(), "chunks": [chunk], "memory": {}, "finish": {}, "round": 1, "errors": []}))["outcome"]
     assert outcome2["complete"] is True
     assert len(outcome2["revision_ids"]) == 1
+    assert "未引用证据的判断不能借用其他事实" in outcome2["answer"]
     labels = [
         row["label"]
         for row in db.query("SELECT c.label FROM judgment_evidence je JOIN claims c ON c.id=je.claim_id WHERE je.version_id=?", (outcome2["revision_ids"][0],))
@@ -1158,3 +1203,15 @@ def test_save_research_event_validates_identity_type_and_version_before_reusing_
     assert v51_id not in {v4_id, v5_id} and created_v51 is True
     assert db.one("SELECT product_version FROM events WHERE id=?", (v4_id,))["product_version"] == "4.18"
     assert db.one("SELECT product_version FROM events WHERE id=?", (v51_id,))["product_version"] == "5.1"
+
+    # 未指定事件编号时，按同一别名查找也必须校验版本和类型。
+    automatic = v5_same_key.model_copy(update={"existing_event_id": None})
+    assert save_research_event(automatic, [chunk], [claim_id], scope) == (v51_id, False)
+    other_type = v4.model_copy(update={"event_type": "产品发布"})
+    product_id, created = save_research_event(other_type, [chunk], [claim_id], scope)
+    assert created and product_id != v4_id
+    assert save_research_event(other_type, [chunk], [claim_id], scope) == (product_id, False)
+
+    db.execute("UPDATE events SET state='archived' WHERE id=?", (v51_id,))
+    with pytest.raises(ResearchError, match="已停用"):
+        save_research_event(automatic, [chunk], [claim_id], scope)

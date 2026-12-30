@@ -4,7 +4,7 @@
 {% from 'ui.html' import icon %}
 {% block content %}
 <header class="page-header">
-  <a class="back-link" href="/map">{{ icon('arrow-left') }}认知地图</a>
+  <a class="back-link" href="/map">{{ icon('arrow-left') }}产业地图</a>
   <div class="page-title">
     <p class="eyebrow">Research topic · {{ {'active':'持续关注','historical':'历史资料','archived':'已归档'}.get(topic.research_state, topic.research_state) }}</p>
     <h1>{{ topic.title }}</h1>
@@ -31,22 +31,7 @@
       </div>
     </section>
 
-    {% if adoption_cases %}
-    <section class="panel">
-      <div class="panel-head"><h2>{{ icon('target') }}下游采用与客户选型案例</h2><span class="panel-note mono">{{ adoption_cases|length }} 条</span></div>
-      <div class="list">
-        {% for case in adoption_cases %}
-        <article class="list-item">
-          <strong>{{ case.partner_name }}{% if case.partner_role %}（{{ case.partner_role }}）{% endif %} · {{ case.scenario }}</strong>
-          <div class="meta"><span class="badge tone-accent">{{ case.stage }}</span><span class="badge">{{ case.evidence_grade }}</span>{% if case.vendor_name %}<span>{{ case.vendor_name }}</span>{% endif %}{% if case.product_name %}<span>{{ case.product_name }}</span>{% endif %}</div>
-          <p>{{ case.summary }}</p>
-          {% if case.evaluation_criteria %}<small>客户选型与验收条件：{{ case.evaluation_criteria }}</small>{% endif %}
-          {% if case.url %}<small><a href="{{ case.url }}" target="_blank" rel="noopener noreferrer">{{ case.document_title or '原文来源' }}{{ icon('external') }}</a></small>{% endif %}
-        </article>
-        {% endfor %}
-      </div>
-    </section>
-    {% endif %}
+    {% for case in cases %}<a class="list-item" href="/map/entity/{{ case.subject }}">采用案例 · {{ case.source }}</a>{% endfor %}
 
     <section class="panel">
       <div class="panel-head"><h2>{{ icon('evidence') }}当前支持与反对证据</h2><span class="panel-note mono">{{ current_evidence|length }} 条</span></div>

@@ -1,6 +1,6 @@
 import asyncio
-import json
 import hashlib
+import json
 import math
 import time
 from contextlib import contextmanager
@@ -15,11 +15,14 @@ from markdown_it import MarkdownIt
 
 from . import db
 from .cli_providers import (
-    CliTransientError, CliUnavailableError, CliUnknownError,
-    extract_json_text, invoke_cli_completion, invoke_cli_search,
+    CliTransientError,
+    CliUnavailableError,
+    CliUnknownError,
+    extract_json_text,
+    invoke_cli_completion,
+    invoke_cli_search,
 )
 from .config import COST_PROFILES, EffectiveRoute, Limits, secret, settings
-
 
 ARK_SEARCH_ROUNDS = 3
 QWEN_SEARCH_OPTIONS = {"forced_search": True, "enable_source": True, "enable_citation": True, "citation_format": "[<number>]"}
@@ -118,7 +121,7 @@ def pricing_issue(profile, operation, step):
 
 
 def completion_choice(data):
-    return (data["output"] if "output" in data else data)["choices"][0]
+    return data.get("output", data)["choices"][0]
 
 
 def completion_text(message):
@@ -265,6 +268,12 @@ class Gateway:
                     return BudgetExceeded(f"已达到{label}总费用安全红线，已保留现有资料", "cost_safety_limit")
         return None
 
+    def preflight(self):
+        if not self.profile.chat_verified:
+            raise ResearchError("请先完成模型连接验证")
+        if error := self.reached_cost_redline():
+            raise error
+
     def checkpoint(self, progress=None):
         task = db.one("SELECT cancel_requested,status FROM tasks WHERE id=?", (self.task_id,))
         if not task or task["cancel_requested"] or task["status"] != "running":
@@ -340,6 +349,8 @@ class Gateway:
                 if spent >= limit or spent + estimate > limit:
                     raise BudgetExceeded(f"已达到{label}总费用安全红线。单次预计费用 ¥{estimate:.8g}，"
                                          f"窗口内已用 ¥{spent:.8g}，配置上限 ¥{limit:.8g}。", "cost_safety_limit")
+            if self.evaluation_id is not None and not self.profile.chat_verified:
+                raise ResearchError("请先完成采集模型的连接测试")
             cursor = connection.execute(
                 "INSERT INTO usage(task_id,profile_id,provider,model,operation,created_at,day,price_note,route,evaluation_id,reserved_estimate,"
                 "request_key,attempt_count,estimated_input_tokens,estimated_output_tokens,auto_released_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -528,15 +539,28 @@ class Gateway:
             raise
 
     async def search(self, query, request_key=None, reuse_query_key=None, reserve_requests=0, max_results=6):
-        from .continuity import cached_operation, context_for_task, measurement_units, normalized
+        from .continuity import (
+            cached_operation,
+            context_for_task,
+            measurement_units,
+            normalized,
+        )
         if not self.task or self.task["kind"].startswith("test_"):
             return await self.search_uncached(query, request_key, max_results)
         job = json.loads(self.task.get("job_json") or "{}")
         async def produce(cache_key):
             if self.remaining() <= reserve_requests:
                 raise BudgetExceeded("剩余调用已保留给整理与核验")
-            sources = await self.search_uncached(query, request_key or "search:" + cache_key, max_results)
-            return {"sources": [asdict(source) for source in sources]}
+            key = request_key or "search:" + cache_key
+            saved = db.one("SELECT outputs_json FROM research_operations WHERE task_id=? AND operation_key=? AND status='success'",
+                           (self.task_id,key))
+            if saved and (prior := json.loads(saved["outputs_json"])).get("search_cache_key")==cache_key:
+                return {"sources":prior["sources"]}
+            sources = await self.search_uncached(query,key,max_results)
+            listing = {"sources":[dict(asdict(source),content="") for source in sources]}
+            db.execute("UPDATE research_operations SET outputs_json=? WHERE task_id=? AND operation_key=? AND status='success'",
+                       (json.dumps(dict(listing,search_cache_key=cache_key),ensure_ascii=False),self.task_id,key))
+            return listing
         inputs = {"query": normalized(query)}
         if max_results < 6:
             inputs["max_results"] = max_results

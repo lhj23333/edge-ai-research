@@ -5,31 +5,20 @@ import os
 import shutil
 import sqlite3
 import tempfile
-from pathlib import Path
 from contextlib import nullcontext
-
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 async def resume_research(task_id):
-    from researcher import db, knowledge, research
-    from researcher.worker import run_task
-    from researcher.research_engine import ResearchRun
+    from researcher import db, research
+    from researcher.worker import claim_task, run_task
     db.initialize()
-    original = db.one("SELECT * FROM tasks WHERE id=?", (task_id,))
-    if json.loads(original["result_json"]).get("outcome") == "partial":
-        saved = db.one("SELECT * FROM task_steps WHERE task_id=? AND stage='研究结果草稿'", (task_id,))
-        identifiers = json.loads(saved["inputs_json"])["chunk_ids"]
-        state = {"draft": json.loads(saved["outputs_json"])["draft"], "chunks": [{**knowledge.chunk_row(identifier), "chunk_id": identifier} for identifier in identifiers], "memory": await asyncio.to_thread(knowledge.context, original["prompt"]), "round": json.loads(original["result_json"]).get("rounds", 0), "finish": {}, "errors": []}
-        db.execute("UPDATE tasks SET status='running' WHERE id=?", (task_id,))
-        run = ResearchRun(db.one("SELECT * FROM tasks WHERE id=?", (task_id,)))
-        state.update(await run.review(state))
-        await run.commit(state)
-    else:
-        research.retry(task_id)
-        db.execute("UPDATE tasks SET status='running' WHERE id=?", (task_id,))
-        await run_task(db.one("SELECT * FROM tasks WHERE id=?", (task_id,)))
+    research.retry(task_id)
+    resumed = claim_task(True)
+    assert resumed["id"] == task_id
+    await run_task(resumed)
     task = db.one("SELECT * FROM tasks WHERE id=?", (task_id,))
     assert task["status"] == "success", task["error"]
     result = json.loads(task["result_json"])
@@ -47,10 +36,10 @@ async def resume_research(task_id):
 
 async def check_saved_history(live, http, models):
     from researcher import continuity, db, knowledge, research
-    from researcher.providers import Gateway, ResearchError, UnknownOutcome
     from researcher.config import get_profile
-    from researcher.worker import run_task
+    from researcher.providers import Gateway, ResearchError, UnknownOutcome
     from researcher.research_engine import ResearchRun
+    from researcher.worker import run_task
 
     db.initialize()
     original_claims = db.one("SELECT count(*) AS n FROM claims")["n"]
@@ -75,7 +64,7 @@ async def check_saved_history(live, http, models):
     db.execute("UPDATE tasks SET status='running',started_at=? WHERE id=?", (db.now(), task_id))
     task = db.one("SELECT * FROM tasks WHERE id=?", (task_id,))
     actual_chunk = db.one("SELECT c.* FROM document_chunks c JOIN documents d ON d.id=(SELECT document_id FROM document_versions WHERE id=c.version_id) WHERE c.version_id=(SELECT id FROM document_versions WHERE document_id=d.id AND content_hash=d.content_hash) ORDER BY c.id LIMIT 1")
-    document = knowledge.chunk_row(actual_chunk["id"])
+    document = knowledge.ranked_chunks([actual_chunk["id"]])[0]
     calls = 0
 
     async def read_saved(cache_key):
@@ -120,20 +109,22 @@ async def check_saved_history(live, http, models):
     async def read_missing(cache_key):
         nonlocal failed_reads
         failed_reads += 1
-        if knowledge.chunk_row(missing_id) is None:
+        if not knowledge.ranked_chunks([missing_id]):
             raise ResearchError("原文片段不存在")
         raise AssertionError("检查时不应产生新的片段")
     failures = await asyncio.gather(*(continuity.cached_operation("read_evidence", {"chunk_id": missing_id}, {}, task_id, read_missing) for _ in range(2)), return_exceptions=True)
     assert failed_reads == 1 and all(isinstance(error, ResearchError) for error in failures)
     print("相同失败操作并发：只执行1次，保留错误。", flush=True)
 
-    # 使用已保存的草稿和核验结果重放提交。
-    saved = db.one("SELECT s.task_id,s.inputs_json,s.outputs_json,r.outputs_json AS review_json FROM task_steps s JOIN task_steps r ON r.task_id=s.task_id AND r.stage='逐项证据核验' JOIN tasks t ON t.id=s.task_id WHERE s.stage='研究结果草稿' AND t.status='success' AND t.cancel_requested=0 ORDER BY s.task_id DESC LIMIT 1")
-    assert saved, "历史数据库中没有可用于重放的真实核验结果"
+    saved = db.one("""SELECT s.task_id,s.inputs_json,s.outputs_json FROM task_steps s JOIN tasks t ON t.id=s.task_id
+                    WHERE s.stage='研究结果整理' AND t.status='success' AND t.cancel_requested=0
+                    AND coalesce(json_array_length(t.job_json,'$.selected_note_ids'),0)=0
+                    ORDER BY s.task_id DESC LIMIT 1""")
+    assert saved, "历史数据库中没有可用于重放的研究结果"
     original = db.one("SELECT * FROM tasks WHERE id=?", (saved["task_id"],))
     draft = json.loads(saved["outputs_json"])["draft"]
     chunk_ids = json.loads(saved["inputs_json"])["chunk_ids"]
-    state = {"draft": draft, "review": json.loads(saved["review_json"]), "chunks": [{**knowledge.chunk_row(identifier), "chunk_id": identifier} for identifier in chunk_ids], "round": json.loads(original["result_json"]).get("rounds", 0), "finish": {}, "errors": []}
+    state = {"draft": draft, "chunks": [{**row, "chunk_id": row["id"]} for row in knowledge.ranked_chunks(chunk_ids)], "round": json.loads(original["result_json"]).get("rounds", 0), "finish": {}, "errors": []}
     replay_id = research.enqueue("revise", json.loads(original["job_json"]))
     db.execute("UPDATE tasks SET status='running',started_at=? WHERE id=?", (db.now(), replay_id))
     replay_run = ResearchRun(db.one("SELECT * FROM tasks WHERE id=?", (replay_id,)))
@@ -232,7 +223,7 @@ def main():
             config.setdefault("research", {})["device"] = args.device
             (target / "config.json").write_text(json.dumps(config, ensure_ascii=False))
         os.environ["RESEARCHER_DATA_DIR"] = str(target)
-        os.environ["RESEARCHER_MODELS_DIR"] = str(args.source / "models")
+        os.environ.setdefault("RESEARCHER_MODELS_DIR", str(args.source / "models"))
         os.environ["HF_HUB_OFFLINE"] = "1"
         os.environ["TMPDIR"] = folder
         asyncio.run(resume_research(args.resume_task) if args.resume_task else check_saved_history(args.live, args.http, args.models))

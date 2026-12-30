@@ -2,6 +2,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from .atlas import Kind
 from .continuity import digest
 from .industry import prompt
 
@@ -19,7 +20,9 @@ class StrictModel(BaseModel):
 
 
 class ExtractEntity(StrictModel):
-    kind: Literal["厂商", "产品", "应用场景", "技术路线", "软件生态"] = "产品"
+    kind: Kind = "产品型号"
+    brand: str = Field(default="", max_length=120)
+    variant: str = Field(default="", max_length=100)
     name: str = Field(min_length=1, max_length=120)
 
 
@@ -73,59 +76,6 @@ class JudgmentProposal(StrictModel):
     opposing_refs: list[str] = Field(default_factory=list, max_length=12)
 
 
-ENTITY_FIELD_NAMES = Literal[
-    "业务定位", "目标客户", "渠道", "伙伴", "商业进展", "竞争观察",
-    "产品形态", "算力与精度", "实测性能", "测试条件", "主机与模组接口",
-    "内存与带宽", "功耗与散热", "SDK与算子支持", "上市与量产状态", "定价与供货", "生态与案例",
-]
-
-RELATION_TYPES = Literal[
-    "提供产品", "搭载芯片", "分销代理", "面向场景", "采用技术", "依赖软件", "竞争于", "合作于", "客户采用",
-]
-
-
-class FieldProposal(StrictModel):
-    entity: ExtractEntity
-    field_name: ENTITY_FIELD_NAMES
-    value: str = Field(min_length=1, max_length=800)
-    finding_ref: str = ""
-
-
-class RelationProposal(StrictModel):
-    source: ExtractEntity
-    target: ExtractEntity
-    relation_type: RELATION_TYPES
-    explanation: str = Field(default="", max_length=500)
-    finding_ref: str = ""
-
-
-class SdkReleaseProposal(StrictModel):
-    software: ExtractEntity
-    version: str = Field(min_length=1, max_length=80)
-    released_at: str | None = None
-    target_chips: str = Field(default="", max_length=300)
-    compiler_runtime: str = Field(default="", max_length=400)
-    operator_changes: str = Field(default="", max_length=500)
-    quantization_support: str = Field(default="", max_length=300)
-    model_coverage: str = Field(default="", max_length=500)
-    performance_notes: str = Field(default="", max_length=500)
-    finding_ref: str = ""
-
-
-class AdoptionCaseProposal(StrictModel):
-    vendor: ExtractEntity | None = None
-    product: ExtractEntity | None = None
-    topic_id: int | None = None
-    partner_name: str = Field(min_length=1, max_length=160)
-    partner_role: str = Field(default="", max_length=80)
-    scenario: str = Field(min_length=1, max_length=120)
-    stage: Literal["演示Demo", "开发套件", "模组板卡集成", "客户试点", "批量量产", "待核实"] = "待核实"
-    evaluation_criteria: str = Field(default="", max_length=600)
-    evidence_grade: Literal["一手官方", "合作方确认", "独立实测", "媒体转述", "待核实"] = "待核实"
-    summary: str = Field(min_length=2, max_length=700)
-    finding_ref: str = ""
-
-
 class WatchProposal(StrictModel):
     kind: Literal["company", "topic"]
     name: str = Field(min_length=1, max_length=120)
@@ -151,10 +101,6 @@ class Draft(StrictModel):
     points: list[Point] = Field(default_factory=list, max_length=12)
     events: list[ExtractEvent] = Field(default_factory=list, max_length=12)
     judgments: list[JudgmentProposal] = Field(default_factory=list, max_length=12)
-    fields: list[FieldProposal] = Field(default_factory=list, max_length=30)
-    relations: list[RelationProposal] = Field(default_factory=list, max_length=30)
-    sdk_releases: list[SdkReleaseProposal] = Field(default_factory=list, max_length=12)
-    adoption_cases: list[AdoptionCaseProposal] = Field(default_factory=list, max_length=12)
     proposals: list[WatchProposal] = Field(default_factory=list, max_length=9)
     gaps: list[Gap] = Field(default_factory=list, max_length=8)
     uncertainties: list[str] = Field(default_factory=list, max_length=20)
@@ -192,6 +138,12 @@ class ReadSource(StrictModel):
     url: str = Field(min_length=8, max_length=8192)
 
 
+class DocumentQuery(StrictModel):
+    document_id: int = Field(gt=0)
+    version_id: int | None = Field(default=None, gt=0)
+    query: str = Field(min_length=1, max_length=1000)
+
+
 class ReadEvidence(StrictModel):
     chunk_ids: list[int] = Field(min_length=1, max_length=12)
 
@@ -210,6 +162,7 @@ TOOLS = {
     "search_knowledge": (KnowledgeQuery, "检索本机保存的完整资料、历史证据及相关原文；返回带 chunk_id 的片段。"),
     "search_web": (WebQuery, "检索公开网络资料。使用明确查询，可含 site:、after:、before: 和英文产品名。每次检索消耗一次云端请求。"),
     "read_source": (ReadSource, "读取原始网页、文本或文本型 PDF 并保存原文。remaining_web_pages 为 0 时，只能读取 reserved_web_urls 或本次前序搜索已计数的链接，例如尚待补全正文的摘要。"),
+    "search_in_document": (DocumentQuery, "在指定本地文档或指定版本中检索全文，返回有编号的相关片段。"),
     "read_evidence": (ReadEvidence, "按给定 chunk_id 读取原文，检查详细条件或已存证据。"),
     "inspect_topic": (InspectTopic, "读取已有专题判断、支持和反对证据、相关事件与问题。"),
     "finish_research": (Finish, "证据足够或继续调查价值不足时结束探索；需要用户补充条件时填写 needs_input。"),

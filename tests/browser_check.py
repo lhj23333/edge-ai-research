@@ -14,8 +14,8 @@ from playwright.sync_api import expect, sync_playwright
 ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / ".work"
 URL = "http://127.0.0.1:18765"
-PAGES = ("/", "/updates", "/map", "/companies", "/compare", "/evidence", "/questions", "/research",
-         "/personal", "/watchlist", "/settings", "/tasks", "/topics", "/library",
+PAGES = ("/", "/updates", "/map", "/map?view=vendor", "/map?view=compare", "/map?view=sources", "/map?view=review", "/map?view=market", "/map?view=deployment", "/evidence", "/questions", "/research",
+         "/briefings", "/evidence?view=documents", "/personal", "/watchlist", "/settings", "/tasks", "/topics", "/library",
          "/admin/sources", "/admin/funnel", "/admin/eval")
 
 
@@ -26,7 +26,8 @@ def main():
     arguments = parser.parse_args()
     WORK.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="b-", dir=WORK) as directory:
-        os.environ["TMPDIR"] = directory
+        # Chrome 的本地套接字路径有长度限制，使用同一个工作目录的短路径。
+        os.environ["TMPDIR"] = str(Path(f"/proc/{os.getpid()}/cwd") / Path(directory).relative_to(Path.cwd()))
         environment = dict(os.environ, RESEARCHER_DATA_DIR=str(Path(directory) / "data"), PYTHONDONTWRITEBYTECODE="1")
         check_browser(arguments, environment)
 
@@ -52,6 +53,7 @@ def check_browser(arguments, environment):
             browser = playwright.chromium.launch(executable_path=os.environ.get("RESEARCHER_CHROME", "/usr/bin/google-chrome"), headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
             page = browser.new_page(viewport={"width": 1440, "height": 1000})
             page.set_default_timeout(8000)
+            page.set_default_navigation_timeout(30000)
             errors = []
             page.on("pageerror", lambda error: errors.append(str(error)))
             if arguments.live:
@@ -68,10 +70,8 @@ def check_browser(arguments, environment):
                         assert active_page.locator("main h1").count() == 1, path
                         assert active_page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), (width, path)
                         if path == "/map":
-                            graph = page.request.get(base_url + "/map/data").json()
-                            if graph["entities"]:
-                                page.locator("#knowledge-graph svg").wait_for()
-                                assert page.locator("#knowledge-graph svg a").count() == len(graph["entities"])
+                            assert page.request.get(base_url + "/api/industry/overview").ok
+                            assert page.locator(".industry-groups a").count() == 6
                         if path.startswith("/questions?") and "action=" in path:
                             assert page.locator("textarea[name='main_question']").input_value()
                             assert page.locator("input[name='note_id']:checked").count() == 0
@@ -131,7 +131,7 @@ def check_browser(arguments, environment):
                     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), (width, path)
             assert errors == [], errors
             browser.close()
-        print(f"Chromium 验收通过。{len(arguments.paths)} 个页面通过桌面和移动检查。专题、事件、认知地图、批注、采集提示、命令面板、HTMX 和三个后台均通过。JS pageerror {len(errors)} 个。")
+        print(f"Chromium 验收通过。{len(arguments.paths)} 个页面通过桌面和移动检查。专题、事件、产业地图、批注、采集提示、命令面板、HTMX 和三个后台均通过。JS pageerror {len(errors)} 个。")
     finally:
         if server:
             server.terminate()
@@ -156,16 +156,20 @@ def check_event_and_map(page):
     manual.get_by_role("button", name="保存为待核实事件").click()
     page.wait_for_url("**/events/*")
     verify = page.get_by_role("button", name="针对本事件发起 LangGraph 深度核验")
+    expect(verify).to_have_count(0)
+    page.locator('a[href="#event-evidence"]').click()
+    evidence = page.locator("#event-evidence")
+    evidence.locator(".verify-form summary").click()
+    evidence.locator('select[name="verification"]').select_option("人工核对原网页摘录")
+    evidence.get_by_role("button", name="保存核验").click()
+    expect(verify).to_be_visible()
     with page.expect_response(lambda response: response.url.endswith("/research") and response.request.method == "POST") as submitted:
         verify.click()
     assert submitted.value.status == 303
     expect(page.get_by_role("alert")).to_have_text("请在设置中添加并选择模型配置")
 
-    page.goto(URL + "/map")
-    graph = page.request.get(URL + "/map/data")
-    assert graph.ok
-    expect(page.locator("#knowledge-graph svg a")).to_have_count(len(graph.json()["entities"]))
-    page.locator("#knowledge-graph svg a").filter(has_text="Hailo").click()
+    page.goto(URL + "/map?view=vendor")
+    page.get_by_role("link", name="Hailo", exact=True).click()
     expect(page.get_by_role("heading", name="Hailo", exact=True)).to_be_visible()
 
     page.goto(URL + "/topics")

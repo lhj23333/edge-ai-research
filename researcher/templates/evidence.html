@@ -1,8 +1,37 @@
 {% extends 'base.html' %}
 {% from 'station_macros.html' import evidence_cards, archive_links with context %}
-{% from 'ui.html' import icon, page_header %}
+{% from 'ui.html' import icon, page_header, pagination %}
+{% from 'macros.html' import token with context %}
 {% block content %}
-{{ page_header('Sources & claims', '证据管理', '来源、具体说法、获取范围和核验状态分别保存。') }}
+{% call page_header('Sources & claims', '证据管理', '来源、具体说法、获取范围和核验状态分别保存。') %}
+  <a class="button" href="/map?view=sources">产业抽取队列</a>
+{% endcall %}
+<div class="layout-split">
+  <form class="panel stack-form" method="post" action="/evidence/search">{{ token() }}
+    <label>本地语义检索 · BGE-M3 与重排模型<input name="q" value="{{ q }}" required maxlength="500"></label>
+    <label class="check-row"><input type="checkbox" name="history" value="true" {{ "checked" if history }}>包含历史版本</label>
+    <button class="button primary">检索原文片段</button>
+  </form>
+  <details class="panel"><summary>归档公开网址或录入公开摘录</summary>
+    <form class="stack-form" method="post" action="/evidence/source">{{ token() }}
+      <label>公开网址<input name="url" type="url" required></label>
+      <button class="button primary" name="mode" value="fetch">获取原文并保存 HTTP 快照</button>
+      <label>摘录标题<input name="title"></label><label>文章发布时间<input type="date" name="published_at"></label>
+      <label>公开摘录<textarea name="content" maxlength="30000"></textarea></label>
+      <button class="button" name="mode" value="excerpt">保存公开摘录</button>
+    </form>
+  </details>
+</div>
+<nav class="chips"><a class="chip" href="/evidence?q={{ q|urlencode }}">具体说法</a><a class="chip" href="/evidence?view=documents&q={{ q|urlencode }}">全部原文</a></nav>
+{% if view=='documents' %}
+<section class="panel">
+  <form class="filter-bar"><input type="hidden" name="view" value="documents"><input name="q" value="{{ q }}" placeholder="标题、网址或正文">
+  <label><input type="checkbox" value="true" name="history" {{ 'checked' if history }}>包含历史版本</label><button class="button">筛选</button></form>
+  {% for d in documents %}<article class="list-item"><a href="/documents/{{ d.id }}?version={{ d.version_id }}">{{ d.title }} · 文档 #{{ d.id }} · V{{ d.version_id }}</a>
+    <p>{{ d.excerpt }}</p><small>{{ d.extent }} · {{ d.verification }}</small><a href="/research?pinned_version_ids={{ d.version_id }}">固定此版本研究</a></article>{% endfor %}
+  {{ pagination(pager) }}
+</section>
+{% else %}
 
 <div class="filter-bar">
   <nav class="chips" aria-label="证据类别">
@@ -18,8 +47,9 @@
 
 <div class="layout-split">
   <section class="panel">
-    <div class="panel-head"><h2>{{ icon('evidence') }}具体说法</h2><span class="panel-note mono">{{ claims|length }} 条</span></div>
+    <div class="panel-head"><h2>{{ icon('evidence') }}具体说法</h2><span class="panel-note mono">{{ pager.total }} 条</span></div>
     {{ evidence_cards(claims) }}
+    {{ pagination(pager) }}
   </section>
   <aside class="panel">
     <div class="panel-head"><h2>{{ icon('database') }}最近资料</h2><span class="panel-note mono">{{ documents|length }}</span></div>
@@ -28,4 +58,5 @@
     </div>
   </aside>
 </div>
+{% endif %}
 {% endblock %}

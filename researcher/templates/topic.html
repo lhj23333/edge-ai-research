@@ -20,7 +20,7 @@
   <div class="stack">
     <section class="panel">
       <div class="panel-head"><h2>{{ icon('archive') }}既有简报</h2><span class="panel-note mono">{{ briefs|length }}</span></div>
-      <p class="panel-note">以下为此前研究资料，来源和结论保留原状；当前判断以认知地图中的证据记录为准。</p>
+      <p class="panel-note">以下为此前研究资料，来源和结论保留原状；当前判断以产业地图中的证据记录为准。</p>
       <div class="list section-space">
         {% for brief in briefs %}<a class="list-item" href="/briefs/{{ brief.id }}"><strong>{{ brief.title }}</strong><small class="mono">{{ brief.created_at|localtime }}</small></a>{% else %}<p class="muted">尚无历史简报。</p>{% endfor %}
       </div>

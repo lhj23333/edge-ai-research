@@ -7,6 +7,28 @@
 {% endcall %}
 <div class="layout-split">
   <div class="stack">
+    <section class="panel">
+      <div class="panel-head"><h2>发现与核对信源</h2><a href="/watchlist">关注对象</a></div>
+      <form class="stack-form" action="/admin/sources/inspect" method="post">{{ token() }}
+        <label>官网、技术资料、RSS、Atom 或列表地址<input name="url" type="url" maxlength="2500" required></label>
+        <label>关联关注对象<select name="target"><option value="">不指定</option>{% for target in targets %}<option value="{{ target.kind }}/{{ target.id }}">{{ target.title }}</option>{% endfor %}</select></label>
+        <button class="button" type="submit">验证并预览</button>
+      </form>
+      <p class="panel-note">已验证的一手来源可自动启用。新站点需要两个独立站点提供链接，其中至少一个为已确认的一手来源。媒体和社区入口需人工确认。</p>
+      <div class="list">{% for row in candidates %}<article class="list-item">
+        <div class="list-row"><a href="{{ row.url }}" target="_blank" rel="noopener noreferrer">{{ row.name }}</a><span class="badge">{{ labels[row.status] }}</span></div>
+        <small>{{ row.kind }} · {{ row.publisher }} · {{ row.targets or '人工添加' }} · {{ row.checked_at|localtime }}</small>
+        <p>{{ row.reason }}</p><details><summary>预览与验证依据</summary>
+          {% for title in row.preview %}<p>{{ title }}</p>{% endfor %}
+          {% for link in row.links %}<p><a href="{{ link }}" target="_blank" rel="noopener noreferrer">{{ link }}</a></p>{% endfor %}
+        </details>
+        <div class="actions">{% if row.feed_id %}<a href="/admin/sources?edit={{ row.feed_id }}">信源配置</a>{% endif %}
+          {% for action,label in [('approve','确认并采集'),('official','确认为一手来源并采集'),('recheck','重新验证'),('reject','拒绝')] if row.status=='pending' or (action=='reject' and row.status in ('approved','automatic')) %}
+          <form method="post" action="/admin/candidates/{{ row.id }}/{{ action }}">{{ token() }}<button class="button small" type="submit">{{ '停用并拒绝' if action=='reject' and row.status!='pending' else label }}</button></form>
+          {% endfor %}
+        </div>
+      </article>{% else %}<p class="muted">暂无候选信源。</p>{% endfor %}</div>
+    </section>
     {% if preview_rows is not none %}<section class="panel" id="preview"><div class="panel-head"><h2>预览结果</h2><span class="panel-note">{{ preview_rows|length }} 条</span></div><div class="list">
       {% for row in preview_rows %}<article class="list-item" data-date-status="{{ row.date_status }}"><a href="{{ row.url }}" target="_blank" rel="noopener noreferrer">{{ row.title }}</a><small>{{ row.published_at|localtime if row.published_at else '发布日期未确认' }} · {{ states[row.state] }}{% if row.gate_reason %} · {{ reasons.get(row.gate_reason, row.gate_reason) }}{% endif %}</small>{% if row.error %}<small class="tone-warning">{{ row.error }}</small>{% endif %}</article>
       {% else %}<p class="muted">当前配置没有匹配的条目。</p>{% endfor %}

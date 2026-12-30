@@ -5,26 +5,33 @@ from datetime import datetime, timezone
 from typing import Annotated, Literal
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import Field, TypeAdapter, ValidationError
 
 from .. import db, station
-from ..industry import selection
-from ..providers import ResearchError
 from ..config import STEP_LABELS, settings
+from ..industry import selection
+from ..listing import listing
 from ..service import STATES as TASK_STATES
 from ..web_ids import OptionalRecordId, RecordId, parse_record_id
-from . import benchmark, jobs
+from . import benchmark, discovery, jobs
 from .cluster import correct_assignment, queue_event_index, update_event
-from .collectors import SOURCE_HAS_HISTORY, FeedConfig, change_source_lifecycle, ensure_catalog, save_source, source_config
+from .collectors import (
+    SOURCE_HAS_HISTORY,
+    FeedConfig,
+    change_source_lifecycle,
+    ensure_catalog,
+    save_source,
+    source_config,
+)
 from .funnel import ITEM_ERRORS
 from .gate import BODY_GATE_LABELS, fetch_error, preview
 
 STATES = {"pending_date": "等待可靠日期", "gated_archive": "闸门归档", "discovered": "等待评估", "prefiltered_out": "预筛淘汰",
-          "scored_out": "得分不足", "selected": "等待聚簇", "clustered": "已归入事件", "duplicate": "重复链接"}
+          "scored_out": "评分或核验未通过", "selected": "等待核验与提取", "clustered": "已归入事件", "duplicate": "重复链接"}
 REASONS = {"missing_date": "缺少可靠发布日期", "inferred_date": "未提供发布日期，按发现时间收录", "future_date": "发布日期晚于检查时间", "published_after": "早于或等于监控起点",
-           "expired": "首次发现时已超过时效窗口", "history_track": "历史追踪轨（入厂商与版本档案，不冒充今日突发）",
+           "expired": "首次发现时已超过时效窗口", "history_track": "超出动态时效，仅评估有当前适用依据的资料与案例",
            "initial_backfill": "首次导入存量", "before_backfill_window": "超出首次导入范围",
            "known_url": "已发现此链接", "same_document": "转向已保存的同一文档", "historical_document": "已归档的历史文档", **BODY_GATE_LABELS}
 SCORE_VALUE = TypeAdapter(Annotated[float, Field(ge=0, le=100, allow_inf_nan=False)])
@@ -65,14 +72,45 @@ def message(error):
     return str(error)[:500]
 
 
-def register(app, page, form_data, redirect, required, text):
+def register(app, page, submitted, redirect, required, text):
     router = APIRouter()
 
     def source_page(request, draft=None, preview_rows=None, error=None, edit_id=0, archived=False):
         blank = {"key": "", "name": "", "kind": "rss", "tier": "T2", "url": "", "publisher": "", "category": "", "enabled": False}
         return page(request, "admin_sources.html", title="信源管理", sources=saved_sources(archived), edit_id=edit_id, archived=archived,
-                    draft=draft or blank,
+                    draft=draft or blank, labels=discovery.LABELS, candidates=discovery.candidates(), targets=discovery.targets(),
                     preview_rows=preview_rows, states=STATES, reasons=REASONS, error=error or request.query_params.get("error"))
+
+    @router.post("/admin/sources/inspect")
+    async def inspect_source(form=submitted):
+        try:
+            async with httpx.AsyncClient(timeout=30,trust_env=False) as client:
+                result = await discovery.inspect(client,text(form,"url",2500))
+            target = None
+            if form.get("target"):
+                target = next((r for r in discovery.targets() if f"{r['kind']}/{r['id']}"==form["target"]),None)
+                if not target:
+                    raise ValueError("关注对象已失效")
+            discovery.store(result,target,manual=True)
+            return redirect("/admin/sources","已核对地址，请检查候选信源")
+        except ITEM_ERRORS as error:
+            return redirect("/admin/sources",error=fetch_error(error) if isinstance(error,httpx.HTTPError) else message(error))
+
+    @router.post("/admin/candidates/{identifier}/{action}")
+    async def decide_source(identifier: RecordId,action: Literal["approve","official","reject","recheck"],form=submitted):
+        try:
+            if action=="reject":
+                discovery.reject(identifier)
+            elif action in {"approve","official"}:
+                discovery.activate(identifier,confirm_official=action=="official")
+            else:
+                row = required("SELECT * FROM source_candidates WHERE id=?",(identifier,))
+                async with httpx.AsyncClient(timeout=30,trust_env=False) as client:
+                    result = await discovery.inspect(client,row["url"])
+                discovery.store(result,manual=True)
+            return redirect("/admin/sources","信源状态已更新")
+        except ITEM_ERRORS as error:
+            return redirect("/admin/sources",error=fetch_error(error) if isinstance(error,httpx.HTTPError) else message(error))
 
     @router.get("/admin/sources")
     def sources(request: Request, edit: OptionalRecordId = None, archived: bool = False):
@@ -86,7 +124,7 @@ def register(app, page, form_data, redirect, required, text):
         return source_page(request, draft, edit_id=edit, archived=archived)
 
     @router.post("/admin/sources/preview")
-    async def preview_source(request: Request, form=Depends(form_data)):
+    async def preview_source(request: Request, form=submitted):
         edit_id = 0
         wants_json = "application/json" in request.headers.get("accept", "")
         try:
@@ -106,7 +144,7 @@ def register(app, page, form_data, redirect, required, text):
         return source_page(request, source_fields(form), preview_rows=rows, edit_id=edit_id)
 
     @router.post("/admin/sources")
-    def edit_source(form=Depends(form_data)):
+    def edit_source(form=submitted):
         try:
             source_id = parse_record_id(form["source_id"]) if form.get("source_id") else None
             identifier = save_source(config_from_form(form), source_id)
@@ -134,7 +172,7 @@ def register(app, page, form_data, redirect, required, text):
             return JSONResponse({"error": message(error)}, status_code=422)
 
     @router.post("/admin/sources/{source_id}/{action}")
-    def source_lifecycle(source_id: RecordId, action: Literal["archive", "restore", "delete"], form=Depends(form_data)):
+    def source_lifecycle(source_id: RecordId, action: Literal["archive", "restore", "delete"], form=submitted):
         path = "/admin/sources?archived=true" if action == "restore" else "/admin/sources"
         try:
             change_source_lifecycle(source_id, action)
@@ -144,16 +182,29 @@ def register(app, page, form_data, redirect, required, text):
         return redirect("/admin/sources", notices[action])
 
     @router.get("/admin/funnel")
-    def funnel(request: Request, q: str = "", state: str = "", source_id: OptionalRecordId = None, item_id: OptionalRecordId = None):
-        conditions = ["i.title LIKE ?"]
-        args = [f"%{q[:150]}%"]
-        if state in STATES:
+    def funnel(request: Request, q: str = "", state: str = "", source_id: OptionalRecordId = None,
+               item_id: OptionalRecordId = None, p: RecordId = 1):
+        q = q.strip()[:150]
+        conditions = ["(instr(lower(i.title),?) OR instr(lower(i.canonical_url),?))"] if q else ["1"]
+        args = [q.lower(), q.lower()] if q else []
+        unknown = ("EXISTS (SELECT 1 FROM item_evaluations e WHERE e.item_id=i.id AND e.status='unknown' "
+                   "UNION ALL SELECT 1 FROM processing_runs r WHERE r.item_id=i.id AND r.stage='计费待确认')")
+        if state == "unknown":
+            conditions.append(unknown)
+        elif state in STATES:
             conditions.append("i.state=?")
             args.append(state)
+        elif state:
+            raise HTTPException(422, "无效的筛选阶段")
         if source_id:
             conditions.append("i.source_id=?")
             args.append(source_id)
-        rows = db.query("SELECT i.*,s.name AS source_name FROM feed_items i JOIN feed_sources s ON s.id=i.source_id WHERE " + " AND ".join(conditions) + " ORDER BY i.id DESC LIMIT 150", tuple(args))
+        rows, pager = listing(
+            "/admin/funnel", p, {"q": q, "state": state, "source_id": source_id},
+            f"i.*,s.name AS source_name,{unknown} AS needs_confirmation",
+            "FROM feed_items i JOIN feed_sources s ON s.id=i.source_id WHERE " + " AND ".join(conditions),
+            args, "i.id DESC",
+        )
         item = required("SELECT * FROM feed_items WHERE id=?", (item_id,)) if item_id else None
         evaluations = db.query("SELECT e.*,count(u.id) AS calls,sum(u.input_tokens) AS input_tokens,sum(u.output_tokens) AS output_tokens,"
                                "sum(u.estimate) AS estimate,group_concat(DISTINCT u.model) AS models FROM item_evaluations e "
@@ -167,13 +218,18 @@ def register(app, page, form_data, redirect, required, text):
         for row in rows:
             row["selection_retry"] = jobs.needs_selection_retry(row, policy)
         return page(request, "admin_funnel.html", title="漏斗诊断", items=rows, item=item, evaluations=evaluations, decisions=decisions, reviews=reviews, review_actions=REVIEW_ACTIONS,
-                    states=STATES, reasons=REASONS, sources=saved_sources(), q=q, state=state, source_id=source_id,
+                    processing=db.query("""SELECT r.*,a.title,a.url,a.assessment FROM processing_runs r JOIN ingest_candidates a
+                        ON r.candidate_id=a.id WHERE (? IS NULL OR r.item_id=?) ORDER BY r.updated_at DESC,r.id DESC LIMIT 20""",(item_id,item_id)),
+                    duplicates=db.one("SELECT count(*)-count(DISTINCT group_key) AS n FROM spec_group_members")["n"],
+                    states={"unknown": "请求结果未知", **STATES}, reasons=REASONS, sources=saved_sources(),
+                    q=q, state=state, source_id=source_id, pager=pager,
+                    needs_confirmation=bool(item and db.one("SELECT 1 FROM feed_items i WHERE i.id=? AND "+unknown,(item_id,))),
                     threshold=policy.threshold(item["tier"], item["category"]) if item else None,
                     selection_retry=bool(item and jobs.needs_selection_retry(item, policy)), selection_retry_notice=SELECTION_RETRY_NOTICE,
                     can_release=bool(item and jobs.can_release(item)), index_task=index_task, task_states=TASK_STATES)
 
     @router.post("/admin/funnel/{item_id}/score")
-    def correct_score(item_id: RecordId, form=Depends(form_data)):
+    def correct_score(item_id: RecordId, form=submitted):
         path = f"/admin/funnel?item_id={item_id}"
         try:
             score = SCORE_VALUE.validate_python(form.get("score"))
@@ -198,7 +254,7 @@ def register(app, page, form_data, redirect, required, text):
         return redirect(path, "人工评分已保存，" + SELECTION_RETRY_NOTICE if selection_retry else "人工评分已保存")
 
     @router.post("/admin/funnel/{item_id}/assign")
-    def assign_item(item_id: RecordId, form=Depends(form_data)):
+    def assign_item(item_id: RecordId, form=submitted):
         path = f"/admin/funnel?item_id={item_id}"
         try:
             correct_assignment(item_id, parse_record_id(form.get("event_id")), text(form, "reason", 500))
@@ -208,10 +264,10 @@ def register(app, page, form_data, redirect, required, text):
             return redirect(path, error=message(error))
 
     @router.post("/admin/funnel/{item_id}/retry")
-    def retry(item_id: RecordId, form=Depends(form_data)):
+    def retry(item_id: RecordId, form=submitted):
         try:
             reason = str(form.get("reason", "")).strip()[:500]
-            return redirect(f"/tasks/{jobs.retry_item(item_id, reason, release=form.get('action') == 'release')}")
+            return redirect(f"/tasks/{jobs.retry_item(item_id, reason, release=form.get('action') == 'release', confirm_charge=form.get('confirm_charge') == 'yes')}")
         except ValueError as error:
             return redirect(f"/admin/funnel?item_id={item_id}", error=message(error))
 
@@ -240,7 +296,7 @@ def register(app, page, form_data, redirect, required, text):
         return page(request, "admin_eval.html", title="SelectBench 评测", gold=gold, reports=reports, **context)
 
     @router.post("/admin/eval")
-    def run_evaluation(form=Depends(form_data)):
+    def run_evaluation(form=submitted):
         try:
             names = form.getlist("variant") if "compare" in form else ["custom"]
             overrides = {step: str(form.get(step, "")) for step in benchmark.STEPS}

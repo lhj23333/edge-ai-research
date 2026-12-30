@@ -1,6 +1,6 @@
 {% extends 'base.html' %}
 {% from 'macros.html' import token with context %}
-{% from 'ui.html' import icon, page_header, empty %}
+{% from 'ui.html' import icon, page_header, empty, pagination %}
 {% block content %}
 {{ page_header('Research', '探索研究', '从一个目标开始，结合已有知识调查、核验证据，并继续追问。') }}
 <div class="layout-split">
@@ -12,6 +12,7 @@
         <div class="field-row"><label>研究用途<select name="purpose"><option>行业竞争</option><option>部署决策</option></select></label><label>应用场景（可选）<input name="scenario" maxlength="500"></label></div>
         <label>完成标准<input name="completion" maxlength="1000" value="形成有原文依据的结论、适用条件和仍待核实的问题"></label>
         <label class="check-row"><input type="checkbox" name="force_refresh" value="yes"><span>检查最新资料</span></label>
+        {% include 'pins.html' %}
         {% if notes %}<details><summary>选择本次使用的个人批注</summary>{% for note in notes %}<label class="check-row"><input type="checkbox" name="note_id" value="{{ note.id }}"><span>{{ note.body[:180] }}</span></label>{% endfor %}</details>{% endif %}
         <p class="field-help">已有证据、调查发现和知识更新分别保存。证据不足时会说明缺口；个人批注仅用于本次明确选择的研究。</p>
         <div class="form-actions"><button type="submit" class="button primary">开始研究{{ icon('arrow-right') }}</button><a class="button" href="/questions">使用定向研究表单</a></div>
@@ -19,8 +20,9 @@
     </section>
     <section class="panel">
       <div class="panel-head"><h2>{{ icon('clock') }}研究会话</h2></div>
-      <form action="/research" method="get" class="search-bar"><input name="q" value="{{ q }}" placeholder="搜索研究目标"><button class="button" type="submit">搜索</button></form>
+      <form action="/research" method="get" class="search-bar"><input name="q" type="search" aria-label="搜索研究会话" maxlength="200" value="{{ q }}" placeholder="搜索研究目标、追问或回答"><button class="button" type="submit">搜索</button></form>
       <div class="list">{% for item in sessions %}<a class="list-item" href="/research/{{ item.id }}"><strong>{{ item.title }}</strong><small><span class="badge dot tone-{{ item.status|tone }}">{{ states.get(item.status, {'complete':'已完成','partial':'部分回答','needs_input':'需要补充'}.get(item.status,item.status)) }}</span> {{ item.updated_at|localtime }}</small></a>{% else %}{{ empty('尚无探索研究', '提出研究目标后，可以在同一会话继续追问。', 'search') }}{% endfor %}</div>
+      {{ pagination(pager) }}
     </section>
   </div>
   <aside class="panel">

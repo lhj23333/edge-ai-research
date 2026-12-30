@@ -11,12 +11,23 @@ from tokenizers import Tokenizer
 
 from researcher import continuity, db, knowledge, research, station
 from researcher.config import Profile, resolve_route, save_profile, settings, write_json
-from researcher.providers import BudgetExceeded, Gateway, ResearchError, Source, YieldResearch
+from researcher.providers import (
+    BudgetExceeded,
+    Gateway,
+    ResearchError,
+    Source,
+    YieldResearch,
+)
 from researcher.research_engine import ResearchRun
-from researcher.research_models import Draft, Finding, JudgmentProposal, Point, tool_definitions
+from researcher.research_models import (
+    Draft,
+    Finding,
+    JudgmentProposal,
+    Point,
+    tool_definitions,
+)
 from researcher.service import enqueue_test
 from researcher.worker import claim_task
-
 
 HAILO_URL = "https://hailo.ai/products/ai-accelerators/hailo-10h-ai-accelerator/"
 HAILO_TITLE = "Hailo-10H AI Accelerator"
@@ -333,7 +344,8 @@ def test_research_at_page_cap_reads_all_counted_search_results(local_gateway, se
         state = {"visited": [], "messages": [], "round": 1, "no_progress": 0, "errors": []}
         searched = await run.execute_tool(tool("search_web", "find", query="Hailo-10H"), state)
         assert [item["url"] for item in searched["documents"]] == urls[:6]
-        assert {item["extent"] for item in searched["documents"]} == {"搜索摘要"}
+        assert not searched["chunks"] and not db.query("SELECT id FROM documents")
+        assert all("content" not in item and "version_id" not in item for item in searched["documents"])
         assert run.remaining_pages() == 0
         assert not run.tool_allowed("search_web") and run.tool_allowed("read_source")
 
@@ -349,7 +361,7 @@ def test_research_at_page_cap_reads_all_counted_search_results(local_gateway, se
         async with httpx.AsyncClient(trust_env=False) as client:
             for index, url in enumerate(urls[:6]):
                 # 用本地 HTTP 的真实归档填充读取缓存，保留运行时对私有地址的限制。
-                async def archive(_):
+                async def archive(_, url=url):
                     resource = await knowledge.get_resource(client, url, allowed_hosts=("127.0.0.1",))
                     document, version, _ = knowledge.archive_resource(resource, url, task_id)
                     await asyncio.to_thread(knowledge.ensure_index, False, [version])
@@ -386,7 +398,7 @@ def test_private_note_turn_saves_only_task_and_session_result(client, csrf, topi
     document, version = station.save_document(Source(HAILO_TITLE, HAILO_URL, HAILO_EXCERPT), None)
     station.save_claim(document, version, HAILO_EXCERPT, HAILO_EXCERPT, "公开披露", manual_excerpt=True)
     chunk_id = db.one("SELECT id FROM document_chunks WHERE version_id=?", (version,))["id"]
-    chunk = knowledge.chunk_row(chunk_id)
+    chunk = knowledge.ranked_chunks([chunk_id])[0]
     assert HAILO_EXCERPT in chunk["content"]
     findings = [Finding(ref="hailo", statement=HAILO_EXCERPT, label="公开披露", chunk_ids=[chunk_id])]
     points = [Point(category="分析判断", text=HAILO_EXCERPT, finding_refs=["hailo"])]

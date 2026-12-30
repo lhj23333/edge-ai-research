@@ -94,6 +94,23 @@ def model_routes(values):
     return {name: ModelRoute.model_validate(values.get(name, {})).model_dump(exclude_none=True) for name in MODEL_STEPS}
 
 
+def stored_routes(values):
+    # 只在读取旧配置时转换历史步骤，表单提交仍严格校验当前步骤。
+    if values is None:
+        values = {}
+    if not isinstance(values, dict):
+        raise ValueError("模型步骤配置必须是对象")
+    routes = {key: value if value is not None else {} for key, value in values.items()}
+    routes.pop("deep_review", None)
+    writing = routes.pop("write", {})
+    review = routes.pop("cluster_review", {})
+    if not routes.get("cluster"):
+        routes["cluster"] = writing or review
+    if "deep_write" not in routes and routes.get("deep_plan"):
+        routes["deep_write"] = routes["deep_plan"]
+    return model_routes(routes)
+
+
 class Limits(BaseModel):
     daily_requests: int = Field(default=60, ge=1, le=10000)
     task_requests: int = Field(default=8, ge=2, le=100)
@@ -213,8 +230,8 @@ def read_json(name, default):
     return json.loads(path.read_text()) if path.exists() else default
 
 
-def write_json(name, value):
-    path = DATA / name
+def write_json(name, value, *, directory=DATA):
+    path = directory / name
     temporary = path.with_suffix(".new")
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, "w") as handle:
@@ -225,29 +242,13 @@ def write_json(name, value):
     path.chmod(0o600)
 
 
-def stored_routes(routes):
-    routes = {} if routes is None else routes
-    migrated = {step: routes[step] if routes.get(step) is not None else {} for step in MODEL_STEPS}
-    if not migrated["cluster"]:
-        migrated["cluster"] = routes.get("write") or routes.get("cluster_review") or {}
-    if "deep_write" not in routes and routes.get("deep_plan"):
-        migrated["deep_write"] = routes["deep_plan"]
-    return model_routes(migrated)
-
-
 def settings():
     data = read_json("config.json", {})
-    items = []
-    for raw in data.get("profiles", []):
-        profile = Profile(**raw)
-        if profile.provider == "deepseek" and "reasoning_effort" not in raw:
-            profile.chat_verified = None
-            profile.search_verified = None
-        items.append(profile.model_dump(mode="json"))
+    items = [Profile(**raw).model_dump(mode="json") for raw in data.get("profiles", [])]
     research = data.get("research", {})
     return {**CostSettings.model_validate(data).model_dump(), "profiles": items, "active_profile": data.get("active_profile", ""),
             "limits": Limits(**data.get("limits", {})).model_dump(), "research": ResearchSettings(**research).model_dump(),
-            "model_routes": stored_routes(data.get("model_routes", {}))}
+            "model_routes": stored_routes(data.get("model_routes"))}
 
 
 def get_profile(profile_id=None, config=None):
@@ -281,8 +282,6 @@ class EffectiveRoute:
 
 def resolve_route(step, *, config=None):
     config = config if config is not None else settings()
-    if step == "deep_review":
-        step = "deep_write"
     route = config["model_routes"][step]
     if route.get("enabled") is False:
         route = {}

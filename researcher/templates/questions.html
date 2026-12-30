@@ -2,7 +2,7 @@
 {% from 'macros.html' import token with context %}
 {% from 'ui.html' import icon, page_header %}
 {% block content %}
-{% set question_states = {'needs_input':'需要补充条件','ready':'等待执行','running':'研究中','answered':'已回答','partial':'部分回答','failed':'执行失败'} %}
+{% set question_states = dict(states, needs_input='需要补充条件', ready='等待执行', running='研究中', answered='已回答', partial='部分回答') %}
 {{ page_header('Focused research', '定向研究', '一个主问题、最多三个子问题；明确对象、用途、条件与完成标准。') }}
 
 <div class="layout-split">

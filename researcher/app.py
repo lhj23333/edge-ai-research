@@ -10,21 +10,66 @@ from urllib.parse import urlencode
 
 import bleach
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import (
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    RedirectResponse,
+)
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from jinja2 import DictLoader
+from jinja2 import DictLoader, pass_context
 from markdown_it import MarkdownIt
 from markupsafe import Markup
 from pydantic import ValidationError
 from sse_starlette.sse import EventSourceResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import __version__, db, research
-from .cli_providers import CliUnavailableError, discover_all_cli_catalogs, resolve_cli_binary
-from .config import API_PRESETS, CLI_PRESETS, COST_PROFILES, EFFORT_LABELS, MODEL_STEPS, MODEL_TIERS, PRESETS, STEP_LABELS, CostSettings, Limits, Profile, active_cli_profile, config_lock, describe_routes, get_profile, is_cli_provider, model_routes, save_profile, settings, write_json
-from .service import KINDS, STATES, enqueue_test, save_artifact, task_documents, usage_summary
+from . import __version__, archive, db, knowledge, research, task_state
+from .atlas import PRODUCTS
+from .atlas_web import register as register_industry
+from .cli_providers import (
+    CliUnavailableError,
+    cached_cli_catalogs,
+    discover_all_cli_catalogs,
+    resolve_cli_binary,
+)
+from .config import (
+    API_PRESETS,
+    CLI_PRESETS,
+    COST_PROFILES,
+    EFFORT_LABELS,
+    MODEL_STEPS,
+    MODEL_TIERS,
+    PRESETS,
+    STEP_LABELS,
+    CostSettings,
+    Limits,
+    Profile,
+    active_cli_profile,
+    config_lock,
+    describe_routes,
+    get_profile,
+    is_cli_provider,
+    model_routes,
+    save_profile,
+    settings,
+    write_json,
+)
+from .ingest.web import register as register_ingest
+from .listing import listing, task_history
+from .research_web import register as register_research
+from .runtime import BUILD_ID, readiness
 from .scheduler import next_topic_run, pause_topic_schedule
+from .service import (
+    KINDS,
+    STATES,
+    enqueue_test,
+    save_artifact,
+    task_documents,
+    usage_summary,
+)
+from .station_web import register
 from .web_ids import RecordId, parse_record_id
 
 HERE = Path(__file__).parent
@@ -49,11 +94,13 @@ def render_markdown(value):
     return Markup(clean)
 
 
-def local_time(value):
+@pass_context
+def local_time(context, value):
     from zoneinfo import ZoneInfo
     if not value:
         return "尚未执行"
-    return datetime.fromisoformat(value).astimezone(ZoneInfo(settings()["limits"]["timezone"])).strftime("%Y-%m-%d %H:%M")
+    config = context.get("config") or settings()
+    return datetime.fromisoformat(value).astimezone(ZoneInfo(config["limits"]["timezone"])).strftime("%Y-%m-%d %H:%M")
 
 
 def asset_version():
@@ -65,18 +112,6 @@ def asset_version():
     return digest.hexdigest()[:12]
 
 
-def build_id():
-    digest = hashlib.sha256()
-    for path in sorted(HERE.rglob("*")):
-        if path.suffix in {".py", ".sql", ".html"} and path.is_file():
-            digest.update(path.relative_to(HERE).as_posix().encode())
-            digest.update(path.read_bytes())
-    return digest.hexdigest()[:12]
-
-
-BUILD_ID = build_id()
-
-
 TONES = {
     "queued": "neutral", "running": "running", "success": "success", "failed": "danger", "cancelled": "neutral", "interrupted": "warning",
     "complete": "success", "partial": "warning", "never": "neutral", "needs_input": "warning", "ready": "neutral", "answered": "success",
@@ -85,17 +120,12 @@ TONES = {
     "初步判断": "accent", "得到加强": "success", "需要修正": "warning", "存在争议": "danger",
     "支持": "success", "反对": "danger",
 }
-KIND_KEYS = {"厂商": "company", "产品": "product", "应用场景": "scenario", "技术路线": "route", "软件生态": "software"}
+KIND_KEYS = {**dict.fromkeys(PRODUCTS, "product"),"厂商":"company","业务场景":"scenario","计算架构":"route","软件":"software"}
 NAVIGATION = (
     {"label": "Workspace", "links": (
-        {"href": "/", "label": "今日简报", "icon": "overview", "match": ("/",)},
+        {"href": "/", "label": "今日简报", "icon": "overview", "match": ("/",), "children": ({"href": "/briefings", "label": "简报档案", "match": ("/briefings",)},)},
         {"href": "/updates", "label": "行业动态", "icon": "pulse", "match": ("/updates", "/events")},
-        {"href": "/map", "label": "认知地图", "icon": "graph", "match": ("/map", "/knowledge")},
-    )},
-    {"label": "Hardware", "links": (
-        {"href": "/companies", "label": "厂商与产品", "icon": "chip", "match": ("/companies", "/entities"), "children": (
-            {"href": "/compare", "label": "产品对比", "match": ("/compare",)},
-        )},
+        {"href": "/map", "label": "产业地图", "icon": "graph", "match": ("/map", "/knowledge")},
         {"href": "/evidence", "label": "证据管理", "icon": "evidence", "match": ("/evidence", "/documents")},
     )},
     {"label": "Research", "links": (
@@ -174,25 +204,43 @@ async def security(request, call_next):
 
 
 async def form_data(request: Request):
-    if int(request.headers.get("content-length", "0")) > 300000:
+    size = request.headers.get("content-length", "0")
+    if not size.isascii() or not size.isdecimal() or len(size) > 19:
+        raise HTTPException(400, "请求长度无效")
+    if int(size) > 300000:
         raise HTTPException(413, "提交内容超过大小限制")
-    form = await request.form(max_fields=100, max_files=0)
+    received = 0
+
+    async def bounded_receive():
+        nonlocal received
+        message = await request.receive()
+        received += len(message.get("body", b""))
+        if received > 300000:
+            raise HTTPException(413, "提交内容超过大小限制")
+        return message
+
+    form = await Request(request.scope, bounded_receive).form(max_fields=100, max_files=0)
+    if len(form.multi_items()) > 100:
+        raise HTTPException(413, "提交字段超过数量限制")
     provided = str(form.get("csrf", ""))
     if not hmac.compare_digest(request.cookies.get("researcher_csrf", "").encode(), provided.encode()) or not provided:
         raise HTTPException(403, "操作验证已失效，请刷新页面后重试")
     return form
 
 
-def worker_alive():
-    heartbeat = db.one("SELECT value FROM runtime WHERE name='worker_heartbeat'")
-    return bool(heartbeat and (datetime.now(timezone.utc) - datetime.fromisoformat(heartbeat["value"])).total_seconds() < 20)
+submitted = Depends(form_data)
+
+
+def worker_alive(state=None):
+    return (readiness() if state is None else state)["worker"] == "running"
 
 
 def page(request, name, **values):
     if "config" not in values:
         values["config"] = settings()
+    runtime = readiness()
     return templates.TemplateResponse(request=request, name=name, context={
-        "worker_alive": worker_alive(),
+        "worker_alive": worker_alive(runtime), "runtime": runtime,
         "csrf": request.state.csrf, "notice": request.query_params.get("notice"),
         "error": request.query_params.get("error"), "path": request.url.path, "nav": navigation(request.url.path), **values,
     })
@@ -236,15 +284,60 @@ def topic_list(request: Request):
     return page(request, "topics.html", title="关注主题", topics=topics)
 
 
+@app.get("/briefings", response_class=HTMLResponse)
+def briefing_history(request: Request, q: str = "", p: RecordId = 1):
+    q = q.strip()[:200]
+    from .ingest.briefing import BRIEFING_ARCHIVE
+    source = BRIEFING_ARCHIVE
+    if q:
+        source += " WHERE instr(day,:q) OR instr(lower(title),:q) OR instr(lower(body),:q) OR instr(lower(polished),:q)"
+    params = {"q": q.lower(), "zone": settings()["limits"]["timezone"]}
+    issues, pager = listing("/briefings", p, {"q": q}, "*", source, params, "created_at DESC,archive_key", size=10)
+    for issue in issues:
+        issue["events"] = json.loads(issue["event_ids_json"])
+        issue["revisions"] = json.loads(issue["revision_ids_json"])
+        issue["background"] = json.loads(issue["background_ids_json"])
+    return page(request, "briefings.html", title="简报档案", issues=issues, q=q, pager=pager)
+
+
+@app.post("/briefings")
+def save_daily_briefing(form=submitted):
+    from .ingest.briefing import compose
+    issue = compose()
+    return redirect(f"/briefings#day-{issue['day']}", "今日简报已按当前归档资料更新")
+
+
+@app.get("/briefings/{key}/export")
+def export_briefing(key: str):
+    from .ingest.briefing import BRIEFING_ARCHIVE
+    issue = required("SELECT * " + BRIEFING_ARCHIVE + " WHERE archive_key=:key",
+                     {"key": key, "zone": settings()["limits"]["timezone"]})
+    parts = [f"{issue['title']} · {issue['day']}", f"生成时间 {issue['created_at']}", issue["polished"], issue["body"]]
+    if issue["task_id"]:
+        parts.append(f"原任务 /tasks/{issue['task_id']}")
+    if issue["until_time"]:
+        parts.append(f"检索范围 {issue['since'] or '起始日期未知'} 至 {issue['until_time']}")
+    if not issue["body"]:
+        parts.append("本期只保存了关联记录，未保留简报正文。")
+    for field, title, path in (("event_ids_json", "关联事件", "/events/"), ("background_ids_json", "背景资料", "/admin/funnel?item_id=")):
+        links = [path + str(identifier) for identifier in json.loads(issue[field])]
+        if links:
+            parts.append(title + "\n" + "\n".join(links))
+    return PlainTextResponse("\n\n".join(part for part in parts if part) + "\n",
+                             headers={"Content-Disposition": f'attachment; filename="briefing-{key}.txt"'})
+
+
 @app.post("/topics")
-def create_topic(form=Depends(form_data)):
+def create_topic(form=submitted):
     try:
         title = text(form, "title", 160)
         question = text(form, "question", 3000)
         kind = str(form.get("kind", "专题"))
         if kind not in ("领域", "厂商", "产品", "专题"):
             raise ValueError("请选择有效的主题类别")
-        topic_id = db.execute("INSERT INTO topics(title,question,kind,created_at) VALUES(?,?,?,?)", (title, question, kind, db.now()))
+        topic_id = db.execute("INSERT INTO topics(title,question,kind,created_at,research_state) VALUES(?,?,?,?,'active')", (title, question, kind, db.now()))
+        from .ingest import discovery
+        discovery.request("topic",topic_id)
         return redirect(f"/topics/{topic_id}", "主题已保存，可以开始研究")
     except ValueError as error:
         return redirect("/topics", error=str(error))
@@ -263,7 +356,7 @@ def topic_detail(request: Request, topic_id: RecordId):
 
 
 @app.post("/topics/{topic_id}/tasks")
-def topic_task(topic_id: RecordId, form=Depends(form_data)):
+def topic_task(topic_id: RecordId, form=submitted):
     topic = required("SELECT * FROM topics WHERE id=?", (topic_id,))
     try:
         kind = form.get("kind", "research")
@@ -284,7 +377,7 @@ def topic_task(topic_id: RecordId, form=Depends(form_data)):
 
 
 @app.post("/topics/{topic_id}/schedule")
-def topic_schedule(topic_id: RecordId, form=Depends(form_data)):
+def topic_schedule(topic_id: RecordId, form=submitted):
     destination = f"/topics/{topic_id}"
     required("SELECT id FROM topics WHERE id=?", (topic_id,))
     frequency = form.get("schedule")
@@ -317,17 +410,20 @@ def topic_schedule(topic_id: RecordId, form=Depends(form_data)):
 
 
 @app.post("/topics/{topic_id}/edit")
-def edit_topic(topic_id: RecordId, form=Depends(form_data)):
+def edit_topic(topic_id: RecordId, form=submitted):
     required("SELECT * FROM topics WHERE id=?", (topic_id,))
     try:
         db.execute("UPDATE topics SET title=?,question=? WHERE id=?", (text(form, "title", 160), text(form, "question", 3000), topic_id))
+        if db.one("SELECT id FROM topics WHERE id=? AND research_state='active'",(topic_id,)):
+            from .ingest import discovery
+            discovery.request("topic",topic_id)
         return redirect(f"/topics/{topic_id}", "关注方向已更新")
     except ValueError as error:
         return redirect(f"/topics/{topic_id}", error=str(error))
 
 
 @app.post("/topics/{topic_id}/observations")
-def observation(topic_id: RecordId, form=Depends(form_data)):
+def observation(topic_id: RecordId, form=submitted):
     required("SELECT * FROM topics WHERE id=?", (topic_id,))
     try:
         body = text(form, "body", 20000)
@@ -346,7 +442,7 @@ def brief_page(request: Request, brief_id: RecordId):
 
 
 @app.post("/briefs/{brief_id}/save")
-def save_brief(brief_id: RecordId, form=Depends(form_data)):
+def save_brief(brief_id: RecordId, form=submitted):
     brief = required("SELECT * FROM briefs WHERE id=?", (brief_id,))
     sources = task_documents(brief["task_id"])
     appendix = "\n\n## 来源记录\n" + "\n".join(f"- [{source['title']}]({source['url']})；发布日期：{source['published_at'] or '未提供'}；获取时间：{source['fetched_at']}；{source['extent']}" for source in sources)
@@ -355,20 +451,25 @@ def save_brief(brief_id: RecordId, form=Depends(form_data)):
 
 
 @app.get("/library", response_class=HTMLResponse)
-def library(request: Request, q: str = ""):
+def library(request: Request, q: str = "", p: RecordId = 1):
     q = q.strip()[:200]
-    results = db.query("SELECT a.*,t.title AS topic_title FROM artifacts a JOIN topics t ON t.id=a.topic_id WHERE a.title LIKE ? OR a.body LIKE ? ORDER BY a.id DESC LIMIT 100", (f"%{q}%", f"%{q}%"))
-    return page(request, "library.html", title="成果库", artifacts=results, q=q)
+    source = "FROM artifacts a LEFT JOIN topics t ON t.id=a.topic_id"
+    if q:
+        source += " WHERE instr(lower(a.title),:q) OR instr(lower(t.title),:q) OR instr(lower(a.body),:q)"
+    results, pager = listing("/library", p, {"q": q},
+                             "a.id,a.title,a.created_at,a.version,substr(a.body,1,141) AS body,t.title AS topic_title",
+                             source, {"q": q.lower()}, "a.id DESC", size=24)
+    return page(request, "library.html", title="成果库", artifacts=results, q=q, pager=pager)
 
 
 @app.get("/artifacts/{artifact_id}", response_class=HTMLResponse)
 def artifact_page(request: Request, artifact_id: RecordId):
-    artifact = required("SELECT a.*,t.title AS topic_title FROM artifacts a JOIN topics t ON t.id=a.topic_id WHERE a.id=?", (artifact_id,))
-    return page(request, "artifact.html", title=artifact["title"], artifact=artifact, versions=db.query("SELECT id,title,version,created_at FROM artifacts WHERE topic_id=? ORDER BY id DESC", (artifact["topic_id"],)))
+    artifact = required("SELECT a.*,t.title AS topic_title FROM artifacts a LEFT JOIN topics t ON t.id=a.topic_id WHERE a.id=?", (artifact_id,))
+    return page(request, "artifact.html", title=artifact["title"], artifact=artifact, versions=db.query("SELECT id,title,version,created_at FROM artifacts WHERE topic_id IS ? AND (topic_id IS NOT NULL OR origin_task=?) ORDER BY id DESC", (artifact["topic_id"],artifact["origin_task"])))
 
 
 @app.post("/artifacts/{artifact_id}")
-def edit_artifact(artifact_id: RecordId, form=Depends(form_data)):
+def edit_artifact(artifact_id: RecordId, form=submitted):
     artifact = required("SELECT * FROM artifacts WHERE id=?", (artifact_id,))
     try:
         new_id = save_artifact(artifact["topic_id"], text(form, "title", 180), text(form, "body", 100000), artifact["origin_task"])
@@ -385,31 +486,31 @@ def export_artifact(artifact_id: RecordId):
 
 
 @app.get("/tasks", response_class=HTMLResponse)
-def task_list(request: Request):
-    tasks = db.query("""
-        SELECT x.*,t.title AS topic_title,
-               (SELECT group_concat(DISTINCT u.model) FROM usage u WHERE u.task_id=x.id) AS used_models,
-               (SELECT count(*) FROM usage u WHERE u.task_id=x.id AND u.status NOT IN ('network_error','retry')) AS call_count
-        FROM tasks x LEFT JOIN topics t ON t.id=x.topic_id ORDER BY x.id DESC LIMIT 100
-    """)
-    for row in tasks:
-        result = json.loads(row["result_json"]) if row.get("result_json") else {}
-        row["outcome"] = result.get("outcome", "")
-        row["degraded_reason"] = result.get("degraded_reason", "")
-        row["label"] = row["topic_title"] or (row["prompt"][:90] if row["prompt"] else KINDS.get(row["kind"], row["kind"]))
-    return page(request, "tasks.html", title="研究任务", tasks=tasks, usage=usage_summary(), scheduler_error=db.one("SELECT value FROM runtime WHERE name='scheduler_error'"))
+def task_list(request: Request, q: str = "", status: str = "", kind: str = "", p: RecordId = 1):
+    if status not in {"", "active", *STATES} or (kind and kind not in KINDS):
+        raise HTTPException(422, "任务类型或状态无效")
+    return page(request, "tasks.html", title="研究任务", usage=usage_summary(),
+                scheduler_error=db.one("SELECT value FROM runtime WHERE name='scheduler_error'"),
+                **task_history(q.strip()[:200], status, kind, p))
 
 
 @app.get("/tasks/{task_id}", response_class=HTMLResponse)
 def task_page(request: Request, task_id: RecordId):
     task = required("SELECT x.*,t.title AS topic_title FROM tasks x LEFT JOIN topics t ON t.id=x.topic_id WHERE x.id=?", (task_id,))
     operations = db.query("SELECT id,operation_key,kind,status,error,elapsed_ms,updated_at FROM research_operations WHERE task_id=? AND status!='success' AND kind!='request_inputs' ORDER BY id DESC LIMIT 20", (task_id,))
+    exportable = archive.can_export(task)
     return page(request, "task.html", title=KINDS.get(task["kind"], "研究任务"), task=task,
+        exportable=exportable, private=bool(json.loads(task["job_json"]).get("selected_note_ids")),
+        topics=db.query("SELECT id,title FROM topics ORDER BY id DESC") if exportable else [],
+        hits=knowledge.ranked_chunks(json.loads(task["result_json"])["chunk_ids"]) if exportable and task["kind"] == "local_search" else [],
         brief=db.one("SELECT id FROM briefs WHERE task_id=?", (task_id,)),
         artifact=db.one("SELECT id FROM artifacts WHERE origin_task=? ORDER BY id DESC LIMIT 1", (task_id,)),
         calls=db.query("SELECT * FROM usage WHERE task_id=? ORDER BY id", (task_id,)),
         steps=db.query("SELECT * FROM task_steps WHERE task_id=? ORDER BY id", (task_id,)),
         operations=operations,
+        industry_facts=db.query("""SELECT DISTINCT f.id,a.name source,f.predicate,b.name target,f.status
+            FROM fact_evidence e JOIN facts f ON f.id=e.fact_id JOIN entities a ON a.id=f.subject
+            JOIN entities b ON b.id=f.object WHERE e.task_id=? ORDER BY f.id""",(task_id,)) if task["kind"]=="industry" else [],
         coverage=db.query("SELECT c.* FROM coverage_checks c JOIN collection_runs r ON r.id=c.run_id WHERE r.task_id=? ORDER BY c.id", (task_id,)),
         feed_runs=db.query("SELECT r.*,s.name FROM feed_runs r JOIN feed_sources s ON s.id=r.source_id WHERE r.task_id=? ORDER BY r.id", (task_id,)),
         documents=task_documents(task_id))
@@ -437,31 +538,16 @@ async def task_events(request: Request, task_id: RecordId):
 
 
 @app.post("/tasks/{task_id}/cancel")
-def cancel_task(task_id: RecordId, form=Depends(form_data)):
-    task = required("SELECT * FROM tasks WHERE id=?", (task_id,))
-    with db.transaction() as connection:
-        connection.execute("UPDATE tasks SET cancel_requested=1 WHERE id=? AND status IN ('queued','running')", (task_id,))
-        connection.execute("UPDATE tasks SET status='cancelled',progress='已取消',finished_at=? WHERE id=? AND status='queued'", (db.now(), task_id))
-        connection.execute("UPDATE topic_retry_quotas SET status='finished' WHERE task_id=? AND status='active' "
-                           "AND EXISTS(SELECT 1 FROM tasks WHERE id=? AND status='cancelled')", (task_id, task_id))
-        if task["status"] == "queued" and task["session_id"]:
-            connection.execute("UPDATE research_sessions SET status='cancelled',updated_at=? WHERE id=?", (db.now(), task["session_id"]))
-    if task["status"] == "queued" and task["session_id"]:
-        from .research import finish_gap
-        finish_gap(task, False)
-    return redirect(f"/tasks/{task_id}", "已提交取消请求")
-
-
-@app.get("/setting", include_in_schema=False)
-def setting_alias(request: Request):
-    return RedirectResponse(request.url.replace(path="/settings"), status_code=308)
+def cancel_task(task_id: RecordId, form=submitted):
+    required("SELECT id FROM tasks WHERE id=?", (task_id,))
+    return redirect(f"/tasks/{task_id}", task_state.request_cancel(task_id))
 
 
 def _saved_cli_profiles(config):
     cli_profiles = {}
     for item in config["profiles"]:
         if item.get("transport") == "cli":
-            # 若存在多个同 provider 的历史 CLI 配置，优先展示当前激活项或最后一项。
+            # 同一服务商有多个历史配置时优先使用激活项，否则保留首项。
             if item["provider"] not in cli_profiles or item["id"] == config["active_profile"]:
                 cli_profiles[item["provider"]] = item
     return cli_profiles
@@ -484,7 +570,7 @@ def settings_page(request: Request):
     cli_profiles = _saved_cli_profiles(config)
     active_cli = active_cli_profile(config)
     cli_paths = {provider: item.get("cli_path", "") for provider, item in cli_profiles.items()}
-    catalogs = discover_all_cli_catalogs(cli_paths=cli_paths)
+    catalogs = cached_cli_catalogs(cli_paths)
     workbench_data = {
         "catalogs": catalogs,
         "profiles": cli_profiles,
@@ -501,7 +587,7 @@ def settings_page(request: Request):
 
 
 @app.post("/settings/cli")
-def cli_profile_save(form=Depends(form_data)):
+def cli_profile_save(form=submitted):
     try:
         provider = text(form, "provider", 30)
         if not is_cli_provider(provider):
@@ -547,7 +633,7 @@ def cli_profile_save(form=Depends(form_data)):
 
 
 @app.post("/settings/profiles")
-def profile_save(form=Depends(form_data)):
+def profile_save(form=submitted):
     try:
         profile_id = str(form.get("id") or secrets.token_hex(8))
         provider = text(form, "provider", 30)
@@ -595,7 +681,7 @@ def profile_save(form=Depends(form_data)):
 
 
 @app.post("/settings/active")
-def active_profile(form=Depends(form_data)):
+def active_profile(form=submitted):
     try:
         profile = get_profile(str(form.get("profile_id")))
         with config_lock():
@@ -608,7 +694,7 @@ def active_profile(form=Depends(form_data)):
 
 
 @app.post("/settings/test")
-def test_profile(form=Depends(form_data)):
+def test_profile(form=submitted):
     try:
         mode = str(form.get("mode"))
         if mode not in ("test_chat", "test_search", "test_tools"):
@@ -619,8 +705,7 @@ def test_profile(form=Depends(form_data)):
         return redirect("/settings", error=str(error))
 
 
-@app.post("/settings/cost")
-def save_cost_profile(form=Depends(form_data)):
+def save_cost_profile(form):
     try:
         with config_lock():
             config = settings()
@@ -633,8 +718,7 @@ def save_cost_profile(form=Depends(form_data)):
         return redirect("/settings", error="请选择有效的运行档位与简报选项")
 
 
-@app.post("/settings/limits")
-def limits_save(form=Depends(form_data)):
+def limits_save(form):
     try:
         with config_lock():
             config = settings()
@@ -651,8 +735,7 @@ def limits_save(form=Depends(form_data)):
         return redirect("/settings", error="额度格式无效，请检查请求次数与全局费用红线")
 
 
-@app.post("/settings/routes")
-def save_routes(form=Depends(form_data)):
+def save_routes(form):
     try:
         with config_lock():
             config = settings()
@@ -674,7 +757,7 @@ def save_routes(form=Depends(form_data)):
 
 
 @app.post("/settings")
-def settings_save(form=Depends(form_data)):
+def settings_save(form=submitted):
     handlers = {"cost": save_cost_profile, "limits": limits_save, "routes": save_routes}
     handler = handlers.get(form.get("section"))
     if handler is None:
@@ -682,23 +765,28 @@ def settings_save(form=Depends(form_data)):
     return handler(form)
 
 
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon():
+    return RedirectResponse("/static/favicon.svg")
+
+
 @app.get("/health")
 def health():
+    runtime = readiness()
     return {
         "status": "ok", "version": __version__, "build_id": BUILD_ID, "started_at": STARTED_AT,
-        "schema_version": db.one("PRAGMA user_version")["user_version"],
-        "worker": "running" if worker_alive() else "stopped",
+        "schema_version": runtime["schema_version"], "worker": runtime["worker"],
     }
 
 
-from .station_web import register
+@app.get("/ready")
+def ready():
+    state = readiness()
+    return JSONResponse(state, status_code=200 if state["status"] == "ready" else 503)
 
-register(app, page, form_data, redirect, required, text)
 
-from .research_web import register as register_research
-
-register_research(app, page, form_data, redirect, required, text)
-
-from .ingest.web import register as register_ingest
-
-register_ingest(app, page, form_data, redirect, required, text)
+register(app, page, submitted, redirect, required, text)
+archive.register(app, submitted, redirect, required, text)
+register_research(app, page, submitted, redirect, required, text)
+register_ingest(app, page, submitted, redirect, required, text)
+register_industry(app, page, submitted, redirect, text)

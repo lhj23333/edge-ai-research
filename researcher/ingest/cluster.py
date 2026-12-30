@@ -1,10 +1,11 @@
 import asyncio
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
-from .. import continuity, db, knowledge, station
+from .. import atlas, continuity, db, knowledge, station
 from ..config import COST_PROFILES, DATA, settings
 from ..industry import selection
 from ..providers import yield_to_manual
@@ -50,6 +51,8 @@ def metrics_for(rows, now, policy):
     cutoff = now - timedelta(hours=policy.freshness_hours)
     latest = {}
     for row in rows:
+        if "gate_reason" in row.keys() and row["gate_reason"]=="inferred_date":
+            continue
         published = parse_date(row["published_at"])
         if published and cutoff <= published <= now:
             key = row["publisher_key"]
@@ -61,7 +64,7 @@ def metrics_for(rows, now, policy):
 def refresh_heat(now, policy):
     cutoff = stamp(now - timedelta(hours=policy.freshness_hours))
     groups = {}
-    for row in db.query("SELECT i.event_id,i.publisher_key,i.published_at FROM feed_items i WHERE i.state='clustered' AND i.published_at>=?", (cutoff,)):
+    for row in db.query("SELECT i.event_id,i.publisher_key,i.published_at,i.gate_reason FROM feed_items i WHERE i.state='clustered' AND i.published_at>=?", (cutoff,)):
         groups.setdefault(row["event_id"], []).append(row)
     expired = db.query("SELECT id FROM events WHERE heat_score>0 AND NOT EXISTS (SELECT 1 FROM feed_items WHERE state='clustered' AND event_id=events.id AND published_at>=?)", (cutoff,))
     updates = [(*metrics_for(rows, now, policy), identifier) for identifier, rows in groups.items()] + [(0, 0, row["id"]) for row in expired]
@@ -76,11 +79,15 @@ def show_heat(events, now, policy):
     event_ids = {event["id"] for event in events}
     groups = {identifier: [] for identifier in event_ids}
     cutoff = stamp(now - timedelta(hours=policy.freshness_hours))
-    for row in db.query("SELECT event_id,publisher_key,published_at FROM feed_items WHERE state='clustered' AND published_at>=? AND event_id IN ("
+    for row in db.query("SELECT event_id,publisher_key,published_at,gate_reason FROM feed_items WHERE state='clustered' "
+                        "AND (published_at>=? OR gate_reason='inferred_date') AND event_id IN ("
                         + ",".join("?" for _ in event_ids) + ")", (cutoff, *event_ids)):
         groups[row["event_id"]].append(row)
     for event in events:
-        event["independent_source_count"], event["heat_score"] = metrics_for(groups[event["id"]], now, policy)
+        rows = groups[event["id"]]
+        event["freshness_hours"] = policy.freshness_hours
+        event["inferred_date"] = any(row["gate_reason"] == "inferred_date" and row["published_at"] == event.get("published_at") for row in rows)
+        event["independent_source_count"], event["heat_score"] = metrics_for(rows, now, policy)
 
 
 def effective_score(item):
@@ -97,7 +104,8 @@ def update_event(connection, event_id, now, policy, *, manual_assignment=False):
     if not items:
         connection.execute("UPDATE events SET representative_document_id=NULL,state=CASE "
                            "WHEN identity_key LIKE 'feed:%' AND canonical_event_id IS NULL "
-                           "AND NOT EXISTS(SELECT 1 FROM event_claims WHERE event_id=?) THEN 'archived' ELSE state END WHERE id=?",
+                           "AND NOT EXISTS(SELECT 1 FROM event_claims ec JOIN claims c ON ec.claim_id=c.id "
+                           "WHERE ec.event_id=? AND c.verification!='机器核验') THEN 'archived' ELSE state END WHERE id=?",
                            (event_id, event_id))
         return
     reactivated = event["state"] == "archived" and event["canonical_event_id"] is None
@@ -106,7 +114,7 @@ def update_event(connection, event_id, now, policy, *, manual_assignment=False):
         connection.execute("UPDATE events SET background=?,state=? WHERE id=?",
                            (0 if has_briefing_item else event["background"], "active" if reactivated else event["state"], event_id))
     locked = event["cluster_locked"] and not manual_assignment
-    if locked and event["representative_document_id"] is not None:
+    if locked and any(row["document_id"] == event["representative_document_id"] for row in items):
         return
     owners = {row[0] for row in connection.execute("SELECT entity_id FROM event_entities WHERE event_id=?", (event_id,))}
 
@@ -122,7 +130,7 @@ def update_event(connection, event_id, now, policy, *, manual_assignment=False):
     dated = [row["published_at"] for row in items if row["published_at"]]
     if event["published_at"]:
         dated.append(event["published_at"])
-    first = min(dated) if dated else None
+    first = min(dated, default=None)
     connection.execute("UPDATE events SET representative_document_id=?,title=?,what_happened=?,why_important=?,event_type=?,product_version=?,published_at=? WHERE id=?",
                        (top["document_id"], summary["title"], summary["summary"], summary["importance_reason"], summary["event_type"], summary["version"], first, event_id))
     station.sync_event_tags(connection, event_id, summary["event_type"], summary.get("tags"))
@@ -135,13 +143,16 @@ def sync_event_links(connection, event_id, items, now):
     for item in items:
         data = station.decode(item["output_json"])
         for entity in data["entities"]:
-            names.setdefault((entity["kind"], station.normalized(entity["name"])), entity["name"])
+            if entity["kind"] not in atlas.KINDS:
+                continue
+            key = (entity["kind"], station.entity_key(entity["name"]), entity.get("brand", ""), entity.get("variant", ""))
+            names.setdefault(key, entity["name"])
         if item["tier"] == "T1" and item["owner_entity_id"]:
             entity_ids.add(item["owner_entity_id"])
         for topic_id in data["topic_ids"]:
             topics.setdefault(topic_id, data["importance_reason"])
-    for (kind, _), name in names.items():
-        entity_ids.add(station.entity(kind, name, connection=connection))
+    for (kind, _, brand, variant), name in names.items():
+        entity_ids.add(station.entity(kind, name, brand=brand, variant=variant, connection=connection))
     entity_links = {row[0]: row[1] for row in connection.execute("SELECT entity_id,feed_only FROM event_entities WHERE event_id=?", (event_id,))}
     connection.executemany("DELETE FROM event_entities WHERE event_id=? AND entity_id=?",
                            ((event_id, identifier) for identifier, feed_only in entity_links.items() if feed_only and identifier not in entity_ids))
@@ -168,9 +179,9 @@ def assignment_reason(connection, item_id):
     return row[0] if row else "使用人工指定的事件归属"
 
 
-def commit(item, summary, decision, candidates, reviewed, now, policy):
+def commit(item, summary, decision, candidates, reviewed, now, policy, *, transaction=None):
     timestamp = stamp(now)
-    with db.transaction() as connection:
+    with (nullcontext(transaction) if transaction is not None else db.transaction()) as connection:
         current = connection.execute("SELECT * FROM feed_items WHERE id=?", (item["id"],)).fetchone()
         if current["state"] != "selected" or current["event_id"] is not None:
             return current["event_id"]
@@ -206,7 +217,7 @@ def commit(item, summary, decision, candidates, reviewed, now, policy):
             connection.execute("INSERT INTO event_aliases(identity_key,event_id) VALUES(?,?)", (key, event_id))
             station.sync_event_tags(connection, event_id, summary.event_type, summary.tags)
         data = summary.model_dump()
-        visible_at = db.now(timespec="microseconds")
+        visible_at = now.astimezone(timezone.utc).isoformat(timespec="microseconds")
         connection.execute("UPDATE feed_items SET event_id=?,state='clustered',output_json=?,error='',next_attempt_at=NULL,updated_at=?,event_visible_at=? WHERE id=?",
                            (event_id, station.encode(data), timestamp, visible_at, item["id"]))
         connection.execute("INSERT INTO event_cluster_decisions(item_id,candidates_json,similarity,relation,reviewed,reason,final_event_id,created_at,manual) VALUES(?,?,?,?,?,?,?,?,?)",
@@ -214,17 +225,20 @@ def commit(item, summary, decision, candidates, reviewed, now, policy):
         if manual:
             connection.execute("UPDATE events SET cluster_locked=1 WHERE id=?", (event_id,))
         update_event(connection, event_id, now, policy, manual_assignment=manual and decision.relation == "same_event")
+        if decision.relation != "same_event":
+            from .discoveries import record
+            record(connection, ["event",event_id,summary.version,summary.summary] if decision.relation=="follow_up" else ["event",event_id],
+                   summary.event_type, summary.title, summary.summary, effective_score(current),
+                   event=event_id, version=current["version_id"], published=current["published_at"],
+                   discovered=current["discovered_at"], available=visible_at)
         return event_id
 
 
-async def assign(item, summary, call, policy):
+async def decide(item, summary, call, policy):
     now = datetime.now(timezone.utc)
     if item["manual_target_event_id"]:
         decision = Decision(relation="same_event", confidence="high", event_id=item["manual_target_event_id"], reason="使用人工指定的事件归属")
-        event_id = commit(item, summary, decision, [], False, now, policy)
-        if event_id:
-            await asyncio.to_thread(knowledge.sync_event_vectors, now - timedelta(days=policy.cluster_days))
-        return event_id
+        return decision, [], False
     if item["cluster_candidates_json"] is None:
         candidates = await asyncio.to_thread(candidates_for, summary, now, policy)
         db.execute("UPDATE feed_items SET cluster_candidates_json=? WHERE id=?", (station.encode(candidates), item["id"]))
@@ -239,6 +253,12 @@ async def assign(item, summary, call, policy):
     else:
         decision = Decision(relation="new_event", confidence="high", event_id=None, reason="近期没有达到相似度阈值的事件")
     yield_to_manual()
+    return decision, candidates, reviewed
+
+
+async def assign(item, summary, call, policy):
+    decision, candidates, reviewed = await decide(item, summary, call, policy)
+    now = datetime.now(timezone.utc)
     event_id = commit(item, summary, decision, candidates, reviewed, now, policy)
     if event_id:
         await asyncio.to_thread(knowledge.sync_event_vectors, now - timedelta(days=policy.cluster_days))

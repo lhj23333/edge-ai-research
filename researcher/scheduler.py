@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from . import db, research
+from . import db, research, task_state
 from .config import COST_PROFILES, Limits, settings
 from .providers import cost_windows, topic_calls, usage_counts, usage_day_bounds
 
@@ -24,11 +24,8 @@ def next_topic_run(frequency, clock, weekday, zone, after=None):
 def pause_topic_schedule(connection, topic_id):
     connection.execute("UPDATE topic_research_schedules SET next_run=NULL WHERE topic_id=?", (topic_id,))
     queued = connection.execute("SELECT id,session_id FROM tasks WHERE topic_id=? AND schedule_key LIKE 'topic-revision:%' AND status='queued'", (topic_id,)).fetchall()
-    timestamp = db.now()
     for task in queued:
-        connection.execute("UPDATE tasks SET status='cancelled',finished_at=?,progress='计划已停用' WHERE id=?", (timestamp, task["id"]))
-        connection.execute("UPDATE research_sessions SET status='cancelled',updated_at=? WHERE id=?", (timestamp, task["session_id"]))
-        connection.execute("UPDATE topic_retry_quotas SET status='finished' WHERE task_id=? AND status='active'", (task["id"],))
+        task_state.cancel(connection, task["id"])
 
 
 def release_expired(checked):
@@ -43,18 +40,16 @@ def release_expired(checked):
         expired = connection.execute("UPDATE topic_retry_quotas SET status='expired' WHERE status='active' AND auto_released_at<=? "
                                      "RETURNING task_id", (checked,)).fetchall()
         for row in expired:
-            task = connection.execute("UPDATE tasks SET status='interrupted',finished_at=?,progress='定时研究等待超时' "
-                                      "WHERE id=? AND status='queued' RETURNING session_id", (checked, row["task_id"])).fetchone()
-            if task:
-                connection.execute("UPDATE research_sessions SET status='interrupted',updated_at=? WHERE id=?",
-                                   (checked, task["session_id"]))
+            if connection.execute("SELECT 1 FROM tasks WHERE id=? AND status='queued'", (row["task_id"],)).fetchone():
+                task_state.stop_task(connection, row["task_id"], "interrupted", "定时研究等待超时")
 
 
 def tick():
-    from .ingest import briefing, health, jobs
+    from .ingest import briefing, discovery, health, jobs
     checked = db.now()
     release_expired(checked)
     station = db.one("SELECT * FROM station_settings WHERE id=1")
+    discovery.schedule(station["auto_enabled"])
     if not station["auto_enabled"]:
         return
     if not db.one("SELECT id FROM tasks WHERE kind='feed' AND status IN ('queued','running') LIMIT 1") and jobs.has_work(checked):
@@ -69,6 +64,11 @@ def tick():
     except ValueError as error:
         record_error(error)
     schedule_event_research()
+    from .atlas_jobs import schedule
+    try:
+        schedule(station["auto_enabled"])
+    except ValueError as error:
+        record_error(error)
 
 
 def record_error(error):
@@ -181,7 +181,7 @@ def schedule_event_research():
         with db.transaction() as connection:
             if not connection.execute("SELECT id FROM station_settings WHERE id=1 AND auto_enabled=1 AND watchlist_confirmed=1 AND sources_confirmed=1").fetchone():
                 return
-            if connection.execute("SELECT id FROM tasks WHERE status IN ('queued','running') LIMIT 1").fetchone():
+            if connection.execute("SELECT id FROM tasks WHERE status='running' OR (status='queued' AND kind!='source_discovery') LIMIT 1").fetchone():
                 return
             if any(spent >= limit for _, limit, spent in cost_windows(connection, limits, day)):
                 return

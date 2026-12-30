@@ -5,11 +5,26 @@ from typing import Literal
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .. import continuity, db, knowledge, station
-from ..config import COST_PROFILES, STEP_LABELS, EffectiveRoute, get_profile, model_routes, resolve_route, routes_fingerprint, settings
+from .. import continuity, db, knowledge, station, task_state
+from ..config import (
+    COST_PROFILES,
+    STEP_LABELS,
+    EffectiveRoute,
+    get_profile,
+    model_routes,
+    resolve_route,
+    routes_fingerprint,
+    settings,
+)
 from ..industry import INDUSTRY, Tier, selection
 from ..providers import BudgetExceeded, Gateway, ResearchError, structured_json
-from .funnel import ITEM_ERRORS, Prefilter, assessment_payload, dual_score, model_request
+from .funnel import (
+    ITEM_ERRORS,
+    Prefilter,
+    assessment_payload,
+    model_request,
+    Score,
+)
 from .gate import body_gate
 from .jobs import task_checkpoint
 
@@ -162,20 +177,25 @@ async def perform(task):
     specifications = job["runs"]
     routes = {name: run_routes(spec) for name, spec in specifications.items()}
     blocked = {}
+    known = {name:[] for name in routes}
     async with httpx.AsyncClient(timeout=httpx.Timeout(30, connect=8), trust_env=False) as client:
         for index, sample in enumerate(job["samples"]):
             content = None
             fetch_error = None
             for name, slots in routes.items():
                 step = f"{name} 样本 {index + 1}"
-                if (name in blocked and sample.get("published_at") is not None) or db.one(
-                    "SELECT id FROM task_steps WHERE task_id=? AND stage=?", (task_id, step),
-                ):
+                if name in blocked and sample.get("published_at") is not None:
+                    continue
+                prior = db.one("SELECT outputs_json FROM task_steps WHERE task_id=? AND stage=?", (task_id,step))
+                if prior:
+                    saved = station.decode(prior["outputs_json"])
+                    if saved.get("selected") and saved.get("addition"):
+                        known[name].append({"title":sample["title"],"detail":saved["addition"]})
                     continue
                 task_checkpoint(task_id, f"正在评测{VARIANTS[name]} · {index + 1}/{len(job['samples'])}")
                 versions = {}
 
-                async def call(stage, data, model):
+                async def call(stage, data, model, *, versions=versions, slots=slots, name=name, index=index):
                     slot, version, messages = model_request(stage, data, model)
                     versions[stage] = version
                     async with semaphore:
@@ -188,7 +208,7 @@ async def perform(task):
 
                 try:
                     reason = "missing_date" if sample.get("published_at") is None else ""
-                    keep, score = False, None
+                    keep, score, addition = False, None, ""
                     threshold = policy.threshold(sample["tier"], sample["category"])
                     if not reason:
                         prefilter = await call("prefilter", {key: sample[key] for key in ("title", "summary")}, Prefilter)
@@ -205,9 +225,18 @@ async def perform(task):
                             raise fetch_error
                         reason = body_gate(content)
                         if not reason:
-                            score = await dual_score(call, assessment_payload({**sample, "canonical_url": sample["url"]}, content))
+                            payload = assessment_payload({**sample,"canonical_url":sample["url"]},content)
+                            result = await call("score",dict(payload,known=known[name][-24:],discovered_at=sample["published_at"]),Score)
+                            score = result.score
+                            # 标注样本以资料发布当天为基准，独立评估内容选择能力。
+                            published = date.fromisoformat(sample["published_at"])
+                            reason = result.rejection(content, published, published, policy)
+                            if not reason:
+                                addition = result.addition
+                                known[name].append({"title":sample["title"],"detail":result.addition})
                     result = {**sample, "variant": name, "prefilter": keep, "score": score, "threshold": threshold,
-                              "selected": score is not None and score >= threshold, "versions": versions, "gate_reason": reason}
+                              "selected": not reason and score is not None and score >= threshold, "versions": versions, "gate_reason": reason,
+                              "addition":addition}
                     station.record_step(task_id, step, "success", outputs=result)
                 except BudgetExceeded as error:
                     blocked[name] = str(error)
@@ -227,6 +256,7 @@ async def perform(task):
         report.update(next(iter(comparison.values())))
     status = "failed" if blocked else "success"
     progress = "评测部分完成" if blocked else "已生成评测结果"
-    db.execute("UPDATE tasks SET status=?,progress=?,error=?,result_text=?,result_json=?,finished_at=? WHERE id=? AND cancel_requested=0",
-               (status, progress, " ".join(dict.fromkeys(blocked.values())), f"完成 {len(rows)}/{len(job['samples']) * len(routes)} 次样本判断。",
-                station.encode(report), db.now(), task_id))
+    with db.transaction() as connection:
+        task_state.complete(connection, task_id, progress, status=status, result=report,
+                            body=f"完成 {len(rows)}/{len(job['samples']) * len(routes)} 次样本判断。",
+                            error=" ".join(dict.fromkeys(blocked.values())))
