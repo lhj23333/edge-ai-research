@@ -32,7 +32,7 @@ def test_research_budget_and_settings_persist(client, csrf):
     assert response.status_code == 200
     assert settings()["research"]["question_requests"] == 18
     assert settings()["research"]["device"] == "cpu"
-    client.post("/settings/limits", data={"csrf": csrf, "daily_requests": 60, "task_requests": 8, "output_tokens": 4096})
+    client.post("/settings", data={"section":"limits", "csrf": csrf, "daily_requests": 60, "task_requests": 8, "output_tokens": 4096})
     assert settings()["research"]["question_requests"] == 18
     client.post("/settings/research", data={"csrf": csrf, "question_requests": 0})
     assert settings()["research"]["question_requests"] == 18

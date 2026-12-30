@@ -11,8 +11,23 @@ from lxml import html
 from pydantic import HttpUrl
 
 from researcher import db
-from researcher.config import COST_PROFILES, MODEL_STEPS, Limits, Profile, resolve_route, save_profile, settings, write_json
-from researcher.providers import BudgetExceeded, Gateway, ResearchError, UnknownOutcome, cost_windows
+from researcher.config import (
+    COST_PROFILES,
+    MODEL_STEPS,
+    Limits,
+    Profile,
+    resolve_route,
+    save_profile,
+    settings,
+    write_json,
+)
+from researcher.providers import (
+    BudgetExceeded,
+    Gateway,
+    ResearchError,
+    UnknownOutcome,
+    cost_windows,
+)
 from researcher.service import enqueue_test, usage_summary
 
 
@@ -33,7 +48,7 @@ def test_presets_select_verified_models(client, csrf, name, pages, tiers, polish
     )
     for profile in profiles:
         save_profile(profile, secrets.token_urlsafe())
-    response = client.post("/settings/cost", data={"csrf": csrf, "cost_profile": name}, follow_redirects=False)
+    response = client.post("/settings", data={"section":"cost", "csrf": csrf, "cost_profile": name}, follow_redirects=False)
     assert response.status_code == 303 and settings()["cost_profile"] == name
     policy = COST_PROFILES[name]
     assert (policy.web_pages, policy.polish_briefing) == (pages, polish)
@@ -243,7 +258,7 @@ def test_timezone_change_counts_existing_requests(client, csrf):
     db.execute("UPDATE tasks SET status='running' WHERE id=?", (task_id,))
     Gateway(profile, task_id).reserve("chat", 0.01)
 
-    response = client.post("/settings/limits", data={"csrf": csrf, "timezone": "Pacific/Kiritimati"})
+    response = client.post("/settings", data={"section":"limits", "csrf": csrf, "timezone": "Pacific/Kiritimati"})
     assert response.context["usage"]["requests"] == 1
     assert response.context["usage"]["ledger_cost"] == pytest.approx(0.01)
     assert client.get("/").context["usage_days"][-1]["n"] == 1

@@ -168,9 +168,9 @@ def test_artifact_version_search_edit_and_export(client, csrf, topic):
 
 
 def test_limits_persist_and_reject_invalid_values(client, csrf):
-    client.post("/settings/limits", data={"csrf": csrf, "daily_requests": 20, "task_requests": 5, "output_tokens": 2048})
+    client.post("/settings", data={"section":"limits", "csrf": csrf, "daily_requests": 20, "task_requests": 5, "output_tokens": 2048})
     assert settings()["limits"]["daily_requests"] == 20
-    client.post("/settings/limits", data={"csrf": csrf, "daily_requests": -1, "task_requests": 0, "output_tokens": 0})
+    client.post("/settings", data={"section":"limits", "csrf": csrf, "daily_requests": -1, "task_requests": 0, "output_tokens": 0})
     assert settings()["limits"]["daily_requests"] == 20
     assert (DATA / "config.json").stat().st_mode & 0o777 == 0o600
     assert DATA.stat().st_mode & 0o777 == 0o700
@@ -178,10 +178,10 @@ def test_limits_persist_and_reject_invalid_values(client, csrf):
 
 @pytest.mark.parametrize("invalid", ["Asia/Invalid_Audit_Zone", "", "   "])
 def test_limits_reject_invalid_timezone_without_saving_any_changes(client, csrf, invalid):
-    valid = client.post("/settings/limits", data={"csrf": csrf, "timezone": "UTC", "daily_requests": "47"}, follow_redirects=False)
+    valid = client.post("/settings", data={"section":"limits", "csrf": csrf, "timezone": "UTC", "daily_requests": "47"}, follow_redirects=False)
     assert valid.status_code == 303 and "notice=" in valid.headers["location"]
     before = (DATA / "config.json").read_bytes()
-    response = client.post("/settings/limits", data={"csrf": csrf, "timezone": invalid, "daily_requests": "48"}, follow_redirects=False)
+    response = client.post("/settings", data={"section":"limits", "csrf": csrf, "timezone": invalid, "daily_requests": "48"}, follow_redirects=False)
     assert response.status_code == 303
     location = urlsplit(response.headers["location"])
     assert location.path == "/settings"

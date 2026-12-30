@@ -15,6 +15,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const state = JSON.parse(cliDataTag.textContent);
     const searchInput = cliRoot.querySelector("[data-cli-search]");
     const refreshBtn = cliRoot.querySelector("[data-cli-refresh]");
+    const scanStatus = cliRoot.querySelector("[data-cli-status]");
     const rail = cliRoot.querySelector("[data-cli-rail]");
     const modelsBox = cliRoot.querySelector("[data-cli-models]");
     const effortsBox = cliRoot.querySelector("[data-cli-efforts]");
@@ -69,7 +70,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
     const currentModelEntry = (catalog) => {
       const models = (catalog && catalog.models) || [];
-      return models.find((m) => m.id === selectedModel) || models[0] || {id: "", label: "CLI 默认模型", efforts: ["default"]};
+      return models.find((m) => m.id === selectedModel) ||
+        {id: selectedModel, label: selectedModel ? "已保存的模型" : "CLI 默认模型", efforts: [selectedEffort]};
     };
 
     const renderRail = () => {
@@ -81,7 +83,7 @@ document.addEventListener("DOMContentLoaded", () => {
         const dot = btn.querySelector(".cli-rail-dot");
         if (dot) dot.classList.toggle("is-online", Boolean(cat.available));
         const small = btn.querySelector("small");
-        if (small) small.textContent = cat.version || (cat.available ? cat.command : "未安装");
+        if (small) small.textContent = cat.pending ? "待检测" : cat.version || (cat.available ? cat.command : "未检测到");
       });
     };
 
@@ -137,7 +139,8 @@ document.addEventListener("DOMContentLoaded", () => {
       if (!items.length) {
         const empty = document.createElement("div");
         empty.className = "cli-empty";
-        empty.textContent = term ? "未找到匹配的 CLI 模型" : "未读取到可选模型（请确认本机已安装并登录该 CLI）";
+        empty.textContent = state.catalogs[selectedProvider].pending ? "等待本机模型目录" :
+          term ? "未找到匹配的 CLI 模型" : "未读取到可选模型，请确认本机已安装并登录该 CLI";
         modelsBox.append(empty);
         return;
       }
@@ -217,7 +220,8 @@ document.addEventListener("DOMContentLoaded", () => {
       } else {
         const hint = document.createElement("span");
         hint.className = "muted";
-        hint.textContent = catalog && catalog.available ? "尚未保存，点击下方按钮即可保存并启用" : "未检测到该 CLI 可执行文件";
+        hint.textContent = catalog.pending ? "尚未检测" :
+          catalog.available ? "尚未保存，点击下方按钮即可保存并启用" : "未检测到该 CLI 可执行文件";
         verifyBox.append(hint);
       }
 
@@ -228,7 +232,8 @@ document.addEventListener("DOMContentLoaded", () => {
       const isCurrentActive = Boolean(saved && saved.id === state.active_profile_id);
       const savedMatch = saved ? findMatchingModel(catalog, saved.model || "", saved.reasoning_effort || "default") : null;
       const dirty = !saved || savedMatch.modelId !== selectedModel || savedMatch.effort !== selectedEffort || (saved.cli_path || "") !== (inputPath.value || "").trim();
-      submitBtn.textContent = isCurrentActive && !dirty ? "已启用当前配置（重新保存）" : "保存并启用该 CLI（统一 6 槽位）";
+      submitBtn.textContent = isCurrentActive && !dirty ? "已启用当前配置（重新保存）" : "保存并启用该 CLI（全部模型步骤）";
+      submitBtn.disabled = Boolean(catalog.pending);
 
       if (testPids.length) {
         for (const hidden of testPids) hidden.value = saved ? saved.id : "";
@@ -257,25 +262,37 @@ document.addEventListener("DOMContentLoaded", () => {
     searchInput.addEventListener("input", renderModels);
     inputPath.addEventListener("input", () => renderFooter(state.catalogs[selectedProvider] || {}));
 
-    if (refreshBtn) {
-      refreshBtn.addEventListener("click", async () => {
-        refreshBtn.classList.add("is-loading");
-        try {
-          const resp = await fetch("/api/cli/catalog?refresh=1");
-          if (resp.ok) {
-            const payload = await resp.json();
-            state.catalogs = payload.catalogs || state.catalogs;
-            state.effort_labels = payload.effort_labels || state.effort_labels;
-            render();
-          }
-        } finally {
-          refreshBtn.classList.remove("is-loading");
-        }
-      });
-    }
+    const refreshCatalogs = async (force) => {
+      if (refreshBtn.disabled) return;
+      refreshBtn.disabled = true;
+      refreshBtn.classList.add("is-loading");
+      scanStatus.hidden = false;
+      scanStatus.textContent = "正在检测本机 CLI 和可用模型，其他设置可继续使用。";
+      try {
+        const resp = await fetch(force ? "/api/cli/catalog?refresh=1" : "/api/cli/catalog");
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        const payload = await resp.json();
+        state.catalogs = payload.catalogs;
+        state.effort_labels = payload.effort_labels;
+        const catalog = state.catalogs[selectedProvider];
+        const match = findMatchingModel(catalog, selectedModel, selectedEffort);
+        selectedModel = match.modelId;
+        selectedEffort = match.effort;
+        inputPath.placeholder = catalog.path ? "自动探测路径 " + catalog.path : "留空自动探测本机路径";
+        render();
+        scanStatus.hidden = true;
+      } catch (error) {
+        scanStatus.textContent = "无法读取模型目录，请点击刷新重试（" + error.message + "）。";
+      } finally {
+        refreshBtn.disabled = false;
+        refreshBtn.classList.remove("is-loading");
+      }
+    };
 
+    refreshBtn.addEventListener("click", () => refreshCatalogs(true));
     loadSavedSelection(selectedProvider);
     render();
+    refreshCatalogs(false);
   }
   document.querySelectorAll("form[method='post']:not([data-download])").forEach((form) => {
     form.addEventListener("submit", (event) => {

@@ -540,8 +540,9 @@ def cancel_task(task_id: RecordId, form=submitted):
 
 @app.get("/api/cli/catalog")
 def cli_catalog_api(refresh: int = 0):
+    paths = {p["provider"]:p.get("cli_path","") for p in settings()["profiles"] if p["transport"]=="cli"}
     return {
-        "catalogs": discover_all_cli_catalogs(force_refresh=bool(refresh)),
+        "catalogs": discover_all_cli_catalogs(cli_paths=paths,force_refresh=bool(refresh)),
         "effort_labels": EFFORT_LABELS,
     }
 
@@ -552,12 +553,12 @@ def settings_page(request: Request):
     api_profiles = [item for item in config["profiles"] if item.get("transport", "api") != "cli"]
     cli_profiles = {}
     for item in config["profiles"]:
-        if item.get("transport") == "cli":
-            # 若存在多个同 provider 的历史 CLI 配置，优先展示当前激活项或最后一项。
-            if item["provider"] not in cli_profiles or item["id"] == config["active_profile"]:
-                cli_profiles[item["provider"]] = item
+        if item.get("transport") == "cli" and (
+            item["provider"] not in cli_profiles or item["id"] == config["active_profile"]
+        ):
+            cli_profiles[item["provider"]] = item
     active_cli = active_cli_profile(config)
-    catalogs = discover_all_cli_catalogs()
+    catalogs = cached_cli_catalogs({k:p.get("cli_path","") for k,p in cli_profiles.items()})
     workbench_payload = json.dumps({
         "catalogs": catalogs,
         "profiles": cli_profiles,
@@ -574,7 +575,7 @@ def settings_page(request: Request):
 
 
 @app.post("/settings/cli")
-def cli_profile_save(form=Depends(form_data)):
+def cli_profile_save(form=submitted):
     try:
         provider = text(form, "provider", 30)
         if not is_cli_provider(provider):
@@ -620,7 +621,7 @@ def cli_profile_save(form=Depends(form_data)):
 
 
 @app.post("/settings/profiles")
-def profile_save(form=Depends(form_data)):
+def profile_save(form=submitted):
     try:
         profile_id = str(form.get("id") or secrets.token_hex(8))
         provider = text(form, "provider", 30)
@@ -668,7 +669,7 @@ def profile_save(form=Depends(form_data)):
 
 
 @app.post("/settings/active")
-def active_profile(form=Depends(form_data)):
+def active_profile(form=submitted):
     try:
         profile = get_profile(str(form.get("profile_id")))
         with config_lock():
@@ -681,7 +682,7 @@ def active_profile(form=Depends(form_data)):
 
 
 @app.post("/settings/test")
-def test_profile(form=Depends(form_data)):
+def test_profile(form=submitted):
     try:
         mode = str(form.get("mode"))
         if mode not in ("test_chat", "test_search", "test_tools"):
@@ -692,8 +693,7 @@ def test_profile(form=Depends(form_data)):
         return redirect("/settings", error=str(error))
 
 
-@app.post("/settings/cost")
-def save_cost_profile(form=Depends(form_data)):
+def save_cost_profile(form):
     try:
         with config_lock():
             config = settings()
@@ -706,8 +706,7 @@ def save_cost_profile(form=Depends(form_data)):
         return redirect("/settings", error="请选择有效的运行档位与简报选项")
 
 
-@app.post("/settings/limits")
-def limits_save(form=Depends(form_data)):
+def limits_save(form):
     try:
         with config_lock():
             config = settings()
@@ -724,8 +723,7 @@ def limits_save(form=Depends(form_data)):
         return redirect("/settings", error="额度格式无效，请检查请求次数与全局费用红线")
 
 
-@app.post("/settings/routes")
-def save_routes(form=Depends(form_data)):
+def save_routes(form):
     try:
         with config_lock():
             config = settings()
@@ -747,7 +745,7 @@ def save_routes(form=Depends(form_data)):
 
 
 @app.post("/settings")
-def settings_save(form=Depends(form_data)):
+def settings_save(form=submitted):
     handlers = {"cost": save_cost_profile, "limits": limits_save, "routes": save_routes}
     handler = handlers.get(form.get("section"))
     if handler is None:

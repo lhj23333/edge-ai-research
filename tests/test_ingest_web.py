@@ -173,7 +173,7 @@ def test_routes_and_event_research_bind_local_evidence(client, csrf):
     event, _ = station.add_event({"identity_key": "hailo|hailo-10h|edge-generative-ai", "event_type": "产品发布", "title": source.title, "what_happened": source.content, "why_important": "边缘生成式推理能力。"}, [claim], [], [])
     assert knowledge.event_documents(event)[0]["version_id"] == version
     assert "多源时间线" in client.get(f"/events/{event}?timeline=desc").text
-    response = client.post("/settings/routes", data={"csrf": csrf, "prefilter_profile_id": profile.id, "prefilter_output_tokens": 384})
+    response = client.post("/settings", data={"section":"routes", "csrf": csrf, "prefilter_profile_id": profile.id, "prefilter_output_tokens": 384})
     assert response.status_code == 200
     assert settings()["model_routes"]["prefilter"]["output_tokens"] == 384
     for _ in range(2):
