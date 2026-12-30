@@ -1,7 +1,6 @@
 import asyncio
 import json
 import secrets
-from datetime import datetime, timedelta, timezone
 
 from researcher import db, knowledge, research, station
 from researcher.config import Profile, save_profile, settings, write_json
@@ -79,23 +78,7 @@ def test_p0_upstream_error_and_retry_delay():
     assert retry_delay(FakeResp(), 0) == 12
 
 
-def test_p1_collection_first_gate_and_entity_normalization():
-    policy = selection()
-    now = datetime(2026, 12, 11, 12, 0, tzinfo=timezone.utc)
-    five_days_ago = now - timedelta(days=5)
-    thirty_days_ago = now - timedelta(days=30)
-    two_years_ago = now - timedelta(days=730)
-    # 14 天内的新资料直接进入 discovered（不再 48h 拦截）
-    assert gate_date(five_days_ago, now, now, None, False, policy, tier="T1", category="开发者更新") == ("discovered", "")
-    assert gate_date(five_days_ago, now, now, None, False, policy, tier="T2", category="垂直媒体") == ("discovered", "")
-    # 超过 14 天但在 365 天历史窗内进入 history_track
-    assert gate_date(thirty_days_ago, now, now, None, False, policy, tier="T1", category="开发者更新") == ("discovered", "history_track")
-    # 缺少发布日期不再卡死在 pending_date，以发现时间兜底进入 discovered
-    assert gate_date(None, now, now, None, False, policy, tier="T1", category="开发者更新") == ("discovered", "inferred_date")
-    # 超过 365 天才归档过期
-    assert gate_date(two_years_ago, now, now, None, False, policy, tier="T2", category="垂直媒体") == ("gated_archive", "expired")
-
-    # CJK space normalization prevents software suite duplicates
+def test_software_entity_normalization():
     s1 = station.entity("软件", "Hailo AI 软件套件")
     s2 = station.entity("软件", "Hailo AI软件套件")
     assert s1 == s2

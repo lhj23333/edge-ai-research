@@ -261,6 +261,35 @@ WantedBy=default.target
     print("服务配置已安装。启用：systemctl --user enable --now researcher-web researcher-worker")
 
 
+def check(json_output):
+    from .config import MODEL_STEPS, settings
+    from .industry import prompt, selection, source_catalog
+    from .ingest.benchmark import samples
+    from .ingest.collectors import FeedConfig
+    from .runtime import readiness
+
+    db.initialize()
+    with db.open_database() as connection:
+        db.verify(connection)
+    config = settings()
+    selection()
+    sources = [FeedConfig.model_validate(item) for item in source_catalog()]
+    if len({source.key for source in sources}) != len(sources):
+        raise ValueError("内置信源存在重复标识")
+    for name in (*MODEL_STEPS, "write", "deep_rules", "industry_extract", "industry_verify", "industry_specs"):
+        if not prompt(name).strip():
+            raise ValueError(f"提示词文件为空（{name}）")
+    state = readiness()
+    result = {"integrity": "ok", "schema_version": state["schema_version"], "sources": len(sources),
+              "samples": len(samples()), "profiles": len(config["profiles"]), "runtime": state}
+    if json_output:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(f"数据库完整性与关联检查通过，版本 {state['schema_version']}，数据目录 {DATA}")
+        print(f"已校验 {len(sources)} 个信源、{result['samples']} 条评测记录和 {result['profiles']} 份模型配置")
+        print(f"后台状态 {state['worker']}，等待 {state['queued']} 个任务，正在执行 {state['running']} 个任务")
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description="Researcher Web 本机研究工作台")
@@ -269,7 +298,7 @@ def main():
         sub = commands.add_parser(command)
         sub.add_argument("--port", type=int, default=8765)
     commands.add_parser("worker")
-    commands.add_parser("check")
+    commands.add_parser("check").add_argument("--json", action="store_true")
     commands.add_parser("import-v14").add_argument("source", type=Path)
     commands.add_parser("prepare-models")
     commands.add_parser("consolidate-history")
@@ -299,13 +328,7 @@ def main():
         from .import_v14 import convert
         convert(arguments.source)
     elif arguments.command == "check":
-        db.initialize()
-        with db.connect() as connection:
-            result = connection.execute("PRAGMA integrity_check").fetchone()[0]
-            version = connection.execute("PRAGMA user_version").fetchone()[0]
-        print(f"数据库完整性：{result}；版本：{version}；数据目录：{DATA}")
-        if result != "ok":
-            raise SystemExit(1)
+        check(arguments.json)
     elif arguments.command == "prepare-models":
         from .knowledge import prepare_models
         print(prepare_models())

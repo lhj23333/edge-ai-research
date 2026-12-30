@@ -1,8 +1,8 @@
 {
-  "thresholds": {"T1": 35, "T1.5": 45, "T2": 55},
-  "category_thresholds": {"开发者更新": {"T1": 30, "T1.5": 40, "T2": 50}},
+  "thresholds": {"T1": 55, "T1.5": 55, "T2": 55},
+  "category_thresholds": {},
   "event_types": ["产品发布", "软件更新", "性能披露", "商业进展", "合作伙伴", "价格变化", "融资并购", "政策标准", "其他"],
-  "browse_floor": 30,
+  "browse_floor": 55,
   "auto_research_score": 90,
   "auto_research_types": ["产品发布", "软件更新", "性能披露", "合作伙伴", "商业进展"],
   "freshness_hours": 336,

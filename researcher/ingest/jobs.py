@@ -4,18 +4,27 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 
-from .. import db, station
+from .. import db, station, task_state
 from ..config import STEP_LABELS, resolve_route, settings
 from ..industry import selection
 from ..providers import BudgetExceeded, Cancelled, ResearchError, yield_to_manual
 from . import briefing, health
-from .collectors import collect, ensure_catalog, parse_date, push_entries, source_config, stamp
+from .collectors import (
+    collect,
+    ensure_catalog,
+    parse_date,
+    push_entries,
+    source_config,
+    stamp,
+)
 from .funnel import ITEM_ERRORS, item_failure, process_item
 from .gate import ELIGIBLE_SOURCE, observe, processing_source
 
 READY_ITEMS = """
  FROM feed_items i WHERE i.state IN ('pending_date','discovered','selected')
    AND (i.next_attempt_at IS NULL OR i.next_attempt_at<=?)
+   AND NOT EXISTS (SELECT 1 FROM item_evaluations e WHERE e.item_id=i.id AND e.status='unknown')
+   AND NOT EXISTS (SELECT 1 FROM processing_runs r WHERE r.item_id=i.id AND r.stage='计费待确认')
    AND EXISTS (SELECT 1 FROM feed_sources s WHERE
 """ + ELIGIBLE_SOURCE + ")"
 ARCHIVE_REASONS = {"initial_backfill", "expired", "before_backfill_window", "published_after"}
@@ -26,8 +35,9 @@ def due_sources(checked):
 
 
 def has_work(checked):
-    return bool(due_sources(checked) or (not db.one("SELECT value FROM runtime WHERE name='feed_budget_until' AND value>?", (checked,))
-                                       and db.one("SELECT i.id" + READY_ITEMS + " LIMIT 1", (checked,))))
+    return bool(due_sources(checked) or (settings()["profiles"]
+                and not db.one("SELECT value FROM runtime WHERE name='feed_budget_until' AND value>?", (checked,))
+                and db.one("SELECT i.id" + READY_ITEMS + " LIMIT 1", (checked,))))
 
 
 def enqueue(*, automatic=False, poll=True):
@@ -42,7 +52,7 @@ def enqueue(*, automatic=False, poll=True):
         raise ValueError("请在信源管理中启用采集源，或提交一批待处理条目")
     config = settings()
     if config["profiles"] and (ids or has_pending_items):
-        for step in ("prefilter", "score", "cluster"):
+        for step in ("prefilter", "score", "cluster", "deep_write"):
             if not resolve_route(step, config=config).profile.chat_verified:
                 if automatic:
                     return None
@@ -52,14 +62,20 @@ def enqueue(*, automatic=False, poll=True):
         return queue_task(connection, ids, poll, automatic, request_limit)
 
 
-def queue_task(connection, source_ids, poll, automatic, request_limit, item_id=None):
+def queue_task(connection, source_ids, poll, automatic, request_limit, item_id=None, *, scoped=False):
     active = connection.execute("SELECT id FROM tasks WHERE kind='feed' AND automatic=? AND cancel_requested=0 "
-                                "AND json_extract(job_json,'$.item_id') IS ? AND status IN ('queued','running') "
+                                "AND coalesce(json_extract(job_json,'$.scoped'),0)=0 AND json_extract(job_json,'$.item_id') IS ? AND status IN ('queued','running') "
                                 "AND (? IS NOT NULL OR (? AND json_extract(job_json,'$.poll')=1) OR (NOT ? AND status='queued')) "
                                 "ORDER BY id LIMIT 1", (int(automatic), item_id, item_id, int(poll), int(poll))).fetchone()
-    if active:
+    if active and not scoped:
         return active[0]
     job = {"source_ids": source_ids, "poll": poll}
+    if scoped:
+        job["scoped"] = True
+        existing = connection.execute("SELECT id FROM tasks WHERE kind='feed' AND job_json=? AND status IN ('queued','running') AND cancel_requested=0",
+                                      (station.encode(job),)).fetchone()
+        if existing:
+            return existing[0]
     prompt, priority = "受控信源采集与漏斗处理", -10 if automatic else -5
     if item_id is not None:
         job["item_id"] = item_id
@@ -94,6 +110,11 @@ def finish_run(run, source, entries, resource, started, policy, error=""):
             return 0, 0
         if error:
             failures = current["consecutive_failures"] + 1
+            if failures==3:
+                connection.execute("""UPDATE discovery_schedule SET next_check=? WHERE (target_kind,target_id) IN
+                  (SELECT l.target_kind,l.target_id FROM watch_source_links l JOIN source_candidates a ON a.id=l.candidate_id
+                   WHERE a.feed_id=?) OR (target_kind='entity' AND target_id=?)""",
+                  (db.now(),source["id"],current["owner_entity_id"]))
             connection.execute("UPDATE feed_sources SET next_poll_at=?,consecutive_failures=? WHERE id=?", (health.next_poll(current, checked, failures), failures, source["id"]))
             connection.execute("UPDATE feed_runs SET status='failed',error=?,finished_at=?,elapsed_ms=? WHERE id=?", (error, timestamp, elapsed, run["id"]))
             return 0, 0
@@ -167,14 +188,25 @@ def can_release(item):
     return item["state"] == "gated_archive" or (item["state"] == "scored_out" and item["gate_reason"] in ARCHIVE_REASONS)
 
 
-def retry_item(item_id, reason="", *, release=False):
-    from .cluster import assignment_reason, move_assignment, queue_event_index, update_event
+def retry_item(item_id, reason="", *, release=False, confirm_charge=False):
+    from .cluster import (
+        assignment_reason,
+        move_assignment,
+        queue_event_index,
+        update_event,
+    )
     policy = selection()
     request_limit = settings()["research"]["ingest_requests"]
     with db.transaction() as connection:
         item = connection.execute("SELECT * FROM feed_items WHERE id=?", (item_id,)).fetchone()
         if not item or item["state"] not in {"pending_date", "discovered", "selected", "scored_out", "gated_archive"}:
             raise ValueError("该条目当前无法继续处理")
+        if not confirm_charge and connection.execute(
+                "SELECT 1 FROM item_evaluations WHERE item_id=? AND status='unknown' UNION ALL "
+                "SELECT 1 FROM processing_runs WHERE item_id=? AND stage='计费待确认'", (item_id,item_id)).fetchone():
+            raise ValueError("请核对上次计费记录并确认再次请求")
+        if confirm_charge:
+            connection.execute("UPDATE processing_runs SET stage='已确认重试' WHERE item_id=? AND stage='计费待确认'",(item_id,))
         releasing = can_release(item)
         if release and not releasing:
             raise ValueError("该条目已经送回评估或无需人工放行")
@@ -234,10 +266,15 @@ async def perform(task):
                        (db.now(), bool(success), db.now(), "partial" if failures and success else "failed" if failures else "complete",
                         "；".join(run["error"] for run in failures[:3])))
         paused = task["automatic"] and db.one("SELECT value FROM runtime WHERE name='feed_budget_until' AND value>?", (db.now(),))
+        waiting_for_model = not settings()["profiles"] and item_id is None
         if item_id is not None:
             items = db.query("SELECT i.*" + READY_ITEMS + " AND i.id=?", (db.now(), item_id))
+        elif job.get("scoped"):
+            items = [] if paused or waiting_for_model else db.query("SELECT i.*"+READY_ITEMS+
+                " AND i.id IN (SELECT item_id FROM feed_observations WHERE source_id IN (SELECT value FROM json_each(?)))"
+                " ORDER BY i.published_at DESC,i.id LIMIT 40",(db.now(),station.encode(job["source_ids"])))
         else:
-            items = [] if paused else db.query("SELECT i.*" + READY_ITEMS + " ORDER BY i.state='pending_date',i.published_at DESC,i.id LIMIT 40", (db.now(),))
+            items = [] if paused or waiting_for_model else db.query("SELECT i.*" + READY_ITEMS + " ORDER BY i.state='pending_date',i.published_at DESC,i.id LIMIT 40", (db.now(),))
         count = 0
         budget = ""
         errors = 0
@@ -245,6 +282,8 @@ async def perform(task):
             task_checkpoint(task_id, f"处理条目 {count + 1}/{len(items)}")
             try:
                 await process_item(task_id, item, client, policy, semaphore)
+            except Cancelled:
+                raise
             except BudgetExceeded as error:
                 item_failure(item["id"], error)
                 budget = str(error)
@@ -264,10 +303,11 @@ async def perform(task):
         error = budget or (item["error"] if item else "")
         if incomplete and not error:
             error = "条目仍在等待发布日期" if item and item["state"] == "pending_date" else "条目当前无法处理，请检查信源与筛选状态"
-        db.execute("UPDATE tasks SET status=?,progress=?,result_json=?,result_text=?,error=?,finished_at=?,heartbeat=? WHERE id=? AND cancel_requested=0",
-                   ("failed" if incomplete else "success", "条目尚未处理完成" if incomplete else "指定条目已处理",
-                    station.encode({"item_id": item_id, "item_state": item["state"] if item else None, "budget": budget}),
-                    f"条目 #{item_id} 已完成本次处理。" if not incomplete else "", error, db.now(), db.now(), task_id))
+        with db.transaction() as connection:
+            task_state.complete(connection, task_id, "条目尚未处理完成" if incomplete else "指定条目已处理",
+                                status="failed" if incomplete else "success", error=error,
+                                result={"item_id":item_id,"item_state":item["state"] if item else None,"budget":budget},
+                                body=f"条目 #{item_id} 已完成本次处理。" if not incomplete else "")
         return
     issue = briefing.compose()
     await briefing.polish(task_id, issue)
@@ -276,7 +316,19 @@ async def perform(task):
         summary += f" {errors} 条资料待继续处理。"
     if budget:
         summary += " " + budget
-    state = "failed" if failures and not success and not count else "success"
-    db.execute("UPDATE tasks SET status=?,progress=?,result_json=?,result_text=?,error=?,finished_at=?,heartbeat=? WHERE id=? AND cancel_requested=0",
-               (state, "采集已结束", station.encode({"runs": [run["id"] for run in runs], "events": [row["id"] for row in issue["events"]], "budget": budget}),
-                summary, "本次所有信源抓取失败" if state == "failed" else "", db.now(), db.now(), task_id))
+    scope = " AND i.id IN (SELECT item_id FROM feed_observations WHERE source_id IN (SELECT value FROM json_each(?)))" if job.get("scoped") else ""
+    waiting = db.one("SELECT count(*) AS n" + READY_ITEMS+scope,
+                     (db.now(),station.encode(job["source_ids"])) if scope else (db.now(),))["n"]
+    if waiting:
+        summary += f" 还有 {waiting} 条资料等待处理。"
+        if waiting_for_model:
+            summary += "请在设置中配置并验证模型，然后继续采集。"
+    state = "partial" if failures or errors or budget or waiting else "success"
+    if failures and not success and not count:
+        state = "failed"
+    result = {"runs": [run["id"] for run in runs], "events": [row["id"] for row in issue["events"]],
+              "budget": budget, "waiting": waiting, "errors": errors, "succeeded_sources": len(success),
+              "failed_sources": len(failures), "new_items": sum(run["new_count"] for run in runs), "processed": count - errors}
+    with db.transaction() as connection:
+        task_state.complete(connection, task_id, "采集已结束", status=state, result=result, body=summary,
+                            error="本次所有信源抓取失败" if state == "failed" else "")

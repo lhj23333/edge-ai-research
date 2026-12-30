@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
 from email.utils import parsedate_to_datetime
@@ -17,7 +18,6 @@ from .. import continuity, db, knowledge, station
 from ..industry import Tier, source_catalog
 from ..providers import ResearchError
 
-FEED_KINDS = ("rss", "web_list", "json_list", "external")
 ACCEPT = {
     "rss": "application/rss+xml,application/atom+xml,application/xml,text/xml",
     "web_list": "text/html,application/xhtml+xml",
@@ -169,13 +169,13 @@ def source_config(row):
                                      "published_after": row["published_after"] or ""})
 
 
-def save_source(source, source_id=None, *, initial=False):
+def save_source(source, source_id=None, *, initial=False, transaction=None):
     timestamp = db.now()
-    owner = station.entity("厂商", source.owner) if source.owner else None
+    owner = station.entity("厂商", source.owner,connection=transaction) if source.owner else None
     details = source.model_dump(include={"owner", "options", "publisherUrlPrefixes"}, exclude_defaults=True)
     values = (source.key, source.name, source.kind, source.tier, source.category, source.url, source.publisher, owner,
               station.encode(details), source.published_after or None, int(source.enabled))
-    with db.transaction() as connection:
+    with (nullcontext(transaction) if transaction is not None else db.transaction()) as connection:
         if source_id is None:
             if initial:
                 exists = connection.execute("SELECT id FROM feed_sources WHERE source_key=?", (source.key,)).fetchone()
@@ -197,6 +197,12 @@ def save_source(source, source_id=None, *, initial=False):
         if previous["source_key"] != source.key:
             raise ValueError("已保存信源的唯一标识不能修改")
         changed = any(previous[field] != value for field, value in (("kind", source.kind), ("url", source.url)))
+        if changed:
+            connection.execute("UPDATE source_candidates SET feed_id=NULL,status='disabled',reason='原入口已更改' WHERE feed_id=?",(source_id,))
+        elif not source.enabled:
+            connection.execute("UPDATE source_candidates SET status='disabled',reason='已在信源配置中停用' WHERE feed_id=?",(source_id,))
+        else:
+            connection.execute("UPDATE source_candidates SET status='known',reason='已在信源配置中启用' WHERE feed_id=? AND status IN ('disabled','rejected')",(source_id,))
         # 仅更换地址或类型时重建首次导入基线。
         cursor = "{}" if changed else previous["cursor_json"]
         connection.execute("UPDATE feed_sources SET source_key=?,name=?,kind=?,tier=?,category=?,url=?,publisher_key=?,owner_entity_id=?,config_json=?,published_after=?,enabled=?,cursor_json=?,next_poll_at=NULL,updated_at=?,revision=revision+1 WHERE id=?", (*values, cursor, timestamp, source_id))
@@ -214,6 +220,10 @@ def change_source_lifecycle(source_id, action):
             if source["has_history"]:
                 raise ValueError("此信源已有采集历史，无法删除。请改用归档。")
             connection.execute("DELETE FROM source_checks WHERE feed_source_id=?", (source_id,))
+            connection.execute("""INSERT INTO source_candidates(url,name,kind,publisher,config,proof,status,reason,checked_at)
+                SELECT url,name,kind,publisher_key,'{"preview":[]}','[]','disabled','人工删除，停止自动启用',?
+                FROM feed_sources WHERE id=? AND url!='' ON CONFLICT(url) DO UPDATE SET status='disabled',reason=excluded.reason""",
+                (timestamp,source_id))
             connection.execute("DELETE FROM feed_sources WHERE id=?", (source_id,))
         else:
             if action == "archive" and not source["has_history"]:
@@ -368,11 +378,11 @@ def structured_dates(value):
             yield from structured_dates(element)
 
 
-def detail_date(resource, source):
+def detail_date(resource, source=None):
     if not resource.body or "html" not in resource.headers.get("content-type", "text/html"):
         return None
     root = html.fromstring(resource.body)
-    options = source.options
+    options = source.options if source else FeedOptions()
     values = root.xpath("//meta[@property='article:published_time' or @itemprop='datePublished' "
                         "or @name='pubdate' or @name='datePublished' or @name='publish-date']/@content")
     times = [node for node in root.cssselect("time[datetime]") if node.get("itemprop") != "dateModified"

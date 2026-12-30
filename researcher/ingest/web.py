@@ -10,21 +10,28 @@ from fastapi.responses import JSONResponse
 from pydantic import Field, TypeAdapter, ValidationError
 
 from .. import db, station
-from ..industry import selection
-from ..providers import ResearchError
 from ..config import STEP_LABELS, settings
+from ..industry import selection
+from ..listing import listing
 from ..service import STATES as TASK_STATES
 from ..web_ids import OptionalRecordId, RecordId, parse_record_id
 from . import benchmark, jobs
 from .cluster import correct_assignment, queue_event_index, update_event
-from .collectors import SOURCE_HAS_HISTORY, FeedConfig, change_source_lifecycle, ensure_catalog, save_source, source_config
+from .collectors import (
+    SOURCE_HAS_HISTORY,
+    FeedConfig,
+    change_source_lifecycle,
+    ensure_catalog,
+    save_source,
+    source_config,
+)
 from .funnel import ITEM_ERRORS
 from .gate import BODY_GATE_LABELS, fetch_error, preview
 
 STATES = {"pending_date": "等待可靠日期", "gated_archive": "闸门归档", "discovered": "等待评估", "prefiltered_out": "预筛淘汰",
-          "scored_out": "得分不足", "selected": "等待聚簇", "clustered": "已归入事件", "duplicate": "重复链接"}
+          "scored_out": "评分或核验未通过", "selected": "等待核验与提取", "clustered": "已归入事件", "duplicate": "重复链接"}
 REASONS = {"missing_date": "缺少可靠发布日期", "inferred_date": "未提供发布日期，按发现时间收录", "future_date": "发布日期晚于检查时间", "published_after": "早于或等于监控起点",
-           "expired": "首次发现时已超过时效窗口", "history_track": "历史追踪轨（入厂商与版本档案，不冒充今日突发）",
+           "expired": "首次发现时已超过时效窗口", "history_track": "超出动态时效，仅评估有当前适用依据的资料与案例",
            "initial_backfill": "首次导入存量", "before_backfill_window": "超出首次导入范围",
            "known_url": "已发现此链接", "same_document": "转向已保存的同一文档", "historical_document": "已归档的历史文档", **BODY_GATE_LABELS}
 SCORE_VALUE = TypeAdapter(Annotated[float, Field(ge=0, le=100, allow_inf_nan=False)])
@@ -144,16 +151,29 @@ def register(app, page, form_data, redirect, required, text):
         return redirect("/admin/sources", notices[action])
 
     @router.get("/admin/funnel")
-    def funnel(request: Request, q: str = "", state: str = "", source_id: OptionalRecordId = None, item_id: OptionalRecordId = None):
-        conditions = ["i.title LIKE ?"]
-        args = [f"%{q[:150]}%"]
-        if state in STATES:
+    def funnel(request: Request, q: str = "", state: str = "", source_id: OptionalRecordId = None,
+               item_id: OptionalRecordId = None, p: RecordId = 1):
+        q = q.strip()[:150]
+        conditions = ["(instr(lower(i.title),?) OR instr(lower(i.canonical_url),?))"] if q else ["1"]
+        args = [q.lower(), q.lower()] if q else []
+        unknown = ("EXISTS (SELECT 1 FROM item_evaluations e WHERE e.item_id=i.id AND e.status='unknown' "
+                   "UNION ALL SELECT 1 FROM processing_runs r WHERE r.item_id=i.id AND r.stage='计费待确认')")
+        if state == "unknown":
+            conditions.append(unknown)
+        elif state in STATES:
             conditions.append("i.state=?")
             args.append(state)
+        elif state:
+            raise HTTPException(422, "无效的筛选阶段")
         if source_id:
             conditions.append("i.source_id=?")
             args.append(source_id)
-        rows = db.query("SELECT i.*,s.name AS source_name FROM feed_items i JOIN feed_sources s ON s.id=i.source_id WHERE " + " AND ".join(conditions) + " ORDER BY i.id DESC LIMIT 150", tuple(args))
+        rows, pager = listing(
+            "/admin/funnel", p, {"q": q, "state": state, "source_id": source_id},
+            f"i.*,s.name AS source_name,{unknown} AS needs_confirmation",
+            "FROM feed_items i JOIN feed_sources s ON s.id=i.source_id WHERE " + " AND ".join(conditions),
+            args, "i.id DESC",
+        )
         item = required("SELECT * FROM feed_items WHERE id=?", (item_id,)) if item_id else None
         evaluations = db.query("SELECT e.*,count(u.id) AS calls,sum(u.input_tokens) AS input_tokens,sum(u.output_tokens) AS output_tokens,"
                                "sum(u.estimate) AS estimate,group_concat(DISTINCT u.model) AS models FROM item_evaluations e "
@@ -167,7 +187,12 @@ def register(app, page, form_data, redirect, required, text):
         for row in rows:
             row["selection_retry"] = jobs.needs_selection_retry(row, policy)
         return page(request, "admin_funnel.html", title="漏斗诊断", items=rows, item=item, evaluations=evaluations, decisions=decisions, reviews=reviews, review_actions=REVIEW_ACTIONS,
-                    states=STATES, reasons=REASONS, sources=saved_sources(), q=q, state=state, source_id=source_id,
+                    processing=db.query("""SELECT r.*,a.title,a.url,a.assessment FROM processing_runs r JOIN ingest_candidates a
+                        ON r.candidate_id=a.id WHERE (? IS NULL OR r.item_id=?) ORDER BY r.updated_at DESC,r.id DESC LIMIT 20""",(item_id,item_id)),
+                    duplicates=db.one("SELECT count(*)-count(DISTINCT group_key) AS n FROM spec_group_members")["n"],
+                    states={"unknown": "请求结果未知", **STATES}, reasons=REASONS, sources=saved_sources(),
+                    q=q, state=state, source_id=source_id, pager=pager,
+                    needs_confirmation=bool(item and db.one("SELECT 1 FROM feed_items i WHERE i.id=? AND "+unknown,(item_id,))),
                     threshold=policy.threshold(item["tier"], item["category"]) if item else None,
                     selection_retry=bool(item and jobs.needs_selection_retry(item, policy)), selection_retry_notice=SELECTION_RETRY_NOTICE,
                     can_release=bool(item and jobs.can_release(item)), index_task=index_task, task_states=TASK_STATES)
@@ -211,7 +236,7 @@ def register(app, page, form_data, redirect, required, text):
     def retry(item_id: RecordId, form=Depends(form_data)):
         try:
             reason = str(form.get("reason", "")).strip()[:500]
-            return redirect(f"/tasks/{jobs.retry_item(item_id, reason, release=form.get('action') == 'release')}")
+            return redirect(f"/tasks/{jobs.retry_item(item_id, reason, release=form.get('action') == 'release', confirm_charge=form.get('confirm_charge') == 'yes')}")
         except ValueError as error:
             return redirect(f"/admin/funnel?item_id={item_id}", error=message(error))
 

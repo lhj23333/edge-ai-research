@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from itertools import pairwise
 from statistics import median
 
 from .. import db
@@ -13,7 +14,7 @@ def cadence(source, now, policy):
     days = [datetime.fromisoformat(row["day"]).date() for row in history]
     count = sum(row["n"] for row, day in zip(history, days) if day >= now.date() - timedelta(days=6))
     interval = next(minutes for minimum, minutes in policy.poll_bands if count >= minimum)
-    gap = median((later - earlier).days for earlier, later in zip(days, days[1:])) if len(days) >= 3 else source["cadence_days"]
+    gap = median((later - earlier).days for earlier, later in pairwise(days)) if len(days) >= 3 else source["cadence_days"]
     latest = days[-1] if days else None
     if not latest and gap:
         previous = db.one("SELECT max(date(i.published_at)) AS day FROM feed_observations o JOIN feed_items i ON i.id=o.item_id WHERE o.source_id=? AND i.published_at<=?", (source["id"], stamp(now)))

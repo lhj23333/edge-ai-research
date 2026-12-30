@@ -190,6 +190,13 @@ def test_queue_only_accepts_current_original(rock):
         atlas_jobs.queue_version(c, version)
         atlas_jobs.queue_version(c, version)
     assert db.one("SELECT count(*) n FROM industry_queue")["n"] == 1
+    with db.transaction() as c:
+        atlas_jobs.queue_version(c, version, atlas_jobs.SPEC_RULES)
+        atlas_jobs.queue_version(c, version)
+        atlas_jobs.queue_version(c, version, atlas_jobs.SPEC_RULES)
+    assert {r["rules"] for r in db.query("SELECT rules FROM industry_queue")} == {
+        atlas_jobs.RULES, atlas_jobs.SPEC_RULES
+    }
     source_chunk("Radxa ROCK 5B", "SoC | Rockchip RK3588")
     with pytest.raises(ValueError, match="当前版本"), db.transaction() as c:
         atlas_jobs.queue_version(c, version)

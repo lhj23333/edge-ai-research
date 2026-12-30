@@ -2,7 +2,7 @@ import asyncio
 import sys
 
 from researcher import db, worker
-from researcher.atlas_jobs import enqueue
+from researcher.atlas_jobs import RULES, SPEC_RULES, enqueue
 from researcher.config import DATA, ROOT, resolve_route
 
 
@@ -38,7 +38,12 @@ async def run():
         else:
             version = db.one("SELECT version_id FROM industry_sources WHERE id=?", (row["id"],))["version_id"]
             assert db.one("SELECT id FROM source_snapshots WHERE version_id=?", (version,))
-            assert db.one("SELECT status FROM industry_queue WHERE version_id=?", (version,))["status"] == "done"
+            for rules in (RULES, SPEC_RULES):
+                queue = db.one("SELECT status,task_id FROM industry_queue WHERE version_id=? AND rules=?",
+                               (version, rules))
+                assert queue["status"] == "done"
+                if rules == SPEC_RULES:
+                    assert enqueue(version=version, specs_only=True) == queue["task_id"]
             assert db.one(
                 """SELECT f.id FROM current_facts f JOIN fact_evidence e ON f.id=e.fact_id
                 JOIN document_chunks c ON c.id=e.chunk_id WHERE c.version_id=?""",

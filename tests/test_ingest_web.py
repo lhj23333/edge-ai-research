@@ -10,12 +10,12 @@ import pytest
 from lxml import html
 
 from researcher import continuity, db, knowledge, station
-from researcher.config import ROOT, Profile, save_profile, settings, write_json
+from researcher.config import Profile, save_profile, settings, write_json
 from researcher.industry import selection
 from researcher.ingest import benchmark, jobs
 from researcher.ingest.cluster import Decision, commit
 from researcher.ingest.collectors import Entry, FeedConfig, save_source, stamp
-from researcher.ingest.funnel import NamedEntity, Writeup, save_original
+from researcher.ingest.funnel import NamedEntity, Writeup, prepare_original
 from researcher.ingest.gate import body_gate, observe, processing_source
 from researcher.providers import ResearchError, Source
 from researcher.research_engine import ResearchRun
@@ -136,8 +136,8 @@ def test_archived_items_support_release_score_and_audited_event_selection(client
     }
     task = claim_task(foreground=False)
     asyncio.run(jobs.perform(task))
-    # T1 一手信源跳过预筛与重复评分，直接进入摘要写作（write）阶段
-    assert db.one("SELECT stage FROM item_evaluations WHERE item_id=?", (release_item["id"],))["stage"] == "write"
+    assert db.one("SELECT stage FROM item_evaluations WHERE item_id=?", (release_item["id"],))["stage"] == "prefilter"
+    assert not db.query("SELECT id FROM document_versions")
     release_view = client.get(f"/admin/funnel?item_id={release_item['id']}")
     assert "人工操作记录" in release_view.text and "补评官方产品公告" in release_view.text
 
@@ -156,14 +156,11 @@ def test_archived_items_support_release_score_and_audited_event_selection(client
     asyncio.run(jobs.perform(task))
     item = db.one("SELECT * FROM feed_items WHERE id=?", (manual_item["id"],))
     assert (item["state"], item["manual_target_event_id"], item["score"], item["manual_score"]) == ("selected", event, None, 90)
-    assert item["version_id"] and db.query("SELECT stage FROM item_evaluations WHERE item_id=?", (item["id"],)) == [{"stage": "write"}]
+    assert not item["version_id"] and db.query("SELECT stage FROM item_evaluations WHERE item_id=?", (item["id"],)) == [{"stage": "score"}]
     assert db.query("SELECT action FROM feed_manual_reviews WHERE item_id=? ORDER BY id", (item["id"],)) == [
         {"action": "score"}, {"action": "assignment"}, {"action": "release"},
     ]
-    writeup = Writeup(title=title, summary=summary, importance_reason="公布模块形态", event_type="产品发布")
-    decision = Decision(relation="new_event", confidence="high", event_id=None, reason="独立候选")
-    assert commit(item, writeup, decision, [], False, now, selection()) == event
-    assert db.one("SELECT manual,final_event_id FROM event_cluster_decisions WHERE item_id=?", (item["id"],)) == {"manual": 1, "final_event_id": event}
+    assert not db.query("SELECT id FROM event_cluster_decisions WHERE item_id=?", (item["id"],))
     assert not db.query("SELECT id FROM usage")
 
 
@@ -280,7 +277,7 @@ def test_manual_score_over_threshold_requires_retry_to_restore_public_event(clie
         db.execute("UPDATE events SET title=?,product_version=? WHERE id=?", ("Hailo-10H 边缘生成式 AI 加速器", "Hailo-10H", event))
     event_fields = db.one("SELECT title,product_version FROM events WHERE id=?", (event,))
     assert public_path in html.fromstring(client.get("/updates").content).xpath("//a/@href")
-    assert selection().threshold(item["tier"], item["category"]) == 35
+    assert selection().threshold(item["tier"], item["category"]) == 55
     assert client.get("/").context["metrics"]["events"] == 1
     for score in (10, 32, 85):
         response = client.post(f"{action}/score", data={"csrf": csrf, "score": score, "reason": "重新核对归档资料"}, follow_redirects=False)
@@ -390,7 +387,7 @@ def test_redirect_duplicate_links_to_current_original_version(client, tmp_path, 
 
             async def fetch_duplicate():
                 async with httpx.AsyncClient(trust_env=False) as http:
-                    return await save_original(item, source, task_id, http, None, selection())
+                    return await prepare_original(item, source, http, selection())
 
             assert asyncio.run(fetch_duplicate()) is None
         finally:
@@ -448,45 +445,34 @@ def test_selectbench_custom_model_fields_only_cover_evaluated_steps(client):
     forms = rendered.xpath("//form[@action='/admin/eval']")
     assert len(forms) == len(benchmark.SPLITS)
     for form in forms:
-        assert form.xpath(".//details[summary='自定义模型槽位']//select/@name") == ["prefilter", "score"]
+        assert sorted(form.xpath(".//select/@name")) == ["prefilter", "score"]
 
 
-def test_selectbench_reuses_cached_body_and_prefers_archived_original(served_folder, tmp_path, capsys):
-    readme = tmp_path / "README.md"
-    readme.write_bytes((ROOT / "README.md").read_bytes())
-    url = f"{served_folder}/{readme.name}"
+def test_selectbench_reuses_cached_body_and_prefers_archived_original(served_folder):
+    url = f"{served_folder}/article.txt"
     key = continuity.text_hash(url)
+    cached = "缓存正文记录测试设备的接口规格、处理能力和使用条件。"
+    original = "归档原文记录测试设备的完整规格、安装步骤和环境要求。"
 
     async def exercise():
         async with httpx.AsyncClient(trust_env=False) as client:
-            response = await client.get(url)
-            response.raise_for_status()
-            content, title, _, extent = knowledge.extract_resource(response.content, response.headers["content-type"], url)
-            cached = content.strip()
-            assert cached != content
-            readme.unlink()
-
-            station.save_document(Source(title, url, content.splitlines()[0], "用户提供摘录"), None)
-            continuity.cache_put("selectbench_text", key, cached)
+            station.save_document(Source("测试设备", url, "简短摘录", "用户提供摘录"), None)
+            continuity.cache_put(benchmark.TEXT_CACHE, key, cached)
             assert await benchmark.sample_text(client, url) == cached
-
-            station.save_document(Source(title, url, content, extent), None)
-            assert await benchmark.sample_text(client, url) == content
-            db.execute("DELETE FROM content_cache WHERE namespace='selectbench_text' AND content_hash=?", (key,))
-            assert await benchmark.sample_text(client, url) == content
-            assert continuity.cache_get("selectbench_text", key) is None
+            station.save_document(Source("测试设备", url, original, "网页原文"), None)
+            assert await benchmark.sample_text(client, url) == original
+            db.execute("DELETE FROM content_cache WHERE namespace=? AND content_hash=?", (benchmark.TEXT_CACHE, key))
+            assert await benchmark.sample_text(client, url) == original
+            assert continuity.cache_get(benchmark.TEXT_CACHE, key) is None
 
     asyncio.run(exercise())
-    assert capsys.readouterr().err.count('"GET /README.md HTTP/1.1"') == 1
 
 
 def test_selectbench_refetches_rejected_body(served_folder, tmp_path):
-    page = tmp_path / "README.md"
+    page = tmp_path / "article.txt"
     url = f"http://1.1.1.1/{page.name}"
     key = continuity.text_hash(url)
-    readme = (ROOT / "README.md").read_text()
-    heading = readme.splitlines()[0]
-    page.write_text(heading)
+    page.write_text("简短标题")
 
     async def exercise():
         async with httpx.AsyncClient(proxy=served_folder, trust_env=False) as client:
@@ -494,7 +480,7 @@ def test_selectbench_refetches_rejected_body(served_folder, tmp_path):
             assert body_gate(rejected) == "short_body"
             assert continuity.cache_get(benchmark.TEXT_CACHE, key) is None
             continuity.cache_put(benchmark.TEXT_CACHE, key, rejected)
-            page.write_text(readme)
+            page.write_text("测试正文包含完整的处理器型号、功耗指标和接口规格。")
             accepted = await benchmark.sample_text(client, url)
             assert not body_gate(accepted)
             assert continuity.cache_get(benchmark.TEXT_CACHE, key) == accepted
@@ -621,7 +607,7 @@ def test_external_push_validates_session_and_deduplicates(client, csrf):
     headers = {"X-Researcher-CSRF": csrf}
     assert client.post(path, headers=headers, json=[entry]).json()["new"] == 1
     assert client.post(path, headers=headers, json=[{**entry, "url": url + "?utm_source=newsletter"}]).json()["new"] == 0
-    assert db.one("SELECT state FROM feed_items")["state"] == "discovered"
+    assert db.one("SELECT state FROM feed_items")["state"] == "pending_date"
     assert not db.query("SELECT id FROM usage")
 
 

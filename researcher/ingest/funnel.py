@@ -1,22 +1,49 @@
 import asyncio
+from typing import Literal
 from datetime import datetime, timedelta, timezone
 
 import httpx
 from lxml import etree
-from ..atlas import Kind
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 from pypdf.errors import PdfReadError
 
 from .. import continuity, db, knowledge, station
+from ..atlas import Kind, visible_text
 from ..config import resolve_route
 from ..industry import prompt
-from ..providers import BudgetExceeded, Gateway, ResearchError, UnknownOutcome, completion_choice, completion_text, structured_json, yield_to_manual
-from .collectors import article, article_date, detail_date, matches_prefix, parse_date, source_config, stamp
-from .gate import body_gate, existing_item, known_document, processing_source, publication_state, publisher_for, publishers
+from ..providers import (
+    BudgetExceeded,
+    Gateway,
+    ResearchError,
+    UnknownOutcome,
+    completion_choice,
+    completion_text,
+    structured_json,
+    yield_to_manual,
+)
+from .collectors import (
+    article,
+    detail_date,
+    matches_prefix,
+    parse_date,
+    source_config,
+    stamp,
+)
+from .gate import (
+    BODY_GATE_LABELS,
+    body_gate,
+    existing_item,
+    known_document,
+    processing_source,
+    publication_state,
+    publisher_for,
+    publishers,
+)
 
-DOCUMENT_CHARS = 10000
-SCORE_STAGES = ("score",)
-T1_DEFAULT_SCORE = 75.0
+
+def contains_quote(content,quote):
+    value = station.normalized(quote)
+    return len(value)>=4 and (value in station.normalized(content) or value in station.normalized(visible_text(content)))
 
 
 class Assessment(BaseModel):
@@ -29,12 +56,42 @@ class Prefilter(Assessment):
 
 
 class Score(Assessment):
-    score: float = Field(ge=0, le=100, allow_inf_nan=False)
+    relevance: int = Field(ge=0, le=20)
+    novelty: int = Field(ge=0, le=30)
+    impact: int = Field(ge=0, le=20)
+    evidence: int = Field(ge=0, le=20)
+    timeliness: int = Field(ge=0, le=10)
+    kind: Literal["news", "reference", "case"]
+    current: bool = Field(strict=True)
+    applicability: str = Field(max_length=600)
+    addition: str = Field(max_length=600)
+    overlap: str = Field(max_length=500)
+    quote: str = Field(max_length=1200)
+
+    @property
+    def score(self):
+        return self.relevance + self.novelty + self.impact + self.evidence + self.timeliness
+
+    def rejection(self, content, published, discovered, policy, manual=None):
+        if (self.score if manual is None else manual) < policy.threshold("T1", ""):
+            return "信息价值不足"
+        if not self.relevance or not self.novelty or not self.addition.strip():
+            return "没有可确认的相关新增信息"
+        if not self.evidence or not contains_quote(content,self.quote):
+            return "核心引文缺失或与原文不符"
+        if self.kind == "news":
+            if not published or not timedelta(0) <= discovered - published <= timedelta(hours=policy.freshness_hours):
+                return "动态缺少可信日期或超过时效"
+        elif not self.current or not contains_quote(content,self.applicability):
+            return "缺少当前适用依据"
+        return ""
 
 
 class NamedEntity(BaseModel):
     model_config = ConfigDict(extra="ignore")
-    kind: Kind = "产品系列"
+    kind: Kind = "产品型号"
+    brand: str = Field(default="", max_length=120)
+    variant: str = Field(default="", max_length=100)
     name: str = Field(min_length=1, max_length=120)
 
 
@@ -71,6 +128,10 @@ def model_request(stage, payload, result_model):
 
 
 def assessment_row(item_id, stage, version, route, task_id, messages):
+    data = station.decode(messages[1]["content"])
+    if "content" in data["data"]:
+        data["data"]["digest"] = continuity.text_hash(data["data"].pop("content"))
+        messages = [messages[0],dict(messages[1],content=station.encode(data))]
     with db.transaction() as connection:
         connection.execute("INSERT OR IGNORE INTO item_evaluations(item_id,stage,prompt_version,route,task_id,request_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
                            (item_id, stage, version, route, task_id, station.encode(messages), db.now(), db.now()))
@@ -79,6 +140,8 @@ def assessment_row(item_id, stage, version, route, task_id, messages):
 
 def save_assessment(row, value):
     result = value.model_dump()
+    if isinstance(value, Score):
+        result["score"] = value.score
     db.execute("UPDATE item_evaluations SET status='success',score=?,reason=?,result_json=?,updated_at=? WHERE id=?",
                (result.get("score"), result.get("reason", ""), station.encode(result), db.now(), row["id"]))
     return value
@@ -106,18 +169,24 @@ def parse_assessment(row, result_model, text):
 
 async def evaluate(task_id, item_id, stage, payload, result_model, semaphore):
     route, version, messages = model_request(stage, payload, result_model)
+    if "content" in payload:
+        version = continuity.digest([version,payload])[:20]
     row = assessment_row(item_id, stage, version, route, task_id, messages)
     if row["status"] == "success":
         return result_model.model_validate_json(row["result_json"])
-    if row["status"] in {"failed", "unknown"}:
-        # 退避重试到达后自动恢复为 pending 重试，避免永久死锁在人工漏斗页。
+    if row["status"] == "unknown":
+        raise UnknownOutcome("此前请求的计费和结果未知，请在漏斗诊断中确认后继续处理")
+    if row["status"] == "failed":
         db.execute("UPDATE item_evaluations SET status='pending',reason='',updated_at=? WHERE id=?", (db.now(), row["id"]))
         db.execute("UPDATE research_operations SET status='retry_authorized',updated_at=? WHERE task_id=? AND operation_key=?",
                    (db.now(), row["task_id"], f"feed:{row['id']}"))
     try:
         saved = stored_response(row, result_model)
-    except (ValueError, ResearchError, KeyError, TypeError):
-        saved = None
+    except (ValueError, ResearchError, KeyError, TypeError) as error:
+        record_evaluation_error(row, error)
+        if isinstance(error, ResearchError):
+            raise
+        raise ResearchError("此前模型返回内容未通过校验") from error
     if saved is not None:
         return save_assessment(row, saved)
     async with semaphore:
@@ -127,7 +196,7 @@ async def evaluate(task_id, item_id, stage, payload, result_model, semaphore):
         key = f"feed:{row['id']}"
         db.execute("UPDATE item_evaluations SET task_id=?,route=?,updated_at=? WHERE id=?", (task_id, route, db.now(), row["id"]))
         try:
-            reply = await gateway.complete(station.decode(row["request_json"]), structured=True, request_key=key, operation=stage)
+            reply = await gateway.complete(messages, structured=True, request_key=key, operation=stage)
             with gateway.validate_result(key):
                 result = parse_assessment(row, result_model, reply.text)
         except BudgetExceeded:
@@ -141,7 +210,7 @@ async def evaluate(task_id, item_id, stage, payload, result_model, semaphore):
 
 
 async def write_summary(item, content, topics, policy, call):
-    payload = {"content": content[:DOCUMENT_CHARS], "tier": item["tier"], "event_types": policy.event_types, "topics": topics}
+    payload = {"content": sample_content(content), "tier": item["tier"], "event_types": policy.event_types, "topics": topics}
     route, version, _ = model_request("write", payload, Writeup)
     model = resolve_route(route)
     namespace = "summary:" + continuity.digest([version, model.profile.provider, str(model.profile.base_url or model.profile.cli_path or ""),
@@ -167,69 +236,46 @@ def record_evaluation_error(row, error):
     db.execute("UPDATE item_evaluations SET status=?,reason=?,updated_at=? WHERE id=?", (status, reason, db.now(), row["id"]))
 
 
-async def single_score(call, payload):
-    result = await call("score", payload, Score)
-    return result.score
+def sample_content(content, limit=24000):
+    if len(content) <= limit:
+        return content
+    # 覆盖目录、正文中段的表格和各章节，以及末尾的限制条件和修订记录。
+    width = limit // 6
+    blocks = [content[:width]]
+    for i in range(1,5):
+        part = content[width+(i-1)*(len(content)-2*width)//4:width+i*(len(content)-2*width)//4]
+        lines = [s for s in part.splitlines() if "|" in s or any(k in s.lower() for k in
+                 ("tops","pcie","compatib","support","release","deployment","采用","支持","接口","规格","部署","版本"))]
+        blocks.append(("\n".join(lines)[:width//2] + "\n" + part[:width//2]) if lines else part[:width])
+    return "\n…\n".join([*blocks,content[-width:]])
 
 
-# 保留 dual_score 名称兼容评测脚本，底层统一使用单次评分。
-dual_score = single_score
 
 
 def assessment_payload(item, content):
     return {"title": item["title"], "url": item["canonical_url"], "published_at": item["published_at"],
-            "tier": item["tier"], "category": item["category"], "content": content[:DOCUMENT_CHARS]}
+            "tier": item["tier"], "category": item["category"], "content": sample_content(content)}
 
 
-async def resolve_publication(item, source, client, policy):
-    published = parse_date(item["published_at"])
-    if published is None:
-        published = await article_date(client, source_config(source), item["canonical_url"])
-    checked = datetime.now(timezone.utc)
-    with db.transaction() as connection:
-        current = connection.execute("SELECT * FROM feed_items WHERE id=?", (item["id"],)).fetchone()
-        if current["state"] != "pending_date":
-            item.update(current)
-            return
-        published = parse_date(current["published_at"]) or published
-        state, reason = publication_state(connection, current, published, checked, policy)
-        update = {"published_at": stamp(published) if published else None, "state": state, "gate_reason": reason,
-                  "track_mode": "history" if reason == "history_track" else current["track_mode"]}
-        connection.execute("UPDATE feed_items SET published_at=?,state=?,gate_reason=?,track_mode=?,error='',next_attempt_at=?,updated_at=? WHERE id=?",
-                           (update["published_at"], update["state"], update["gate_reason"], update["track_mode"],
-                            stamp(checked + timedelta(hours=6)) if state == "pending_date" else None, stamp(checked), item["id"]))
-    item.update(update)
-
-
-async def save_original(item, source, task_id, client, resource, policy):
-    known = continuity.document_for_url(item["canonical_url"])
-    checked = db.one("SELECT * FROM source_checks WHERE document_id=?", (known["id"],)) if known else None
+async def prepare_original(item, source, client, policy):
     config = source_config(source)
-    if resource is None:
-        try:
-            resource = await article(client, config, item["canonical_url"], checked)
-        except (httpx.HTTPError, OSError) as error:
-            if known:
-                knowledge.record_fetch_failure(known["id"], error)
-            raise
-        if resource.status == 304:
-            knowledge.mark_unchanged(checked["document_id"])
-        declared = parse_date(known["published_at"]) if resource.status == 304 else await asyncio.to_thread(detail_date, resource, config)
-        published = parse_date(item["published_at"])
-        if declared and published and declared < published:
-            with db.transaction() as connection:
-                current = connection.execute("SELECT * FROM feed_items WHERE id=?", (item["id"],)).fetchone()
-                if current["state"] != item["state"]:
-                    return None
-                state, reason = publication_state(connection, current, declared, datetime.now(timezone.utc), policy)
-                if state == "discovered" and item["state"] == "selected":
-                    state = "selected"
-                track_mode = "history" if reason == "history_track" else current["track_mode"]
-                item.update(published_at=stamp(declared), state=state, gate_reason=reason, track_mode=track_mode)
-                connection.execute("UPDATE feed_items SET published_at=?,state=?,gate_reason=?,track_mode=?,updated_at=? WHERE id=?",
-                                   (item["published_at"], state, reason, track_mode, db.now(), item["id"]))
-            if state not in {"discovered", "selected"}:
-                return None
+    resource = await article(client,config,item["canonical_url"])
+    declared = await asyncio.to_thread(detail_date,resource,config)
+    published = None if item["gate_reason"]=="inferred_date" else parse_date(item["published_at"])
+    if declared and (not published or declared < published):
+        published = declared
+    with db.transaction() as c:
+        current = c.execute("SELECT * FROM feed_items WHERE id=?", (item["id"],)).fetchone()
+        if current["state"]!=item["state"]:
+            return None
+        state, reason = publication_state(c,current,published,datetime.now(timezone.utc),policy)
+        if item["state"]=="selected" and state=="discovered":
+            state = "selected"
+        item.update(published_at=stamp(published) if published else None, state=state,gate_reason=reason)
+        c.execute("UPDATE feed_items SET published_at=?,state=?,gate_reason=?,updated_at=? WHERE id=?",
+                  (item["published_at"],state,reason,db.now(),item["id"]))
+        if state=="gated_archive":
+            return None
     canonical = continuity.canonical_url(resource.url)
     with db.transaction() as connection:
         known_publishers = publishers(connection)
@@ -251,105 +297,54 @@ async def save_original(item, source, task_id, client, resource, policy):
                 ),event_id=?,updated_at=? WHERE id=?
             """, (prior["document_id"], prior["document_id"], prior["event_id"], db.now(), item["id"]))
             return None
-    if resource.status == 304:
-        document_id, version_id = checked["document_id"], checked["version_id"]
-        content = db.one("SELECT content FROM document_versions WHERE id=?", (version_id,))["content"]
-    else:
-        document_id, version_id, content = await asyncio.to_thread(knowledge.archive_resource, resource, item["canonical_url"], task_id,
-                                                                    item["published_at"], owner["name"], item["title"])
-    attribution = (effective_tier, owner["category"], publisher_key, owner["owner_entity_id"] if effective_tier != "T2" else None)
-    with db.transaction() as connection:
-        connection.execute("UPDATE feed_items SET canonical_url=?,document_id=?,version_id=?,tier=?,category=?,publisher_key=?,owner_entity_id=?,updated_at=? WHERE id=?",
-                           (canonical, document_id, version_id, *attribution, db.now(), item["id"]))
-        station.link_document(connection, document_id, task_id, version_id)
-    item.update(canonical_url=canonical, document_id=document_id, version_id=version_id, tier=attribution[0], category=attribution[1], publisher_key=attribution[2], owner_entity_id=attribution[3])
-    return content
+        item.update(canonical_url=canonical,tier=effective_tier,category=owner["category"],publisher_key=publisher_key,
+                    owner_entity_id=owner["owner_entity_id"] if effective_tier!="T2" else None)
+        connection.execute("""UPDATE feed_items SET canonical_url=:canonical_url,tier=:tier,category=:category,
+            publisher_key=:publisher_key,owner_entity_id=:owner_entity_id WHERE id=:id""",item)
+    return resource, owner["name"], published
 
 
 async def process_item(task_id, item, client, policy, semaphore):
-    from .cluster import assign
+    from . import pipeline
     yield_to_manual()
     with db.open_database() as connection:
-        source = processing_source(connection, item["id"])
-    if not source or item["state"] not in {"pending_date", "discovered", "selected"}:
+        source = processing_source(connection,item["id"])
+    if not source or item["state"] not in {"pending_date","discovered","selected"}:
         return
-
-    async def call(stage, payload, model):
-        return await evaluate(task_id, item["id"], stage, payload, model, semaphore)
-
-    # 收集优先：T1 一手官方信源（厂商博客 / 官方 GitHub Releases）跳过 LLM 预筛，直接抓取归档。
-    if item["tier"] != "T1" and item["manual_score"] is None and (
-        item["state"] == "pending_date"
-        or (item["state"] == "discovered" and (not item["version_id"] or item["manual_release"]))
-    ):
-        prefilter = await call("prefilter", {"title": item["title"], "summary": item["summary"][:400]}, Prefilter)
-        if not prefilter.keep:
-            db.execute("UPDATE feed_items SET state='prefiltered_out',updated_at=?,error='',next_attempt_at=NULL "
-                       "WHERE id=? AND state=? AND manual_score IS NULL", (db.now(), item["id"], item["state"]))
-            return
-        yield_to_manual()
-    if item["state"] == "pending_date":
-        await resolve_publication(item, source, client, policy)
-        if item["state"] != "discovered":
-            return
-        with db.open_database() as connection:
-            source = processing_source(connection, item["id"])
-        if not source:
-            return
-
     if item["version_id"]:
-        with db.transaction() as connection:
-            content = connection.execute("SELECT content FROM document_versions WHERE id=?", (item["version_id"],)).fetchone()["content"]
-            station.link_document(connection, item["document_id"], task_id, item["version_id"])
-    else:
-        try:
-            content = await save_original(item, source, task_id, client, None, policy)
-        except knowledge.EmptyBody:
-            if item["manual_score"] is not None:
-                raise
-            reject_body(item, "empty_body")
+        version = db.one("SELECT content FROM document_versions WHERE id=?",(item["version_id"],))
+        if issue := body_gate(version["content"]):
+            reject_body(item,issue)
             return
-        if content is None:
-            return
-    if item["state"] == "discovered":
-        score = item["score"]
-        if score is None and item["manual_score"] is None:
-            reason = body_gate(content)
-            if reason:
-                reject_body(item, reason)
-                return
-            # T1 一手官方信源默认直通（免重复打分）；非 T1 信源执行单次评分。
-            if item["tier"] == "T1":
-                score = T1_DEFAULT_SCORE
-            else:
-                score = await single_score(call, assessment_payload(item, content))
-        with db.transaction() as connection:
-            current = connection.execute("SELECT state,manual_score,manual_target_event_id FROM feed_items WHERE id=?", (item["id"],)).fetchone()
-            if current["state"] != "discovered":
-                return
-            effective = current["manual_score"] if current["manual_score"] is not None else score
-            state = "selected" if effective >= policy.threshold(item["tier"], item["category"]) else "scored_out"
-            connection.execute("UPDATE feed_items SET state=?,score=?,updated_at=?,error='',next_attempt_at=NULL WHERE id=?",
-                               (state, score, db.now(), item["id"]))
-        if state == "scored_out":
-            return
-        item.update(current)
-        item.update(state=state, score=score)
 
-    topics = db.query("SELECT id,title,question FROM topics WHERE research_state='active' ORDER BY id LIMIT 30")
-    summary = await write_summary(item, content, topics, policy, call)
-    supported = {value for value in (entity.name for entity in summary.entities) if station.normalized(value) in station.normalized(item["title"] + " " + content)}
-    summary = summary.model_copy(update={"entities": [entity for entity in summary.entities if entity.name in supported],
-                                         "topic_ids": sorted(set(summary.topic_ids) & {topic["id"] for topic in topics})})
-    yield_to_manual()
-    await assign(item, summary, call, policy)
+    async def call(stage,payload,model):
+        return await evaluate(task_id,item["id"],stage,payload,model,semaphore)
+
+    if item["manual_score"] is None and item["summary"].strip():
+        result = await call("prefilter",{"title":item["title"],"summary":item["summary"][:400]},Prefilter)
+        if not result.keep:
+            reject_body(item,result.reason)
+            return
+    original = item["canonical_url"]
+    try:
+        prepared = await prepare_original(item,source,client,policy)
+        if not prepared:
+            return
+        resource,publisher,date = prepared
+        await pipeline.process(resource,original,task_id,item=item,call=call,publisher=publisher,date=date)
+    except (pipeline.Rejected,knowledge.EmptyBody) as error:
+        reason = str(error)
+        state = ("duplicate" if isinstance(error,pipeline.Duplicate) else
+                 "prefiltered_out" if isinstance(error,knowledge.EmptyBody) or reason in BODY_GATE_LABELS else "scored_out")
+        db.execute("""UPDATE feed_items SET state=?,gate_reason=?,updated_at=?,error='',next_attempt_at=NULL
+                      WHERE id=? AND state=? AND manual_score IS ?""",
+                   (state,reason,db.now(),item["id"],item["state"],item["manual_score"]))
 
 
 ITEM_ERRORS = (httpx.HTTPError, OSError, ValueError, ResearchError, etree.LxmlError, PdfReadError)
 
 
 def item_failure(item_id, error):
-    # 取消 9999-12-31 永久死锁：单条异常统一走 15 分钟退避重试。
     when = datetime.now(timezone.utc) + timedelta(minutes=15)
     db.execute("UPDATE feed_items SET error=?,next_attempt_at=?,updated_at=? WHERE id=?",
                (str(error)[:500] if isinstance(error, ResearchError) or type(error) is ValueError else type(error).__name__,
