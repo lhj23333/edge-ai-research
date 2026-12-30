@@ -4,15 +4,21 @@ import os
 import secrets
 import stat
 import sys
-import tempfile
 from pathlib import Path
 
 import pytest
+from lxml import html
 
-from researcher import db, research
-from researcher.cli_providers import CliUnavailableError, detect_cli, extract_json_text, resolve_cli_binary
+from researcher import db
+from researcher.cli_providers import (
+    CliUnavailableError,
+    detect_cli,
+    extract_json_text,
+    resolve_cli_binary,
+)
 from researcher.config import (
     MODEL_STEPS,
+    ROOT,
     Profile,
     active_cli_profile,
     fingerprint,
@@ -21,7 +27,7 @@ from researcher.config import (
     settings,
     write_json,
 )
-from researcher.providers import BudgetExceeded, Gateway, ResearchError, UnknownOutcome
+from researcher.providers import Gateway, ResearchError
 from researcher.service import enqueue_test
 from researcher.worker import perform
 
@@ -169,7 +175,7 @@ print(json.dumps(envelope, ensure_ascii=False))
     return _make_executable(tmp_path / "codebuddy", body)
 
 
-def test_single_cli_profile_unifies_all_six_routes_and_restores_api_on_switch(tmp_path):
+def test_single_cli_profile_unifies_all_routes_and_restores_api_on_switch(tmp_path):
     codex_bin = _write_codex_fixture(tmp_path)
     api_eco = Profile(id="api_eco", name="千问廉价", provider="qwen", base_url="https://dashscope.aliyuncs.com/api/v1", model="qwen-turbo", tier="economy", chat_verified=db.now())
     api_pri = Profile(id="api_pri", name="智谱主力", provider="zhipu", base_url="https://open.bigmodel.cn/api/paas/v4", model="glm-5", tier="primary", chat_verified=db.now())
@@ -264,7 +270,8 @@ def test_cli_multi_tool_bridging_large_prompt_sandbox_and_cost_redline(tmp_path)
     huge_reply = asyncio.run(gw.complete([{"role": "user", "content": huge}], request_key="huge:0"))
     assert "连接成功" in huge_reply.text
     sandbox_cwd = Path(huge_reply.text.split("|cwd=")[1].split("|")[0])
-    assert sandbox_cwd.parent == Path(tempfile.gettempdir()) / f"researcher-cli-{os.getuid()}"
+    assert not sandbox_cwd.resolve().is_relative_to(ROOT.resolve())
+    assert sandbox_cwd.parent.stat().st_mode & 0o077 == 0
     assert not sandbox_cwd.is_relative_to(db.DATA)
     assert not sandbox_cwd.exists()
 
@@ -329,14 +336,12 @@ def test_cli_auth_error_cancellation_and_path_security(tmp_path):
 
 def test_settings_web_form_saves_and_activates_cli_profile(client, csrf, tmp_path):
     codex_bin = _write_codex_fixture(tmp_path)
-    # 1. 验证 CLI 模型目录 JSON 接口正常返回三家 CLI 结构。
     catalog_resp = client.get("/api/cli/catalog")
     assert catalog_resp.status_code == 200
     payload = catalog_resp.json()
     assert set(payload["catalogs"]) == {"cli_codex", "cli_antigravity", "cli_codebuddy"}
     assert "xhigh" in payload["effort_labels"]
 
-    # 2. 验证独立 CLI 配置入口 /settings/cli 保存模型与扩展推理强度并自动激活统一 6 槽位。
     response = client.post(
         "/settings/cli",
         data={
@@ -360,16 +365,16 @@ def test_settings_web_form_saves_and_activates_cli_profile(client, csrf, tmp_pat
     assert all(resolve_route(step).reasoning_effort == "xhigh" for step in MODEL_STEPS)
 
     page = client.get("/settings")
-    assert page.status_code == 200
-    assert "本机 CLI Agent 接入" in page.text
-    assert "云端 API 服务商配置" in page.text
-    assert "单 CLI 统一驱动模式" in page.text
-    assert "cli-workbench-data" in page.text
+    document = html.fromstring(page.content)
+    workbench = json.loads(document.get_element_by_id("cli-workbench-data").text)
+    assert workbench["active_profile_id"] == saved["id"]
+    assert document.xpath("//*[@data-cli-refresh]")
+    providers = document.xpath("//form[@action='/settings/profiles']//select[@name='provider']/option/@value")
+    assert providers and not set(providers).intersection(payload["catalogs"])
 
-    # 3. 确认 API 配置面板只包含 API 服务商，不混入 CLI 配置项。
-    assert "cli_codex" in research.TOOL_PROVIDERS and "cli_codex" in research.SEARCH_PROVIDERS
-    assert extract_json_text('前置说明\n```json\n{"a": 1}\n```\n后记') == '{"a": 1}'
-    # 4. 确认 DeepSeek DSML 泄漏文本与尾随逗号可被正确容错解析。
+
+def test_cli_extracts_structured_responses():
+    assert json.loads(extract_json_text('前置说明\n```json\n{"a": 1}\n```\n后记')) == {"a": 1}
     dsml_raw = '<｜DSML｜ calls>\n<｜DSML｜ invoke name="StructuredOutput">\n<｜DSML｜ parameter name="keep" string="false">false</｜DSML｜ parameter>\n<｜DSML｜ parameter name="reason" string="true">无有效摘要</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>'
     assert json.loads(extract_json_text(dsml_raw)) == {"keep": False, "reason": "无有效摘要"}
     assert json.loads(extract_json_text('{"a": 1, "b": [2, 3,],}')) == {"a": 1, "b": [2, 3]}

@@ -6,14 +6,13 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from pydantic import BaseModel, Field
-
-from .config import CLI_PRESETS, Profile, prepare_data
+from .config import CLI_PRESETS, DATA, ROOT, Profile, prepare_data
 
 ALLOWED_BINARIES = {
     "cli_codex": ("codex",),
@@ -60,6 +59,7 @@ CLI_MAX_CONCURRENCY = 2
 _cli_semaphores: dict[int, asyncio.Semaphore] = {}
 _detect_cache: dict[tuple[str, str], tuple[float, dict]] = {}
 _catalog_cache: dict[tuple[str, str], tuple[float, dict]] = {}
+_scan_lock = threading.Lock()
 DETECT_TTL_SECONDS = 60.0
 CATALOG_TTL_SECONDS = 300.0
 AGY_ARG_LIMIT_BYTES = 60_000
@@ -81,17 +81,6 @@ class CliTransientError(CliError):
 
 class CliUnknownError(CliError):
     pass
-
-
-class CliSearchItem(BaseModel):
-    title: str = Field(min_length=1, max_length=300)
-    url: str = Field(min_length=8, max_length=2048)
-    content: str = Field(default="", max_length=4000)
-    published_at: str | None = None
-
-
-class CliSearchResults(BaseModel):
-    results: list[CliSearchItem] = Field(default_factory=list, max_length=10)
 
 
 @dataclass
@@ -125,8 +114,7 @@ def candidate_bin_dirs() -> list[Path]:
             bin_dir = version_dir / "bin"
             if bin_dir.is_dir():
                 dirs.append(bin_dir)
-    for extra in (home / ".npm-global" / "bin", home / ".volta" / "bin", Path("/usr/local/bin"), Path("/usr/bin")):
-        dirs.append(extra)
+    dirs.extend((home / ".npm-global" / "bin", home / ".volta" / "bin", Path("/usr/local/bin"), Path("/usr/bin")))
     seen: set[str] = set()
     unique: list[Path] = []
     for path in dirs:
@@ -160,6 +148,7 @@ def resolve_cli_binary(provider: str, cli_path: str = "") -> str:
 
 def cli_subprocess_env(binary_path: str) -> dict[str, str]:
     env = dict(os.environ)
+    env["TMPDIR"] = str(cli_directory())
     extra_dirs = [str(Path(binary_path).parent)] + [str(d) for d in candidate_bin_dirs()]
     seen: set[str] = set()
     merged: list[str] = []
@@ -192,6 +181,7 @@ def detect_cli(provider: str, cli_path: str = "", *, use_cache: bool = True) -> 
             text=True,
             timeout=5,
             env=cli_subprocess_env(binary),
+            cwd=cli_directory(),
             check=False,
         )
         raw_version = (completed.stdout or completed.stderr or "").strip().splitlines()
@@ -203,10 +193,6 @@ def detect_cli(provider: str, cli_path: str = "", *, use_cache: bool = True) -> 
         info["error"] = str(error)[:160]
     _detect_cache[key] = (now, dict(info))
     return info
-
-
-def detect_all_clis() -> dict[str, dict]:
-    return {provider: detect_cli(provider) for provider in CLI_PRESETS}
 
 
 def _ordered_efforts(efforts: list[str] | tuple[str, ...]) -> list[str]:
@@ -275,6 +261,7 @@ def _discover_antigravity_models(binary: str) -> tuple[list[dict], str, str]:
             text=True,
             timeout=10,
             env=cli_subprocess_env(binary),
+            cwd=cli_directory(),
             check=False,
         )
         raw = completed.stdout or ""
@@ -355,6 +342,7 @@ def _discover_codebuddy_models(binary: str) -> tuple[list[dict], str, str]:
             text=True,
             timeout=6,
             env=cli_subprocess_env(binary),
+            cwd=cli_directory(),
             check=False,
         )
         help_text = completed.stdout or ""
@@ -434,8 +422,29 @@ def discover_cli_catalog(provider: str, cli_path: str = "", *, force_refresh: bo
     return catalog
 
 
-def discover_all_cli_catalogs(*, force_refresh: bool = False) -> dict[str, dict]:
-    return {provider: discover_cli_catalog(provider, force_refresh=force_refresh) for provider in CLI_PRESETS}
+def cached_cli_catalogs(cli_paths: dict[str, str]) -> dict[str, dict]:
+    catalogs = {}
+    for provider, preset in CLI_PRESETS.items():
+        item = _catalog_cache.get((provider, cli_paths.get(provider, "")))
+        if item and time.monotonic() - item[0] < CATALOG_TTL_SECONDS:
+            catalogs[provider] = item[1]
+        else:
+            catalogs[provider] = {"provider": provider, "name": preset["name"], "command": preset["command"],
+                                  "available": None, "pending": True, "models": []}
+    return catalogs
+
+
+def discover_all_cli_catalogs(
+    *,
+    cli_paths: dict[str, str] | None = None,
+    force_refresh: bool = False,
+) -> dict[str, dict]:
+    paths = cli_paths or {}
+    with _scan_lock:
+        return {
+            provider: discover_cli_catalog(provider, paths.get(provider, ""), force_refresh=force_refresh)
+            for provider in CLI_PRESETS
+        }
 
 
 def resolve_cli_model_and_effort(provider: str, model: str, effort: str | None, cli_path: str = "") -> tuple[str, str | None]:
@@ -444,10 +453,7 @@ def resolve_cli_model_and_effort(provider: str, model: str, effort: str | None, 
     mapped_effort = _effort_for_cli(provider, effort)
     if not model:
         return "", mapped_effort
-    try:
-        catalog = discover_cli_catalog(provider, cli_path)
-    except Exception:
-        return model, mapped_effort
+    catalog = discover_cli_catalog(provider, cli_path)
 
     lower = model.lower()
     for item in catalog.get("models") or []:
@@ -467,7 +473,7 @@ def resolve_cli_model_and_effort(provider: str, model: str, effort: str | None, 
                 return next(iter(variants.values())), None
             return mid, mapped_effort
         # 2. 直接匹配到具体变体 ID 时，原样透传且不再重复附加冲突的 --effort。
-        for var_effort, var_id in variants.items():
+        for var_id in variants.values():
             if var_id.lower() == lower:
                 return var_id, None
     return model, mapped_effort
@@ -1183,6 +1189,18 @@ async def _terminate_process_group(process: asyncio.subprocess.Process) -> None:
             pass
 
 
+def cli_directory():
+    base = Path.home() / ".cache" / "researcher-cli"
+    path = base.resolve()
+    if base.is_symlink() or any(path.is_relative_to(p.resolve()) for p in (ROOT, DATA)):
+        raise CliUnavailableError("CLI 工作目录不能位于仓库或资料目录内")
+    path.mkdir(parents=True, mode=0o700, exist_ok=True)
+    info = path.stat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o077 or path != base.resolve():
+        raise CliUnavailableError("CLI 工作目录必须由当前用户独占")
+    return path
+
+
 async def run_cli_prompt(
     profile: Profile,
     prompt: str,
@@ -1195,14 +1213,13 @@ async def run_cli_prompt(
 ) -> CliInvocationResult:
     binary = resolve_cli_binary(profile.provider, profile.cli_path)
     prepare_data()
-    base_tmp = Path(tempfile.gettempdir())
-    tmp_root = base_tmp / f"researcher-cli-{os.getuid()}"
-    tmp_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp_root.chmod(0o700)
+    tmp_root = cli_directory()
 
     async with cli_semaphore():
         with tempfile.TemporaryDirectory(prefix=f"{profile.provider}-", dir=tmp_root) as raw_dir:
-            tmpdir = Path(raw_dir)
+            tmpdir = Path(raw_dir).resolve(strict=True)
+            if tmpdir.parent != tmp_root or tmp_root != cli_directory():
+                raise CliUnavailableError("CLI 工作目录越界")
             tmpdir.chmod(0o700)
             cmd, stdin_bytes, out_file = _build_command(
                 profile,
@@ -1219,7 +1236,7 @@ async def run_cli_prompt(
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=str(tmpdir),
-                env=cli_subprocess_env(binary),
+                env={**cli_subprocess_env(binary),"TMPDIR":str(tmpdir)},
                 start_new_session=True,
             )
             comm = asyncio.create_task(process.communicate(stdin_bytes))
@@ -1390,8 +1407,11 @@ def parse_cli_search_payload(result: CliInvocationResult, max_results: int) -> d
                         "content": str(entry.get("content") or entry.get("snippet") or entry.get("summary") or "")[:4000],
                         "published_at": entry.get("published_at") or entry.get("date"),
                     })
-        except Exception:
-            pass
+        except ValueError:
+            if not result.raw_sources:
+                items = _extract_markdown_sources(result.text, max_results)
+                if not items:
+                    raise
     if not items and result.raw_sources:
         items = list(result.raw_sources)
     if not items and result.text.strip():
