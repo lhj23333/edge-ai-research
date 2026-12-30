@@ -1,8 +1,52 @@
+import secrets
+
 import pytest
 
-from researcher import db, knowledge, specs
+from researcher import db, knowledge, specs, station
+from researcher.config import Profile, save_profile, settings, write_json
 from researcher.industry import source_catalog
 from researcher.ingest import collectors, discovery
+from researcher.scheduler import tick
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_discovery_waits_for_a_usable_planner_without_blocking_feed_tasks(topic, automatic):
+    ark = Profile(id="ark", name="火山方舟", provider="volcengine", model="doubao-seed-2-0-pro",
+                  base_url="https://ark.cn-beijing.volces.com/api/v3", chat_verified=db.now(), search_verified=db.now())
+    save_profile(ark, secrets.token_urlsafe())
+    pending = db.now() if automatic else ""
+    if automatic:
+        db.execute("UPDATE discovery_schedule SET next_check=? WHERE target_kind='topic' AND target_id=?",
+                   (pending, topic["id"]))
+        db.execute("UPDATE station_settings SET auto_enabled=1,watchlist_confirmed=1,sources_confirmed=1 WHERE id=1")
+        collectors.save_source(collectors.FeedConfig(
+            key="news", name="新闻", kind="rss", tier="T1", url="https://example.org/feed", publisher="example", enabled=True,
+        ))
+
+    def assert_still_pending():
+        tick()
+        assert not db.one("SELECT id FROM tasks WHERE kind='source_discovery'")
+        assert db.one("SELECT next_check FROM discovery_schedule WHERE target_kind='topic' AND target_id=?",
+                      (topic["id"],)) == {"next_check": pending}
+
+    assert_still_pending()
+    if automatic:
+        assert db.one("SELECT status FROM tasks WHERE kind='feed' AND automatic=1") == {"status": "queued"}
+
+    planner = Profile(id="glm", name="智谱", provider="zhipu", model="glm-5.2",
+                      base_url="https://open.bigmodel.cn/api/paas/v4", chat_verified=db.now(), search_verified=db.now())
+    # 配置保留了验证记录，但本机还没有对应的 API 密钥。
+    config = settings()
+    config["profiles"].append(planner.model_dump(mode="json"))
+    write_json("config.json", config)
+    assert_still_pending()
+
+    save_profile(planner, secrets.token_urlsafe())
+    tick()
+    tick()
+    task, = db.query("SELECT profile_id,automatic,job_json FROM tasks WHERE kind='source_discovery'")
+    assert task["profile_id"] == planner.id and task["automatic"] == automatic
+    assert station.decode(task["job_json"]) == {"kind": "topic", "id": topic["id"]}
 
 
 def test_follow_and_source_coverage_without_automatic_polling(client, csrf):

@@ -86,15 +86,20 @@ def schedule(enabled):
             return
         if any(spent>=limit for _,limit,spent in cost_windows(c,limits,today.isoformat())):
             return
-    route = resolve_route("deep_plan",config=config)
-    if not route.profile.search_verified or not route.profile.chat_verified:
+    try:
+        route = resolve_route("deep_plan", config=config)
+        if not route.profile.search_verified or not route.profile.chat_verified:
+            return
+        profile_fingerprint = routes_fingerprint([route])
+    except ValueError:
+        # 没有兼容的规划模型或缺少密钥时保留请求，配置可用后再调度。
         return
     kind, identifier = target["kind"],target["id"]
     job = station.encode({"kind":kind,"id":identifier})
     with db.transaction() as c:
         c.execute("""INSERT INTO tasks(kind,prompt,profile_id,profile_fingerprint,provider,model,created_at,
             job_json,automatic,priority,request_limit) VALUES('source_discovery',?,?,?,?,?,?,?,?,?,?)""",
-            ("发现信源 · "+target["title"],route.profile.id,routes_fingerprint([route]),route.profile.provider,route.profile.model,db.now(),
+            ("发现信源 · "+target["title"],route.profile.id,profile_fingerprint,route.profile.provider,route.profile.model,db.now(),
              job,int(automatic),-12 if automatic else -2,config["research"]["ingest_requests"]))
         c.execute("""INSERT INTO discovery_schedule VALUES(?,?,?) ON CONFLICT DO UPDATE SET next_check=excluded.next_check""",
                   (kind,identifier,(datetime.now(timezone.utc)+timedelta(days=7)).isoformat()))
