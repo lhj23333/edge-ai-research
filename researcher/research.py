@@ -233,18 +233,12 @@ def enqueue_event(event_id, *, automatic=False, schedule_key=None, connection=No
     return enqueue("event_research", job, schedule_key=schedule_key, automatic=automatic, connection=connection)
 
 
-def pause_gap(gap, connection, timestamp):
+def pause_gap(gap, connection):
+    from .task_state import cancel
+
     connection.execute("UPDATE research_gaps SET status='paused',automatic_allowed=0,updated_at=? WHERE id=?",
                        (db.now(timespec="microseconds"), gap["id"]))
-    task = connection.execute("UPDATE tasks SET cancel_requested=1,"
-                              "status=CASE WHEN status='queued' THEN 'cancelled' ELSE status END,"
-                              "finished_at=CASE WHEN status='queued' THEN ? ELSE finished_at END,"
-                              "progress=CASE WHEN status='queued' THEN '已暂停' ELSE progress END "
-                              "WHERE id=? AND status IN ('queued','running') RETURNING status,session_id",
-                              (timestamp, gap["task_id"])).fetchone()
-    if task and task["status"] == "cancelled":
-        connection.execute("UPDATE research_sessions SET status='cancelled',updated_at=? WHERE id=?",
-                           (timestamp, task["session_id"]))
+    cancel(connection, gap["task_id"])
 
 
 def reopen_interrupted_gap(task, connection):
@@ -254,13 +248,14 @@ def reopen_interrupted_gap(task, connection):
                            (gap_id, task["id"]))
 
 
-def finish_gap(task, complete):
+def finish_gap(task, complete, *, connection=None):
     job = station.decode(task["job_json"])
     if job.get("gap_id"):
         next_check = datetime.now(timezone.utc) + timedelta(days=7 if not complete else 365)
-        db.execute("UPDATE research_gaps SET status=?,next_check_at=?,updated_at=? WHERE id=? AND task_id=? AND status!='paused'",
-                   ("resolved" if complete else "deferred", next_check.isoformat(timespec="seconds"),
-                    db.now(timespec="microseconds"), job["gap_id"], task["id"]))
+        with (db.transaction() if connection is None else nullcontext(connection)) as tx:
+            tx.execute("UPDATE research_gaps SET status=?,next_check_at=?,updated_at=? WHERE id=? AND task_id=? AND status!='paused'",
+                               ("resolved" if complete else "deferred", next_check.isoformat(timespec="seconds"),
+                                db.now(timespec="microseconds"), job["gap_id"], task["id"]))
 
 
 def feedback(session_id, task_id, kind, body="", item_id=None):

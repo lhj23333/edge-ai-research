@@ -110,7 +110,7 @@ def register(app, page, form_data, redirect, required, text):
                 return redirect("/research", error="该后续问题已解决")
             timestamp = db.now()
             if action == "pause":
-                research.pause_gap(gap, connection, timestamp)
+                research.pause_gap(gap, connection)
                 return redirect("/research", "已暂停自动跟进")
             if gap["status"] in {"paused", "deferred"}:
                 connection.execute("UPDATE research_gaps AS g SET automatic_allowed=1,status='open',next_check_at=?,updated_at=?,"

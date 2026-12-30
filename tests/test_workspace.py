@@ -1,7 +1,7 @@
 import json
+import os
 import secrets
 import sqlite3
-import os
 import subprocess
 import sys
 import time
@@ -257,8 +257,8 @@ def test_source_validation_and_malformed_model_result():
 
 
 def test_worker_restart_and_exclusive_execution(topic):
-    from researcher.config import ROOT
     from researcher.app import worker_alive
+    from researcher.config import ROOT
     for attempt in range(2):
         worker = subprocess.Popen([sys.executable, "-m", "researcher.cli", "worker"], cwd=ROOT, env=os.environ.copy(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         try:
@@ -269,7 +269,7 @@ def test_worker_restart_and_exclusive_execution(topic):
                 time.sleep(0.1)
             else:
                 pytest.fail("后台服务未产生心跳")
-            duplicate = subprocess.run([sys.executable, "-m", "researcher.cli", "worker"], cwd=ROOT, env=os.environ.copy(), capture_output=True, timeout=10)
+            duplicate = subprocess.run([sys.executable, "-m", "researcher.cli", "worker"], cwd=ROOT, env=os.environ.copy(), capture_output=True, timeout=10, check=False)
             assert duplicate.returncode != 0
             assert "已有 worker" in duplicate.stderr.decode()
             assert db.one("SELECT title FROM topics WHERE id=?", (topic["id"],))["title"] == topic["title"]

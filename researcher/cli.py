@@ -2,8 +2,8 @@ import argparse
 import fcntl
 import json
 import os
-import signal
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -37,7 +37,7 @@ def serve(port):
 def run(port):
     children = []
 
-    def stop(signum=None, frame=None):
+    def stop(_signum=None, _frame=None):
         for child in children:
             if child.poll() is None:
                 child.terminate()
@@ -155,6 +155,8 @@ def restore(source, replace=False):
 
 def install_services(port):
     from .cli_providers import candidate_bin_dirs
+    from .industry import INDUSTRY
+    from .knowledge import MODELS
     directory = Path.home() / ".config/systemd/user"
     directory.mkdir(parents=True, exist_ok=True)
     service_path = os.pathsep.join(str(path) for path in candidate_bin_dirs())
@@ -169,10 +171,12 @@ After=network-online.target
 [Service]
 Type=simple
 WorkingDirectory={ROOT}
-ExecStart={sys.executable} -m researcher.cli {command}
-Environment=PYTHONPATH={ROOT}
-Environment=RESEARCHER_DATA_DIR={DATA}
-Environment=PATH={service_path}
+ExecStart="{sys.executable}" -m researcher.cli {command}
+Environment="PYTHONPATH={ROOT}"
+Environment="RESEARCHER_DATA_DIR={DATA}"
+Environment="RESEARCHER_MODELS_DIR={MODELS}"
+Environment="RESEARCHER_INDUSTRY_DIR={INDUSTRY}"
+Environment="PATH={service_path}"
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
 UMask=0077
