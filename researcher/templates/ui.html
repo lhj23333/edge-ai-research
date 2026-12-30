@@ -47,6 +47,20 @@
 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">{{ paths[name]|safe }}</svg>
 {%- endmacro %}
 
+{% macro pagination(pager) -%}
+{% if pager.pages > 1 %}
+<nav class="pagination" aria-label="分页">
+  <span class="panel-note">共 {{ pager.total }} 条 · 第 {{ pager.current }} / {{ pager.pages }} 页</span>
+  <div class="actions">
+    {% if pager.current > 2 %}<a class="button small" href="{{ pager.link() }}">首页</a>{% endif %}
+    {% if pager.current > 1 %}<a class="button small" rel="prev" href="{{ pager.link(pager.current - 1) }}">上一页</a>{% endif %}
+    {% if pager.current < pager.pages %}<a class="button small" rel="next" href="{{ pager.link(pager.current + 1) }}">下一页</a>{% endif %}
+    {% if pager.current + 1 < pager.pages %}<a class="button small" href="{{ pager.link(pager.pages) }}">末页</a>{% endif %}
+  </div>
+</nav>
+{% endif %}
+{%- endmacro %}
+
 {% macro kind_icon(kind) -%}
 {%- set key = kind|kind_key -%}
 <span class="kind-icon kind-{{ key }}">{{ icon({'company': 'building', 'product': 'chip', 'scenario': 'scan', 'route': 'route', 'software': 'code'}.get(key, 'layers')) }}</span>

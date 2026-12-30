@@ -11,6 +11,7 @@ from .industry import selection
 from .ingest import briefing, jobs
 from .ingest.cluster import show_heat
 from .ingest.collectors import stamp
+from .listing import listing
 from .providers import ResearchError, Source, usage_day_bounds
 from .research_models import FACT_LABELS
 from .scheduler import next_run, pause_topic_schedule
@@ -72,14 +73,13 @@ def annotation_location(note):
 
 
 def reading_snapshot(now):
-    oldest = stamp(now - timedelta(hours=selection().freshness_hours))
     with db.open_database() as connection:
         connection.execute("BEGIN")
         state = dict(connection.execute("SELECT * FROM station_settings WHERE id=1").fetchone())
         latest = connection.execute("SELECT max(event_visible_at) FROM feed_items WHERE state='clustered'").fetchone()[0]
         rows = connection.execute("SELECT e.id,e.title,max(i.event_visible_at) AS visible_at FROM feed_items i JOIN events e ON e.id=i.event_id "
-                                  "WHERE e.state='active' AND i.state='clustered' AND i.event_visible_at>? AND i.published_at>=? "
-                                  "GROUP BY e.id ORDER BY visible_at DESC,e.id DESC", (state["last_feed_visible_at"] or "", oldest)).fetchall() if state["last_visit_at"] else []
+                                  "WHERE e.state='active' AND i.state='clustered' AND i.event_visible_at>? "
+                                  "GROUP BY e.id ORDER BY visible_at DESC,e.id DESC", (state["last_feed_visible_at"] or "",)).fetchall() if state["last_visit_at"] else []
     return state, latest, [dict(row) for row in rows]
 
 
@@ -94,7 +94,7 @@ def home_context():
     catchup_revisions = briefing.revisions_since(cutoff) if cutoff else []
     progress = db.query("SELECT t.id,t.title,t.question,j.purpose,v.conclusion,v.status,v.created_at FROM topics t LEFT JOIN judgments j ON j.topic_id=t.id LEFT JOIN judgment_versions v ON v.id=j.current_version_id WHERE t.research_state='active' ORDER BY t.id,j.purpose")
     questions = db.query("SELECT question FROM research_gaps WHERE status IN ('open','deferred') AND updated_at>=? ORDER BY priority DESC LIMIT 8", (stamp(start),))
-    return {"station": state, "day": day, "events": issue["events"], "background_events": issue["background"], "revisions": issue["revisions"],
+    return {"station": state, "day": day, "events": issue["events"], "discoveries": issue["groups"], "revisions": issue["revisions"],
             "polished_briefing": polished["polished"] if polished else "",
             "progress": progress, "next_questions": [row["question"] for row in questions], "catchup_events": catchup_events,
             "catchup_revisions": catchup_revisions, "reading_at": now.isoformat(timespec="microseconds"), "reading_feed_at": latest,
@@ -126,7 +126,7 @@ def dashboard_context():
     requests = Counter(datetime.fromisoformat(row["created_at"]).astimezone(zone).date().isoformat() for row in db.query(
         "SELECT created_at FROM usage WHERE created_at>=? AND created_at<? AND status!='network_error'", (start, end)))
     products = db.query("""SELECT e.id,e.name,e.kind,count(f.id) dimensions
-        FROM entities e JOIN current_facts f ON e.id=f.subject
+        FROM entities e JOIN display_facts f ON e.id=f.subject
         WHERE e.kind IN (SELECT value FROM json_each(?))
         GROUP BY e.id ORDER BY dimensions DESC,e.name LIMIT 4""",(station.encode(sorted(atlas.PRODUCTS)),))
     return {
@@ -256,10 +256,10 @@ def register(app, page, form_data, redirect, required, text):
 
     @router.get("/updates", response_class=HTMLResponse)
     def updates(request: Request, view: str = "selected", event_type: str = "", company: str = "",
-                topic_id: OptionalRecordId = None, after: str = "", before: str = "", q: str = ""):
+                topic_id: OptionalRecordId = None, after: str = "", before: str = "", q: str = "", p: RecordId = 1):
         policy = selection()
         now = datetime.now(timezone.utc)
-        view = view if view in {"selected", "all", "heat"} else "selected"
+        view = view if view in {"selected", "all", "heat","published"} else "selected"
         filters = ["e.state='active'", "e.canonical_event_id IS NULL"]
         args = []
         if view == "selected":
@@ -279,18 +279,29 @@ def register(app, page, form_data, redirect, required, text):
         if topic_id:
             filters.append("EXISTS(SELECT 1 FROM event_topics WHERE event_id=e.id AND topic_id=?)")
             args.append(topic_id)
+        first_visible = "coalesce(min(d.available_at,f.first_visible),d.available_at,f.first_visible,e.created_at)"
+        publication = "CASE WHEN f.event_id IS NULL THEN e.published_at ELSE f.latest_publication END"
+        date_field = publication if view in {"published", "heat"} else first_visible
         if after:
-            filters.append("coalesce(f.latest_publication,e.published_at,e.occurred_at,e.created_at)>=?")
+            filters.append(f"local_day({date_field},?)>=?")
+            args.append(settings()["limits"]["timezone"])
             args.append(after[:10])
         if before:
-            filters.append("substr(coalesce(f.latest_publication,e.published_at,e.occurred_at,e.created_at),1,10)<=?")
+            filters.append(f"local_day({date_field},?)<=?")
+            args.append(settings()["limits"]["timezone"])
             args.append(before[:10])
         if q:
             filters.append("(e.title LIKE ? OR e.what_happened LIKE ?)")
             args.extend(["%" + q[:100] + "%"] * 2)
-        order = "e.heat_score DESC,f.feed_score DESC,e.id DESC" if view == "heat" else "coalesce(f.latest_publication,e.published_at,e.created_at) DESC,e.id DESC"
-        events = db.query(briefing.EVENT_FEEDS + "SELECT e.*,f.feed_score,f.latest_publication,(SELECT count(*) FROM event_claims WHERE event_id=e.id) AS evidence_count "
-                          "FROM events e LEFT JOIN feed_stats f ON f.event_id=e.id WHERE " + " AND ".join(filters) + " ORDER BY " + order + " LIMIT 150", tuple(args))
+        order = "e.heat_score DESC,f.feed_score DESC,e.id DESC" if view == "heat" else f"{date_field} DESC,e.id DESC"
+        controls = {"view": view, "event_type": event_type, "company": company, "topic_id": topic_id, "after": after, "before": before, "q": q}
+        events, pager = listing(
+            "/updates", p, controls,
+            f"e.*,f.feed_score,{publication} AS latest_publication,{first_visible} AS first_visible,"
+            "(SELECT count(*) FROM event_claims WHERE event_id=e.id) AS evidence_count",
+            "FROM events e LEFT JOIN feed_stats f ON f.event_id=e.id "
+            "LEFT JOIN first_discovery d ON d.event_id=e.id WHERE " + " AND ".join(filters),
+            args, order, prefix=briefing.EVENT_FEEDS)
         if events:
             tag_rows = db.query("SELECT event_id,tag FROM event_tags WHERE event_id IN (" + ",".join("?" for _ in events) + ") ORDER BY tag",
                                 tuple(row["id"] for row in events))
@@ -302,24 +313,7 @@ def register(app, page, form_data, redirect, required, text):
         show_heat(events, now, policy)
         if view == "heat":
             events.sort(key=lambda row: (row["heat_score"], row["feed_score"], row["id"]), reverse=True)
-        pending = []
-        if view == "all" and not (event_type or topic_id):
-            candidate_filters = ["i.state='scored_out'", "coalesce(i.manual_score,i.score)>=?", "i.title LIKE ?",
-                                 "(i.event_id IS NULL OR NOT EXISTS(SELECT 1 FROM feed_items c WHERE c.event_id=i.event_id AND c.state='clustered'))"]
-            candidate_params = [policy.browse_floor, "%" + q[:100] + "%"]
-            if after:
-                candidate_filters.append("i.published_at>=?")
-                candidate_params.append(after[:10])
-            if before:
-                candidate_filters.append("substr(i.published_at,1,10)<=?")
-                candidate_params.append(before[:10])
-            if company:
-                candidate_filters.append("(x.name LIKE ? OR i.title LIKE ?)")
-                candidate_params.extend(["%" + company[:100] + "%"] * 2)
-            pending = db.query("SELECT i.*,coalesce(i.manual_score,i.score) AS feed_score FROM feed_items i LEFT JOIN entities x ON x.id=i.owner_entity_id "
-                               "WHERE " + " AND ".join(candidate_filters) + " ORDER BY i.published_at DESC LIMIT 80", tuple(candidate_params))
-        controls = {"view": view, "event_type": event_type, "company": company, "topic_id": topic_id, "after": after, "before": before, "q": q}
-        return page(request, "updates.html", title="行业动态", events=events, candidates=pending, station=station.status(), filters=controls,
+        return page(request, "updates.html", title="行业动态", events=events, pager=pager, station=station.status(), filters=controls,
                     event_types=policy.event_types, browse_floor=policy.browse_floor,
                     topics=db.query("SELECT id,title FROM topics WHERE research_state='active' ORDER BY title"),
                     runs=db.query("SELECT r.*,s.name FROM feed_runs r JOIN feed_sources s ON s.id=r.source_id ORDER BY r.id DESC LIMIT 8"))

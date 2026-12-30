@@ -188,13 +188,13 @@ def test_routes_and_event_research_bind_local_evidence(client, csrf):
     assert not db.query("SELECT id FROM usage")
 
 
-def commit_feed_report(source_id, source, writeup, now, score, category=""):
+def commit_feed_report(source_id, source, writeup, now, score, category="", *, decision=None, visible_at=None):
     document, version = station.save_document(Source(writeup.title, source["url"], writeup.summary, "公开资料", stamp(now)), None)
     item_id = db.execute("INSERT INTO feed_items(source_id,canonical_url,original_url,title,category,published_at,discovered_at,tier,publisher_key,document_id,version_id,score,state,updated_at) "
                          "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'selected',?)",
                          (source_id, source["url"], source["url"], writeup.title, category, stamp(now), stamp(now), source["tier"], source["publisher"], document, version, score, stamp(now)))
     item = db.one("SELECT * FROM feed_items WHERE id=?", (item_id,))
-    event = commit(item, writeup, Decision(relation="new_event", confidence="high", event_id=None, reason="首次归档发布资料"), [], False, now, selection())
+    event = commit(item, writeup, decision or Decision(reason="首次归档发布资料"), [], False, visible_at or now, selection())
     return item, event
 
 
@@ -293,7 +293,7 @@ def test_manual_score_over_threshold_requires_retry_to_restore_public_event(clie
         assert public_path not in html.fromstring(client.get("/updates").content).xpath("//a/@href")
         all_updates = html.fromstring(client.get("/updates?view=all").content)
         candidates = all_updates.xpath("//section[.//h2[normalize-space()='达到浏览门槛的其他资料']]//a/@href")
-        assert (candidate_path in candidates) == (score >= 30)
+        assert not candidates and candidate_path not in all_updates.xpath("//a/@href")
         detail = client.get(response.headers["location"])
         forms = html.fromstring(detail.content).xpath(f"//form[@action='{action}/retry']")
         assert bool(forms) == (score == 85)
@@ -319,7 +319,7 @@ def test_manual_score_over_threshold_requires_retry_to_restore_public_event(clie
     assert candidate_path not in html.fromstring(client.get("/updates?view=all").content).xpath("//a/@href")
 
 
-def test_home_background_links_to_saved_event_document_or_source(client):
+def test_home_excludes_unverified_or_previously_published_material(client):
     samples = [row for row in benchmark.samples() if row["group"] == "hailo-rpi5-examples"]
     source = {"url": samples[0]["url"], "tier": "T1", "publisher": "hailo"}
     publisher = save_source(FeedConfig(key="hailo", name="Hailo", kind="external", tier="T1", publisher="hailo", enabled=True))
@@ -338,9 +338,8 @@ def test_home_background_links_to_saved_event_document_or_source(client):
 
     rendered = html.fromstring(client.get("/").content)
     links = rendered.xpath("//section[.//h2[normalize-space()='归档背景资料']]//a")
-    assert {link.findtext("strong"): (link.get("href"), link.get("target")) for link in links} == {
-        report.title: (f"/events/{event}", None), saved["title"]: (f"/documents/{document}", None), external["title"]: (external["url"], "_blank"),
-    }
+    assert not links and external["url"] not in rendered.xpath("//a/@href")
+    assert not client.get("/").context["events"]
 
 
 def test_legacy_event_context_renders_without_collection_metrics(client):
@@ -554,30 +553,54 @@ def test_eval_compares_profiles_and_keeps_partial_results_at_the_safety_limit(cl
     assert not db.query("SELECT id FROM usage")
 
 
+@pytest.mark.parametrize("relation", ["same_event", "follow_up"])
+def test_home_keeps_valid_coverage_after_a_score_change(client, csrf, relation):
+    now = datetime.now(timezone.utc)
+    feed = save_source(FeedConfig(key="sample", name="样本", kind="external", tier="T2", publisher="sample", enabled=True))
+    source = dict(url="https://example.org/first", tier="T2", publisher="sample")
+    report = Writeup(title="设备首发", summary="新型设备公布了产品规格。", importance_reason="设备发布", event_type="产品发布")
+    first, event = commit_feed_report(feed, source, report, now, 90)
+    original = db.one("SELECT available_at FROM discoveries")
+    other = report.model_copy(update={"title": "厂商发布说明", "summary": "厂商提供了新的发行说明。"})
+    second, _ = commit_feed_report(feed, dict(source, url="https://example.org/second"), other, now, 85,
+                                   decision=Decision(relation=relation, event_id=event))
+    if relation == "same_event":
+        response = client.post(f"/admin/funnel/{first['id']}/assign", data=dict(csrf=csrf, event_id=event, reason="确认归属"))
+        assert not response.context["error"]
+    assert len(client.get("/").context["events"]) == (1 if relation == "same_event" else 2)
+    for item in (first, second):
+        response = client.post(f"/admin/funnel/{item['id']}/score", data=dict(csrf=csrf, score=5, reason="重新核对"))
+        assert not response.context["error"]
+        rows = client.get("/").context["events"]
+        if item is first:
+            remaining, = rows
+            assert remaining["title"] == other.title and remaining["what_happened"] == other.summary
+            assert remaining["representative_document_id"] == second["document_id"]
+            if relation == "same_event":
+                assert remaining["available_at"] == original["available_at"]
+        else:
+            assert not rows
+
+
 def test_home_marks_a_report_read_only_after_it_is_visible(client):
     published = datetime.fromisoformat("2025-07-23T04:00:00+00:00")
-    policy = selection()
-    items = []
-    for key, title, url in (
-        ("hailo", "Hailo-10H AI Accelerator", "https://hailo.ai/products/ai-accelerators/hailo-10h-ai-accelerator/"),
-        ("zhiding", "Hailo-10H 边缘生成式 AI 加速器", "https://ai.zhiding.cn/2025/0723/3169328.shtml"),
-    ):
+    summary = Writeup(title="Hailo-10H AI Accelerator", summary="Hailo-10H 支持边缘生成式 AI 推理。", importance_reason="公布边缘推理能力", event_type="产品发布")
+
+    def publish(key, decision=None):
         source = save_source(FeedConfig(key=key, name=key, kind="external", tier="T2", publisher=key, enabled=True))
-        document, version = station.save_document(Source(title, url, "Hailo-10H 支持边缘生成式 AI 推理。", "公开资料", stamp(published)), None)
-        identifier = db.execute("INSERT INTO feed_items(source_id,canonical_url,original_url,title,published_at,discovered_at,tier,publisher_key,document_id,version_id,score,state,updated_at) "
-                                "VALUES(?,?,?,?,?,?,?,?,?,?,88,?,?)", (source, url, url, title, stamp(published), stamp(published), "T2", key, document, version, "selected", stamp(published)))
-        items.append(db.one("SELECT * FROM feed_items WHERE id=?", (identifier,)))
-    summary = Writeup(title=items[0]["title"], summary="Hailo-10H 支持边缘生成式 AI 推理。", importance_reason="公布边缘推理能力", event_type="产品发布")
-    event = commit(items[0], summary, Decision(relation="new_event", confidence="high", event_id=None, reason="记录产品发布"), [], False, published, policy)
+        return commit_feed_report(source, dict(url=f"https://example.org/{key}", publisher=key, tier="T2"),
+                                  summary, published, 88, decision=decision, visible_at=datetime.now(timezone.utc))
 
     def current_form():
         return {element.name: element.value for element in html.fromstring(client.get("/").text).xpath("//form[@id='reading-visit']//input")}
 
+    _, event = publish("first")
+    assert client.get("/").context["events"][0]["id"] == event
     old_form = current_form()
-    replacement = Decision(relation="same_event", confidence="high", event_id=event, reason="媒体报道同一款产品")
-    commit(items[1], summary, replacement, [], False, published, policy)
+    second, _ = publish("second", Decision(relation="same_event", event_id=event))
+    assert len(db.query("SELECT id FROM discoveries")) == 1
     newer_form = current_form()
-    assert items[1]["discovered_at"] < old_form["reading_at"] < newer_form["reading_feed_at"]
+    assert second["discovered_at"] < old_form["reading_at"] < newer_form["reading_feed_at"]
     assert client.post("/reading/visit", data=old_form).status_code == 200
     state, latest, events = reading_snapshot(published + timedelta(hours=1))
     assert state["last_feed_visible_at"] == old_form["reading_feed_at"]
