@@ -156,6 +156,13 @@ def check_event_and_map(page):
     manual.get_by_role("button", name="保存为待核实事件").click()
     page.wait_for_url("**/events/*")
     verify = page.get_by_role("button", name="针对本事件发起 LangGraph 深度核验")
+    expect(verify).to_have_count(0)
+    page.locator('a[href="#event-evidence"]').click()
+    evidence = page.locator("#event-evidence")
+    evidence.locator(".verify-form summary").click()
+    evidence.locator('select[name="verification"]').select_option("人工核对原网页摘录")
+    evidence.get_by_role("button", name="保存核验").click()
+    expect(verify).to_be_visible()
     with page.expect_response(lambda response: response.url.endswith("/research") and response.request.method == "POST") as submitted:
         verify.click()
     assert submitted.value.status == 303

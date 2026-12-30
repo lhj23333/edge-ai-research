@@ -341,6 +341,7 @@ def register(app, page, submitted, redirect, required, text):
             claim_id = station.save_claim(document_id, version_id, what, excerpt, "待核实", manual_excerpt=True)
             entity_id = station.entity("厂商", company)
             item = {"identity_key": f"{company}|{title}|{occurred}", "event_type": event_type, "title": title, "what_happened": what, "why_important": why, "competitive_impact": str(form.get("competitive_impact") or "")[:700], "occurred_at": occurred or None, "importance": 1, "background": True}
+            item["pending_verification"] = True
             event_id, _ = station.add_event(item, [claim_id], [entity_id], [])
             return redirect(f"/events/{event_id}", "人工补充已保存，资料仍待核验")
         except (ValueError, TypeError, ResearchError) as error:
@@ -425,17 +426,14 @@ def register(app, page, submitted, redirect, required, text):
     @router.post("/claims/{claim_id}/verify")
     def verify_claim(claim_id: RecordId, event_id: OptionalRecordId = None, form=submitted):
         claim = required("SELECT * FROM claims WHERE id=?", (claim_id,))
+        if event_id:
+            required("SELECT 1 FROM event_claims WHERE event_id=? AND claim_id=?", (event_id, claim_id))
+        destination = f"/events/{event_id}" if event_id else f"/documents/{claim['document_id']}"
         choice = str(form.get("verification"))
         if choice not in {"人工核对原网页摘录", "人工核对发现不符", "待核实"}:
-            return redirect(f"/documents/{claim['document_id']}", error="核验状态无效")
-        verified_at = db.now() if choice != "待核实" else None
+            return redirect(destination, error="核验状态无效")
         with db.transaction() as connection:
-            connection.execute("UPDATE claims SET verification=?,verified_at=? WHERE id=?", (choice, verified_at, claim_id))
-            if choice == "人工核对发现不符":
-                evidence_store.invalidate(claim["document_id"], "人工核对发现原文与既有说法不符", connection=connection)
-        if choice == "人工核对原网页摘录":
-            db.execute("UPDATE documents SET verification='至少一条摘录已人工核对',verified_at=? WHERE id=?", (verified_at, claim["document_id"]))
-            db.execute("UPDATE document_versions SET verification='至少一条摘录已人工核对',verified_at=? WHERE id=?", (verified_at, claim["document_version_id"]))
+            station.verify_claim(connection, claim, choice)
         notice = "核验状态已更新"
         if choice == "人工核对发现不符":
             affected = db.query("SELECT DISTINCT j.topic_id,j.purpose,v.* FROM judgments j JOIN judgment_versions v ON v.id=j.current_version_id JOIN judgment_evidence je ON je.version_id=v.id WHERE je.claim_id=?", (claim_id,))
@@ -462,7 +460,7 @@ def register(app, page, submitted, redirect, required, text):
                 notice += "；受影响的专题判断缺少其他有效事实依据，已标记为待核实"
             if revised:
                 notice += "；已为具有其他有效事实依据的专题判断记录修订"
-        return redirect(f"/documents/{claim['document_id']}", notice)
+        return redirect(destination, notice)
 
     @router.get("/knowledge/{topic_id}", response_class=HTMLResponse)
     def knowledge(request: Request, topic_id: RecordId):

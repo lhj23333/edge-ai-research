@@ -1,10 +1,13 @@
+from datetime import datetime, timedelta, timezone
+
 import pytest
 from lxml import html
 
 from researcher import db, station
+from researcher.config import settings, write_json
+from researcher.providers import ResearchError, Source
 from researcher.research_engine import save_research_event
 from researcher.research_models import Draft, ExtractEvent
-from researcher.providers import ResearchError, Source
 
 
 def test_event_sources_aggregate_and_distinct_milestones(topic):
@@ -121,6 +124,53 @@ def test_manual_update_binds_claim_to_saved_excerpt_and_preserves_legacy_claim(c
     response = client.post("/updates/manual", data=form, follow_redirects=False)
     assert response.status_code == 303
     assert db.query("SELECT chunk_id FROM claim_evidence WHERE claim_id=?", (claim["id"],)) == [{"chunk_id": evidence["id"]}]
+
+
+def test_manual_event_visibility_follows_verification_and_version(client, csrf):
+    config = settings()
+    config["limits"]["timezone"] = "America/Los_Angeles"
+    write_json("config.json", config)
+    form = dict(csrf=csrf, company="测试厂商", title="测试设备正式发布", event_type="产品发布",
+                what_happened="设备已发布", why_important="记录发布时间", url="https://example.org/device",
+                excerpt="厂商公布设备规格。", occurred_at="2020-01-01", published_at="2020-01-03")
+    page = client.post("/updates/manual", data=form)
+    path = page.url.path
+    denied = client.post(path + "/research", data={"csrf": csrf})
+    assert "待核实" in denied.context["error"] and not db.query("SELECT id FROM tasks")
+    yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    db.execute("UPDATE events SET created_at=?", (yesterday,))
+    claim = db.one("SELECT id,document_version_id FROM claims")
+
+    def verify(choice):
+        return client.post(f"/claims/{claim['id']}/verify", data={"csrf": csrf, "verification": choice})
+
+    verify("人工核对原网页摘录")
+    discovery = db.one("SELECT available_at FROM discoveries")
+    today = db.local_day(discovery["available_at"], config["limits"]["timezone"])
+    event, = client.get("/updates", params={"after": today}).context["events"]
+    assert event["first_visible"] == discovery["available_at"]
+    assert not client.get("/updates?view=published&before=2020-01-02").context["events"]
+    assert client.get("/updates?view=published&after=2020-01-03").context["events"]
+    for choice in ("待核实", "人工核对发现不符"):
+        verify(choice)
+        assert not client.get("/").context["events"] and not client.get("/updates").context["events"]
+        assert not db.one("SELECT verified_at FROM documents")["verified_at"]
+        verify("人工核对原网页摘录")
+        assert db.query("SELECT available_at FROM discoveries") == [discovery]
+    station.save_document(Source(form["title"], form["url"], "更新后的设备规格", "网页原文"), None)
+    verify("人工核对原网页摘录")
+    assert db.one("SELECT verified_at FROM document_versions WHERE id=?", (claim["document_version_id"],))["verified_at"]
+    assert not db.one("SELECT verified_at FROM documents")["verified_at"]
+    assert not client.get("/updates").context["events"]
+    url = "https://example.org/new"
+    station.save_document(Source(form["title"], url, "新版公告。" + form["excerpt"], "网页原文"), None)
+    other = client.post("/updates/manual", data=dict(form, url=url))
+    second = other.context["claims"][-1]["id"]
+    client.post(f"/claims/{second}/verify", data={"csrf": csrf, "verification": "人工核对原网页摘录"})
+    verify("人工核对发现不符")
+    assert client.get("/updates").context["events"][0]["id"] == event["id"]
+    assert client.get("/").context["events"][0]["id"] == event["id"]
+    assert db.query("SELECT available_at FROM discoveries") == [discovery]
 
 
 def test_personal_annotation_is_separate(client, csrf, topic):
