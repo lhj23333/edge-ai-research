@@ -94,9 +94,6 @@ def index_writer(dimension=None):
             yield index
 
 
-def chunk_row(identifier):
-    return db.one("SELECT c.*,d.id AS document_id,d.title,d.url,d.published_at,v.extent,v.fetched_at,v.verification FROM document_chunks c JOIN document_versions v ON v.id=c.version_id JOIN documents d ON d.id=v.document_id WHERE c.id=?", (identifier,))
-
 CHUNK_SELECT = """
     SELECT c.*,d.id AS document_id,d.title,d.url,d.published_at,v.extent,v.fetched_at,v.verification
     FROM document_chunks c JOIN document_versions v ON v.id=c.version_id JOIN documents d ON d.id=v.document_id
@@ -107,6 +104,7 @@ def ranked_chunks(identifiers, *, include_history=True):
     current = "" if include_history else " AND v.content_hash=d.content_hash"
     return db.query(CHUNK_SELECT + " JOIN json_each(?) AS hits ON hits.value=c.id" + current + " ORDER BY hits.key",
                     (station.encode(identifiers),))
+
 
 def event_documents(event_id):
     return db.query("""
@@ -572,16 +570,11 @@ def source_result(document_id, version_id, url, **metadata):
 
 
 async def fetch(url, task_id, force=False):
-    canonical = continuity.canonical_url(url)
-    async def produce(cache_key):
-        return await fetch_uncached(canonical, task_id)
-    result = await continuity.cached_operation("read_source", {"url": canonical}, {}, task_id, produce, force=force)
-    with db.transaction() as connection:
-        station.link_document(connection, result["document_id"], task_id, result["version_id"])
-    return result
+    from .ingest import pipeline
+    return await pipeline.fetch(url,task_id,force)
 
 
-async def fetch_uncached(url, task_id):
+async def archive_url(url, task_id):
     existing = continuity.document_for_url(url)
     checked = db.one("SELECT * FROM source_checks WHERE document_id=?", (existing["id"],)) if existing else None
     async with httpx.AsyncClient(timeout=httpx.Timeout(45, connect=15), follow_redirects=False, trust_env=False) as client:

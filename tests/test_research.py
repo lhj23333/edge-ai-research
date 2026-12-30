@@ -8,7 +8,7 @@ import pytest
 from lxml import html
 
 from researcher import continuity, db, knowledge, research, station
-from researcher.config import COST_PROFILES, Profile, ResearchSettings, save_profile, settings, write_json
+from researcher.config import COST_PROFILES, Profile, save_profile, settings, write_json
 from researcher.ingest.collectors import FeedConfig, save_source
 from researcher.knowledge import public_url
 from researcher.providers import BudgetExceeded, Gateway, ResearchError, Source
@@ -90,7 +90,7 @@ def archived_hailo():
     with db.transaction() as connection:
         station.save_document_chunk(connection, version, 0, 0, None, source.title, source.content)
     chunk = db.one("SELECT id FROM document_chunks WHERE version_id=?", (version,))["id"]
-    return source, document, version, {**knowledge.chunk_row(chunk), "chunk_id": chunk}
+    return source, document, version, {**knowledge.ranked_chunks([chunk])[0], "chunk_id": chunk}
 
 
 @pytest.fixture
@@ -154,7 +154,7 @@ def test_redline_keeps_latest_draft_without_model_calls():
 
 def test_research_keeps_evidence_labels_and_publishes_directly(client, topic, targeted_hailo):
     cost_profile_for_research()
-    source, _, _, chunk, existing_claim, enqueue = targeted_hailo
+    source, _, _, chunk, _, enqueue = targeted_hailo
     enqueue("event")
     run = ResearchRun(claim_task(True))
     chunk_id = chunk["chunk_id"]
@@ -350,7 +350,7 @@ def test_topic_cache_tracks_recalled_unlinked_archive_versions(topic, targeted_h
     assert result["evidence_hash"] != original_hash
     assert related in result["inspected_document_ids"] and unrelated not in result["inspected_document_ids"]
     recalled = db.one("SELECT outputs_json FROM task_steps WHERE task_id=? AND stage='研究目标与已有知识'", (rerun_id,))
-    assert version in {knowledge.chunk_row(identifier)["version_id"] for identifier in station.decode(recalled["outputs_json"])["chunk_ids"]}
+    assert version in {item["version_id"] for item in knowledge.ranked_chunks(station.decode(recalled["outputs_json"])["chunk_ids"])}
 
 
 @pytest.mark.parametrize(("target_kind", "feedback_kind"), [("topic", "incorrect"), ("event", "outdated")])
@@ -519,7 +519,7 @@ def test_session_feedback_remains_visible_with_archived_citations(client, csrf, 
     page = client.get(path)
     tree = html.fromstring(page.content)
     assert all(part in page.text for part in ("历史反馈记录", "已经过时", "请复核模块形态的适用版本", "当前核验状态：需要重新核验", statement, "HTTP 404"))
-    assert tree.xpath(f"//a[normalize-space(.)='本地归档原文']/@href") == [f"/documents/{document}?version={version}#chunk-{chunk}"]
+    assert tree.xpath("//a[normalize-space(.)='本地归档原文']/@href") == [f"/documents/{document}?version={version}#chunk-{chunk}"]
     assert tree.xpath("//a[contains(.,'外部原文链接')]/@href") == [url]
     assert client.get(f"/documents/{document}?version={version}").status_code == 200
     assert "请优先查看本地归档" in client.get("/evidence").text

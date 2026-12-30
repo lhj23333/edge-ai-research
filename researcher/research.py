@@ -3,11 +3,17 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 
 from . import continuity, db, station
-from .config import CLI_PRESETS, EffectiveRoute, ResearchSettings, fingerprint, get_profile, research_routes, routes_fingerprint, settings
+from .config import (
+    CLI_PRESETS,
+    ResearchSettings,
+    fingerprint,
+    research_routes,
+    routes_fingerprint,
+    settings,
+)
 from .industry import selection
-from .research_models import PROMPT_VERSION
 from .providers import ResearchError
-
+from .research_models import PROMPT_VERSION
 
 TASK_KINDS = {"interactive", "onboard", "question", "revise", "followup", "event_research"}
 TOOL_PROVIDERS = {"deepseek", "qwen", "zhipu", "moonshot", "compatible", *CLI_PRESETS.keys()}
@@ -22,6 +28,9 @@ GAP_CONTINUATION_REQUIRED = """
         ))
     ))
 """
+
+
+PIN_KEYS = ("pinned_document_ids", "pinned_version_ids", "pinned_entity_ids", "chunk_ids")
 
 
 def task_request_limit(kind, automatic, config):
@@ -55,6 +64,20 @@ def enqueue(kind, job=None, schedule_key=None, session_id=None, automatic=False,
     plan, write = verified_routes(config)
     signature = fingerprint(plan.profile)
     job = dict(job or {})
+    for key, table in zip(PIN_KEYS, ("documents","document_versions","entities","document_chunks"), strict=True):
+        if not job.get(key):
+            continue
+        identifiers = list(dict.fromkeys(job[key]))
+        query = f"SELECT count(*) n FROM {table} WHERE id IN (SELECT value FROM json_each(?))"
+        if table in ("documents","document_versions"):
+            query += " AND extent!='获取失败'"
+        if table == "document_chunks":
+            query += " AND version_id IN (SELECT id FROM document_versions WHERE extent!='获取失败')"
+        if table == "entities":
+            query += " AND canonical_entity_id IS NULL AND state!='archived'"
+        if db.one(query,(station.encode(identifiers),))["n"] != len(identifiers):
+            raise ValueError(f"固定资料不存在或不可用（{key}）")
+        job[key] = identifiers
     scope = job.get("scope") or station.station_scope()
     job["scope"] = scope
     if kind == "onboard":
@@ -72,32 +95,56 @@ def enqueue(kind, job=None, schedule_key=None, session_id=None, automatic=False,
                routes=serialized_routes((plan, write)))
     limit = task_request_limit(kind, automatic, config)
     profile = plan.profile
-    with (db.transaction() if connection is None else nullcontext(connection)) as connection:
+    with (db.transaction() if connection is None else nullcontext(connection)) as tx:
         if kind == "event_research" and not session_id:
-            existing = connection.execute("SELECT id FROM tasks WHERE kind='event_research' AND status IN ('queued','running') AND json_extract(job_json,'$.target_id')=? AND automatic=? LIMIT 1", (job["target_id"], int(automatic))).fetchone()
+            existing = tx.execute("SELECT id FROM tasks WHERE kind='event_research' AND status IN ('queued','running') AND json_extract(job_json,'$.target_id')=? AND automatic=? LIMIT 1", (job["target_id"], int(automatic))).fetchone()
             if existing:
                 return existing[0]
         if schedule_key:
-            old = connection.execute("SELECT id FROM tasks WHERE schedule_key=?", (schedule_key,)).fetchone()
+            old = tx.execute("SELECT id FROM tasks WHERE schedule_key=?", (schedule_key,)).fetchone()
             if old:
                 return old[0]
-        if job.get("topic_id") and connection.execute("SELECT id FROM tasks WHERE topic_id=? AND status IN ('queued','running')", (job["topic_id"],)).fetchone():
+        if job.get("topic_id") and tx.execute("SELECT id FROM tasks WHERE topic_id=? AND status IN ('queued','running')", (job["topic_id"],)).fetchone():
             raise ValueError("该专题已有研究正在执行，请等待完成或取消任务")
         if session_id:
-            session = connection.execute("SELECT id FROM research_sessions WHERE id=?", (session_id,)).fetchone()
+            session = tx.execute("SELECT id FROM research_sessions WHERE id=?", (session_id,)).fetchone()
             if not session:
                 raise ValueError("研究会话不存在")
-            if connection.execute("SELECT id FROM tasks WHERE session_id=? AND status IN ('queued','running')", (session_id,)).fetchone():
+            if tx.execute("SELECT id FROM tasks WHERE session_id=? AND status IN ('queued','running')", (session_id,)).fetchone():
                 raise ValueError("该会话已有研究正在执行，请等待完成或取消任务")
         else:
-            session_id = connection.execute("INSERT INTO research_sessions(title,purpose,scope_json,created_at,updated_at) VALUES(?,?,?,?,?)", (goal[:160], job.get("purpose", "行业竞争"), station.encode(scope), db.now(), db.now())).lastrowid
-        cursor = connection.execute("INSERT INTO tasks(kind,status,prompt,profile_id,profile_fingerprint,provider,model,created_at,job_json,schedule_key,session_id,automatic,priority,request_limit,context_brief) VALUES(?,'queued',?,?,?,?,?,?,?,?,?,?,?,?,?)", (kind, goal, profile.id, signature, profile.provider, profile.model, db.now(), station.encode(job), schedule_key, session_id, int(automatic), 0 if automatic else 10, limit, brief_id))
+            session_id = tx.execute("INSERT INTO research_sessions(title,purpose,scope_json,created_at,updated_at) VALUES(?,?,?,?,?)", (goal[:160], job.get("purpose", "行业竞争"), station.encode(scope), db.now(), db.now())).lastrowid
+        cursor = tx.execute("INSERT INTO tasks(kind,status,prompt,profile_id,profile_fingerprint,provider,model,created_at,job_json,schedule_key,session_id,automatic,priority,request_limit,context_brief) VALUES(?,'queued',?,?,?,?,?,?,?,?,?,?,?,?,?)", (kind, goal, profile.id, signature, profile.provider, profile.model, db.now(), station.encode(job), schedule_key, session_id, int(automatic), 0 if automatic else 10, limit, brief_id))
         identifier = cursor.lastrowid
         if job.get("topic_id"):
-            connection.execute("UPDATE tasks SET topic_id=? WHERE id=?", (job["topic_id"], identifier))
-        connection.execute("INSERT INTO research_messages(session_id,task_id,role,body,created_at) VALUES(?,?,'user',?,?)", (session_id, identifier, goal, db.now()))
-        connection.execute("UPDATE research_sessions SET status='running',updated_at=? WHERE id=?", (db.now(), session_id))
+            tx.execute("UPDATE tasks SET topic_id=? WHERE id=?", (job["topic_id"], identifier))
+        tx.execute("INSERT INTO research_messages(session_id,task_id,role,body,created_at) VALUES(?,?,'user',?,?)", (session_id, identifier, goal, db.now()))
+        tx.execute("UPDATE research_sessions SET status='running',updated_at=? WHERE id=?", (db.now(), session_id))
     return identifier
+
+
+def start_question(question_id, scenario=""):
+    with db.transaction() as connection:
+        item = connection.execute("SELECT * FROM research_questions WHERE id=?", (question_id,)).fetchone()
+        if not item:
+            raise ValueError("研究问题不存在")
+        if item["task_id"]:
+            raise ValueError("该问题已经创建研究任务")
+        conditions = station.decode(item["conditions_json"])
+        if scenario:
+            conditions["scenario"] = scenario
+        if item["purpose"] == "部署决策" and not conditions.get("scenario"):
+            raise ValueError("请补充应用场景")
+        notes = station.decode(item["selected_note_ids_json"])
+        for identifier in notes:
+            if not connection.execute("SELECT id FROM annotations WHERE id=? AND archived=0", (identifier,)).fetchone():
+                raise ValueError("选择的批注已归档或不存在，请重新提交问题")
+        job = {key: item[key] for key in ("target_kind", "target_id", "purpose", "main_question", "completion")}
+        job.update(subquestions=station.decode(item["subquestions_json"]), conditions=conditions, selected_note_ids=notes)
+        task_id = enqueue("question", job, connection=connection)
+        connection.execute("UPDATE research_questions SET task_id=?,conditions_json=?,status='running',updated_at=? WHERE id=?",
+                           (task_id, station.encode(conditions), db.now(), question_id))
+        return task_id
 
 
 def topic_job(topic):
@@ -144,6 +191,9 @@ def retry(task_id):
         routes=serialized_routes((plan, write)),
     )
     with db.transaction() as connection:
+        current = connection.execute("SELECT status,finished_at FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if not current or (current["status"], current["finished_at"]) != (task["status"], task["finished_at"]):
+            raise ValueError("任务状态已更新，请刷新后重试")
         active = connection.execute("SELECT id FROM tasks WHERE status IN ('queued','running') AND (session_id=? OR topic_id=?) LIMIT 1", (task["session_id"], task["topic_id"])).fetchone()
         if active:
             raise ValueError("该研究会话或专题已有任务")
@@ -195,20 +245,10 @@ def save_gap(gap, task, evidence_ids):
 def check_routes(task, config=None):
     job = station.decode(task["job_json"])
     config = config if config is not None else settings()
-    if job.get("routes"):
-        by_step = {}
-        for row in job["routes"]:
-            step = row.get("step")
-            if step not in {"deep_plan", "deep_write"}:
-                continue
-            try:
-                profile = get_profile(row["id"], config)
-                by_step[step] = EffectiveRoute(step, profile, row["effort"], row["tokens"])
-            except ValueError:
-                return verified_routes(config)
-        if "deep_plan" in by_step and "deep_write" in by_step:
-            return by_step["deep_plan"], by_step["deep_write"]
-    return verified_routes(config)
+    routes = verified_routes(config)
+    if job.get("routes_fingerprint") != routes_fingerprint(routes) or job.get("routes") != serialized_routes(routes):
+        raise ValueError("排队期间模型配置发生变化，请确认设置后继续任务")
+    return routes
 
 
 def event_schedule_key(connection, event_id):
@@ -216,8 +256,10 @@ def event_schedule_key(connection, event_id):
 
 
 def enqueue_event(event_id, *, automatic=False, schedule_key=None, connection=None):
-    event = db.one("SELECT id,title FROM events WHERE id=? AND state='active' AND canonical_event_id IS NULL", (event_id,))
-    if not event:
+    event = db.one("SELECT id,title,state FROM events WHERE id=? AND canonical_event_id IS NULL", (event_id,))
+    if event and event["state"] == "pending":
+        raise ValueError("事件待核实，请先核对原网页摘录")
+    if not event or event["state"] != "active":
         raise ValueError("事件不存在或已归档")
     scope = station.station_scope()
     scope["entities"] = db.query("SELECT x.id,x.name,x.kind FROM event_entities ee JOIN entities x ON x.id=ee.entity_id WHERE ee.event_id=? AND x.state!='archived'", (event_id,))

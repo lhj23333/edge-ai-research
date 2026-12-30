@@ -13,7 +13,6 @@ from researcher.ingest.jobs import enqueue as enqueue_feed
 from researcher.research_engine import ResearchRun
 from researcher.worker import run_task
 
-
 GOAL = "根据已保存的 NXP Ara240 中文规格资料，说明它支持的模型类别、目标应用与部署条件。保留厂商来源属性，明确资料没有给出的条件。已有资料足够时结束调查。"
 
 

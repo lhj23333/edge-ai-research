@@ -539,15 +539,28 @@ class Gateway:
             raise
 
     async def search(self, query, request_key=None, reuse_query_key=None, reserve_requests=0, max_results=6):
-        from .continuity import cached_operation, context_for_task, measurement_units, normalized
+        from .continuity import (
+            cached_operation,
+            context_for_task,
+            measurement_units,
+            normalized,
+        )
         if not self.task or self.task["kind"].startswith("test_"):
             return await self.search_uncached(query, request_key, max_results)
         job = json.loads(self.task.get("job_json") or "{}")
         async def produce(cache_key):
             if self.remaining() <= reserve_requests:
                 raise BudgetExceeded("剩余调用已保留给整理与核验")
-            sources = await self.search_uncached(query, request_key or "search:" + cache_key, max_results)
-            return {"sources": [asdict(source) for source in sources]}
+            key = request_key or "search:" + cache_key
+            saved = db.one("SELECT outputs_json FROM research_operations WHERE task_id=? AND operation_key=? AND status='success'",
+                           (self.task_id,key))
+            if saved and (prior := json.loads(saved["outputs_json"])).get("search_cache_key")==cache_key:
+                return {"sources":prior["sources"]}
+            sources = await self.search_uncached(query,key,max_results)
+            listing = {"sources":[dict(asdict(source),content="") for source in sources]}
+            db.execute("UPDATE research_operations SET outputs_json=? WHERE task_id=? AND operation_key=? AND status='success'",
+                       (json.dumps(dict(listing,search_cache_key=cache_key),ensure_ascii=False),self.task_id,key))
+            return listing
         inputs = {"query": normalized(query)}
         if max_results < 6:
             inputs["max_results"] = max_results

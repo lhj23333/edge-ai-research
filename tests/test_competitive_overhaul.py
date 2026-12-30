@@ -2,12 +2,16 @@ import asyncio
 import json
 import secrets
 
-from researcher import db, knowledge, research, station
+import httpx
+
+from researcher import db, research, station
 from researcher.config import Profile, save_profile, settings, write_json
-from researcher.industry import selection
-from researcher.ingest.gate import gate_date
-from researcher.providers import BudgetExceeded, Reply, Source, retry_delay, upstream_error_detail
-from researcher.research_engine import validate_and_salvage_draft
+from researcher.providers import Source, retry_delay, upstream_error_detail
+from researcher.research_engine import (
+    ResearchRun,
+    unverified_draft,
+    validate_and_salvage_draft,
+)
 from researcher.worker import claim_task, run_task
 
 
@@ -40,7 +44,7 @@ def test_p0_validate_and_salvage_keeps_valid_items_and_normalizes_minor_issues()
             "complete": True,
         }
     }, ensure_ascii=False)
-    draft, errors, repairs = validate_and_salvage_draft(raw, {101, 102}, {"topics": []})
+    draft, _, repairs = validate_and_salvage_draft(raw, {101, 102}, {"topics": []})
     assert [f.ref for f in draft.findings] == ["F1", "F2", "F3"]
     assert draft.findings[1].chunk_ids == [102]
     assert draft.findings[2].label == "公开披露"
@@ -72,10 +76,7 @@ def test_p0_retry_switches_routes_to_current_settings_and_allows_partial():
 def test_p0_upstream_error_and_retry_delay():
     assert "rate_limit" in upstream_error_detail({"error": {"code": "rate_limit", "message": "TPM exceeded"}})
 
-    class FakeResp:
-        headers = {"retry-after": "12"}
-
-    assert retry_delay(FakeResp(), 0) == 12
+    assert retry_delay(httpx.Response(429, headers={"Retry-After": "12"}), 0) == 12
 
 
 def test_software_entity_normalization():
@@ -84,109 +85,38 @@ def test_software_entity_normalization():
     assert s1 == s2
 
 
-def test_streamlined_research_completes_end_to_end_in_two_calls_and_recovers_on_retry(monkeypatch):
-    from researcher import research_engine
-
+def test_research_budget_and_retry_with_local_evidence():
     _verified_profile()
-    doc_id, ver_id = station.save_document(
-        Source("Radxa AICore DX-M1M Docs", "https://docs.radxa.com/aicore/dx-m1",
-               "Radxa AICore DX-M1M uses a PCIe Gen3 x2 host interface and supports 25 TOPS INT8."),
-        None,
-    )
-    with db.transaction() as con:
-        station.save_document_chunk(
-            con, ver_id, 0, 0, None, "Specs",
-            "Radxa AICore DX-M1M uses a PCIe Gen3 x2 host interface and supports 25 TOPS INT8.",
-        )
-        chunk_id = con.execute("SELECT id FROM document_chunks WHERE version_id=? LIMIT 1", (ver_id,)).fetchone()["id"]
-    chunk = {**knowledge.chunk_row(chunk_id), "chunk_id": chunk_id}
-
-    monkeypatch.setattr(knowledge, "search", lambda query, limit=None, include_history=False: [chunk])
-    monkeypatch.setattr(knowledge, "context", lambda query: {"knowledge": [], "judgments": [], "gaps": []})
-    monkeypatch.setattr(knowledge, "event_candidates", lambda *args, **kwargs: [])
-
-    calls = []
-    fail_once = {"flag": True}
-
-    async def fake_complete(self, messages, tools=None, structured=False, request_key=None, operation="chat", **kwargs):
-        calls.append(operation)
-        if operation == "plan":
-            return Reply("已有本地归档原文，结束检索进入整理。", [], {"role": "assistant", "content": "已有本地归档原文，结束检索进入整理。"})
-        if operation == "synthesis":
-            if fail_once["flag"]:
-                fail_once["flag"] = False
-                raise BudgetExceeded("模拟额度暂停", "cost_safety_limit")
-            draft_obj = {
-                "draft": {
-                    "answer": "Radxa AICore DX-M1M 采用 PCIe Gen3 x2 接口，标称 25 TOPS INT8。",
-                    "findings": [{
-                        "ref": "F1",
-                        "statement": "Radxa AICore DX-M1M 采用 PCIe Gen3 x2 主机接口并标称 25 TOPS INT8。",
-                        "label": "公开披露",
-                        "chunk_ids": [chunk_id],
-                        "kind": "事实",
-                    }],
-                    "points": [{
-                        "category": "来源陈述",
-                        "text": "Radxa AICore DX-M1M 主机接口为 PCIe Gen3 x2。",
-                        "finding_refs": ["F1"],
-                    }],
-                    "completion_notes": "已完成规格收集与整理。",
-                    "complete": True,
-                }
-            }
-            text = json.dumps(draft_obj, ensure_ascii=False)
-            return Reply(text, [], {"role": "assistant", "content": text})
-        raise AssertionError(f"Unexpected operation: {operation}")
-
-    monkeypatch.setattr(research_engine.Gateway, "complete", fake_complete)
-
-    # First run degrades cleanly on budget exceeded
-    task_id = research.enqueue("question", {"main_question": "核实 Radxa AICore DX-M1M 主机接口规格"})
-    first = claim_task(True)
-    asyncio.run(run_task(first))
-    assert db.one("SELECT status FROM tasks WHERE id=?", (task_id,))["status"] == "partial"
-
-    # Retry completes directly without any review loop (only 1 synthesis call!)
+    cfg = settings()
+    cfg["limits"]["daily_cost"] = 0.000001
+    write_json("config.json", cfg)
+    source = Source("DEEPX 产品目录", "https://deepx.ai/products/",
+                    "DX-M1M\nType: AI Accelerator\nAI Perf: 25 TOPS / 3W (Typical)", "公开摘录")
+    doc, version = station.save_document(source, None)
+    task_id = research.enqueue("interactive", {"main_question": "核实 DX-M1M 的算力", "pinned_document_ids":[doc]})
+    asyncio.run(run_task(claim_task(True)))
+    task = db.one("SELECT * FROM tasks WHERE id=?", (task_id,))
+    assert task["status"] == "partial" and "25 TOPS" in task["result_text"]
+    assert station.decode(task["result_json"])["degraded_reason"] == "cost_safety_limit"
     research.retry(task_id)
-    retried = claim_task(True)
-    asyncio.run(run_task(retried))
-    after_retry = db.one("SELECT status,session_id,result_text FROM tasks WHERE id=?", (task_id,))
-    assert after_retry["status"] == "success"
-    assert "PCIe Gen3 x2" in after_retry["result_text"]
-    assert db.one("SELECT status FROM research_sessions WHERE id=?", (after_retry["session_id"],))["status"] == "complete"
-    # Session is not blocked and accepts follow-up tasks.
-    followup_id = research.enqueue("interactive", {"main_question": "继续核实功耗条件"}, session_id=after_retry["session_id"])
-    assert followup_id != task_id
+    resumed = claim_task(True)
+    assert resumed["id"] == task_id
+    assert ResearchRun(resumed).load_archive()[0]["version_id"] == version
+    asyncio.run(run_task(resumed))
+    assert db.one("SELECT status FROM tasks WHERE id=?", (task_id,))["status"] == "partial"
+    assert not db.query("SELECT id FROM usage")
+    assert research.enqueue("interactive", {"main_question":"继续核实功耗条件"}, session_id=task["session_id"]) != task_id
 
 
-def test_prose_fallback_never_crashes_research_when_model_skips_json(monkeypatch):
-    from researcher import research_engine
-
+def test_unstructured_prose_cannot_publish_uncited_facts():
     _verified_profile()
-    doc_id, ver_id = station.save_document(
-        Source("Hailo-10H Specs", "https://hailo.ai/products/hailo-10h", "Hailo-10H delivers 40 TOPS INT4."),
-        None,
-    )
-    with db.transaction() as con:
-        station.save_document_chunk(con, ver_id, 0, 0, None, "Specs", "Hailo-10H delivers 40 TOPS INT4.")
-        chunk_id = con.execute("SELECT id FROM document_chunks WHERE version_id=? LIMIT 1", (ver_id,)).fetchone()["id"]
-    chunk = {**knowledge.chunk_row(chunk_id), "chunk_id": chunk_id}
-
-    monkeypatch.setattr(knowledge, "search", lambda query, limit=None, include_history=False: [chunk])
-    monkeypatch.setattr(knowledge, "context", lambda query: {"knowledge": [], "judgments": [], "gaps": []})
-    monkeypatch.setattr(knowledge, "event_candidates", lambda *args, **kwargs: [])
-
-    async def fake_complete(self, messages, tools=None, structured=False, request_key=None, operation="chat", **kwargs):
-        if operation == "plan":
-            return Reply("结束探索", [], {"role": "assistant", "content": "结束探索"})
-        return Reply("Hailo-10H 官方标称算力为 40 TOPS（INT4），适合边缘生成式 AI 场景。", [], {"role": "assistant", "content": "Hailo-10H 官方标称算力为 40 TOPS（INT4），适合边缘生成式 AI 场景。"})
-
-    monkeypatch.setattr(research_engine.Gateway, "complete", fake_complete)
-
-    task_id = research.enqueue("interactive", {"main_question": "调研 Hailo-10H 算力"})
-    first = claim_task(True)
-    asyncio.run(run_task(first))
-    finished = db.one("SELECT status,result_text FROM tasks WHERE id=?", (task_id,))
-    assert finished["status"] == "success"
-    assert "40 TOPS" in finished["result_text"]
+    task = research.enqueue("interactive", {"main_question": "核实 DX-M1M 的部署条件"})
+    run = ResearchRun(claim_task(True))
+    draft = unverified_draft("DX-M1M 采用 M.2 形态。")
+    assert not draft.complete and not draft.findings
+    asyncio.run(run.commit({"draft": draft.model_dump(), "finish": {}, "errors": [],
+                            "chunks": [], "round": 1, "degraded_reason": "invalid_output", "degraded_detail": draft.completion_notes}))
+    stored = db.one("SELECT status,result_text FROM tasks WHERE id=?", (task,))
+    assert stored["status"] == "partial" and draft.answer in stored["result_text"]
+    assert not db.query("SELECT id FROM claims")
+    assert not db.query("SELECT id FROM knowledge_items")
