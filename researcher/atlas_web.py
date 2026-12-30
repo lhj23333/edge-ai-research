@@ -58,6 +58,9 @@ def change_entity(c, form):
             "UPDATE entities SET followed=?,state=? WHERE id=?",
             (int(action == "follow"), "archived" if action == "archive" else "active", identifier),
         )
+        if action=="follow":
+            from .ingest import discovery
+            discovery.request("entity",identifier,c)
     elif action == "merge":
         target = parse_record_id(form.get("target"))
         names = atlas.vendor_names(c)

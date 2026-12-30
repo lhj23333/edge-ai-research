@@ -9,7 +9,7 @@ from . import atlas, db, research, station
 from . import knowledge as evidence_store
 from .config import settings
 from .industry import selection
-from .ingest import briefing, jobs
+from .ingest import briefing, discovery, jobs
 from .ingest.cluster import show_heat
 from .ingest.collectors import stamp
 from .listing import listing
@@ -169,7 +169,15 @@ def register(app, page, submitted, redirect, required, text):
 
     @router.get("/watchlist", response_class=HTMLResponse)
     def watchlist(request: Request):
-        return page(request, "watchlist.html", title="关注与更新设置", station=station.status(), proposals=db.query("SELECT p.*,d.title AS document_title,d.url AS document_url FROM watchlist_proposals p LEFT JOIN documents d ON d.id=p.document_id ORDER BY p.kind,p.id"), entities=db.query("SELECT * FROM entities WHERE followed=1 ORDER BY kind,name"), topics=db.query("SELECT * FROM topics WHERE research_state='active' ORDER BY id"))
+        return page(request, "watchlist.html", title="关注与更新设置", station=station.status(), coverage=discovery.targets(), proposals=db.query("SELECT p.*,d.title AS document_title,d.url AS document_url FROM watchlist_proposals p LEFT JOIN documents d ON d.id=p.document_id ORDER BY p.kind,p.id"), entities=db.query("SELECT * FROM entities WHERE followed=1 ORDER BY kind,name"), topics=db.query("SELECT * FROM topics WHERE research_state='active' ORDER BY id"))
+
+    @router.post("/watchlist/discover")
+    def discover(form=submitted):
+        try:
+            discovery.request(str(form["kind"]),int(form["id"]))
+            return redirect("/watchlist","已登记发现任务，联网模型验证通过后将自动执行一次")
+        except (TypeError,ValueError,KeyError) as error:
+            return redirect("/watchlist",error=str(error))
 
     @router.post("/watchlist/propose")
     def propose(form=submitted):
@@ -199,6 +207,8 @@ def register(app, page, submitted, redirect, required, text):
                 if proposal["kind"] == "company":
                     entity_id = station.entity("厂商", proposal["name"])
                     db.execute("UPDATE entities SET followed=1,state='active' WHERE id=?", (entity_id,))
+                    if proposal["status"]!="accepted":
+                        discovery.request("entity",entity_id)
                 elif proposal["kind"] == "topic":
                     question = proposal["reason"].split("\n", 1)[0]
                     current = db.one("SELECT id FROM topics WHERE title=?", (proposal["name"],))
@@ -206,6 +216,8 @@ def register(app, page, submitted, redirect, required, text):
                         db.execute("UPDATE topics SET research_state='active' WHERE id=?", (current["id"],))
                     else:
                         db.execute("INSERT INTO topics(title,question,kind,created_at,research_state) VALUES(?,?, '专题',?,'active')", (proposal["name"], question, db.now()))
+                    if proposal["status"]!="accepted":
+                        discovery.request("topic",db.one("SELECT id FROM topics WHERE title=?",(proposal["name"],))["id"])
                 db.execute("UPDATE watchlist_proposals SET status='accepted' WHERE id=?", (proposal["id"],))
             db.execute("UPDATE station_settings SET watchlist_confirmed=1 WHERE id=1")
             return redirect("/watchlist", "关注名单已更新")
@@ -230,7 +242,8 @@ def register(app, page, submitted, redirect, required, text):
                     identifier = db.execute("INSERT INTO topics(title,question,kind,created_at,research_state) VALUES(?,?,'专题',?,'active')", (name, question, db.now()))
             else:
                 raise ValueError("仅可添加厂商或专题")
-            return redirect("/watchlist", "关注对象已加入")
+            discovery.request("entity" if kind=="厂商" else "topic",identifier)
+            return redirect("/watchlist", "关注对象已加入，已登记一次信源发现和采集")
         except ValueError as error:
             return redirect("/watchlist", error=str(error))
 

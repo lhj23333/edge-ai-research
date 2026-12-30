@@ -335,7 +335,9 @@ def create_topic(form=submitted):
         kind = str(form.get("kind", "专题"))
         if kind not in ("领域", "厂商", "产品", "专题"):
             raise ValueError("请选择有效的主题类别")
-        topic_id = db.execute("INSERT INTO topics(title,question,kind,created_at) VALUES(?,?,?,?)", (title, question, kind, db.now()))
+        topic_id = db.execute("INSERT INTO topics(title,question,kind,created_at,research_state) VALUES(?,?,?,?,'active')", (title, question, kind, db.now()))
+        from .ingest import discovery
+        discovery.request("topic",topic_id)
         return redirect(f"/topics/{topic_id}", "主题已保存，可以开始研究")
     except ValueError as error:
         return redirect("/topics", error=str(error))
@@ -412,6 +414,9 @@ def edit_topic(topic_id: RecordId, form=submitted):
     required("SELECT * FROM topics WHERE id=?", (topic_id,))
     try:
         db.execute("UPDATE topics SET title=?,question=? WHERE id=?", (text(form, "title", 160), text(form, "question", 3000), topic_id))
+        if db.one("SELECT id FROM topics WHERE id=? AND research_state='active'",(topic_id,)):
+            from .ingest import discovery
+            discovery.request("topic",topic_id)
         return redirect(f"/topics/{topic_id}", "关注方向已更新")
     except ValueError as error:
         return redirect(f"/topics/{topic_id}", error=str(error))

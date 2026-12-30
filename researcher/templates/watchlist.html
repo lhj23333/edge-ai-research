@@ -20,6 +20,16 @@
 <div class="layout-split">
   <div class="stack">
     <section class="panel">
+      <div class="panel-head"><h2>关注对象与信源覆盖</h2><a href="/admin/sources">审核候选信源</a></div>
+      <p class="panel-note">关注名单决定研究方向，已启用的信源负责采集。添加或修改关注内容后，联网模型会查找相关入口并采集一次。开启自动更新后，每周补充行业和关注对象的信源。</p>
+      <div class="list">{% for row in coverage %}<article class="list-item"><div class="list-row">
+        <strong>{{ row.title }}</strong><form action="/watchlist/discover" method="post">{{ token() }}
+        <input type="hidden" name="kind" value="{{ row.kind }}"><input type="hidden" name="id" value="{{ row.id }}">
+        <button class="button small" type="submit">查找信源</button></form></div>
+        <small>关联 {{ row.coverage }} 个已启用入口 · {{ row.pending }} 个待确认{% if row.next_check=='' %} · 等待联网模型执行{% elif station.auto_enabled and row.next_check %} · 下次检查 {{ row.next_check|localtime }}{% endif %}</small>
+      </article>{% endfor %}</div>
+    </section>
+    <section class="panel">
       <div class="panel-head"><h2>{{ icon('spark') }}AI 提议的关注对象</h2><form action="/watchlist/propose" method="post">{{ token() }}<button class="button small" type="submit">{{ icon('search') }}研究候选关注对象</button></form></div>
       <p class="panel-note">建议约 6 家厂商和 3 个专题；每项附原始资料。请核对后选择，可在下方手动补充。</p>
       <form action="/watchlist/confirm" method="post" class="stack-form section-space">{{ token() }}

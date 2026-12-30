@@ -11,6 +11,7 @@ KINDS["test_tools"] = "研究工具调用测试"
 KINDS["archive"] = "公开原文归档"
 KINDS["local_search"] = "本地语义检索"
 KINDS["industry"] = "产业资料核验"
+KINDS["source_discovery"] = "发现与验证信源"
 KINDS["briefing"] = "今日简报"
 KINDS["event_index"] = "事件向量索引更新"
 

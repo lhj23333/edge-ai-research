@@ -27,6 +27,11 @@ async def perform(task):
     elif task["kind"] == "industry":
         from .atlas_jobs import perform as collect_industry
         await collect_industry(task)
+        from .ingest import briefing
+        briefing.compose()
+    elif task["kind"] == "source_discovery":
+        from .ingest import discovery
+        await discovery.perform(task)
     elif task["kind"] == "feed":
         from .ingest.jobs import perform as perform_feed
         await perform_feed(task)

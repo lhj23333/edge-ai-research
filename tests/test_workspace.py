@@ -114,7 +114,7 @@ def test_historical_topic_schedule_stays_parked_until_explicitly_enabled(client,
     assert "历史定时计划已停用" in client.get(path).text
     assert client.post(path + "/schedule", data={"schedule": "weekly"}).status_code == 403
     tick()
-    assert not db.query("SELECT id FROM tasks")
+    assert db.query("SELECT kind,automatic FROM tasks")==[{"kind":"source_discovery","automatic":0}]
 
     fields = {"csrf": csrf, "schedule": "weekly", "schedule_time": "09:00", "weekday": 0}
     response = client.post(path + "/schedule", data={**fields, "action": "save"})
@@ -128,7 +128,7 @@ def test_historical_topic_schedule_stays_parked_until_explicitly_enabled(client,
     db.execute("UPDATE topic_research_schedules SET next_run=?", (due,))
     tick()
     tick()
-    tasks = db.query("SELECT * FROM tasks")
+    tasks = db.query("SELECT * FROM tasks WHERE kind='revise'")
     assert len(tasks) == 1
     task = tasks[0]
     assert task["kind"] == "revise" and task["automatic"] and task["topic_id"] == identifier
@@ -140,10 +140,10 @@ def test_historical_topic_schedule_stays_parked_until_explicitly_enabled(client,
     response = client.post(path + "/schedule", data={"csrf": csrf, "schedule": "manual"})
     assert "专题定向更新计划已停用" in response.text
     assert db.one("SELECT frequency,next_run FROM topic_research_schedules") == {"frequency": "weekly", "next_run": None}
-    assert db.one("SELECT status FROM tasks")["status"] == "cancelled"
+    assert db.one("SELECT status FROM tasks WHERE kind='revise'")["status"] == "cancelled"
     assert db.one("SELECT schedule,next_run FROM topics WHERE id=?", (identifier,)) == {"schedule": "weekly", "next_run": due}
     tick()
-    assert db.query("SELECT kind FROM tasks") == [{"kind": "revise"}]
+    assert db.query("SELECT kind FROM tasks WHERE kind!='source_discovery'") == [{"kind": "revise"}]
     assert "专题定向更新计划已启用" in client.post(path + "/schedule", data={**fields, "action": "enable"}).text
     assert client.post(f"/knowledge/{identifier}/archive", data={"csrf": csrf}, follow_redirects=False).status_code == 303
     assert db.one("SELECT next_run FROM topic_research_schedules")["next_run"] is None

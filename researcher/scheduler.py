@@ -45,10 +45,11 @@ def release_expired(checked):
 
 
 def tick():
-    from .ingest import briefing, health, jobs
+    from .ingest import briefing, discovery, health, jobs
     checked = db.now()
     release_expired(checked)
     station = db.one("SELECT * FROM station_settings WHERE id=1")
+    discovery.schedule(station["auto_enabled"])
     if not station["auto_enabled"]:
         return
     if not db.one("SELECT id FROM tasks WHERE kind='feed' AND status IN ('queued','running') LIMIT 1") and jobs.has_work(checked):
@@ -180,7 +181,7 @@ def schedule_event_research():
         with db.transaction() as connection:
             if not connection.execute("SELECT id FROM station_settings WHERE id=1 AND auto_enabled=1 AND watchlist_confirmed=1 AND sources_confirmed=1").fetchone():
                 return
-            if connection.execute("SELECT id FROM tasks WHERE status IN ('queued','running') LIMIT 1").fetchone():
+            if connection.execute("SELECT id FROM tasks WHERE status='running' OR (status='queued' AND kind!='source_discovery') LIMIT 1").fetchone():
                 return
             if any(spent >= limit for _, limit, spent in cost_windows(connection, limits, day)):
                 return

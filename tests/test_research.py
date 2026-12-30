@@ -640,7 +640,7 @@ def test_gap_automation_form_authorizes_pauses_and_resumes(client, csrf):
     path = f"/research/gaps/{gap_id}/automation"
     db.execute("UPDATE station_settings SET auto_enabled=1,watchlist_confirmed=1,sources_confirmed=1 WHERE id=1")
     tick()
-    assert not db.query("SELECT id FROM tasks")
+    assert not db.query("SELECT id FROM tasks WHERE kind='followup'")
     assert db.one("SELECT automatic_allowed FROM research_gaps WHERE id=?", (gap_id,)) == {"automatic_allowed": 0}
     assert client.post(path, data={"action": "enable"}).status_code == 403
     assert client.post(path, data={"csrf": csrf, "action": "enable"}, headers={"Origin": "https://hailo.ai"}).status_code == 403

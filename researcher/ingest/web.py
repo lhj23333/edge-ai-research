@@ -15,7 +15,7 @@ from ..industry import selection
 from ..listing import listing
 from ..service import STATES as TASK_STATES
 from ..web_ids import OptionalRecordId, RecordId, parse_record_id
-from . import benchmark, jobs
+from . import benchmark, discovery, jobs
 from .cluster import correct_assignment, queue_event_index, update_event
 from .collectors import (
     SOURCE_HAS_HISTORY,
@@ -78,8 +78,39 @@ def register(app, page, submitted, redirect, required, text):
     def source_page(request, draft=None, preview_rows=None, error=None, edit_id=0, archived=False):
         blank = {"key": "", "name": "", "kind": "rss", "tier": "T2", "url": "", "publisher": "", "category": "", "enabled": False}
         return page(request, "admin_sources.html", title="信源管理", sources=saved_sources(archived), edit_id=edit_id, archived=archived,
-                    draft=draft or blank,
+                    draft=draft or blank, labels=discovery.LABELS, candidates=discovery.candidates(), targets=discovery.targets(),
                     preview_rows=preview_rows, states=STATES, reasons=REASONS, error=error or request.query_params.get("error"))
+
+    @router.post("/admin/sources/inspect")
+    async def inspect_source(form=submitted):
+        try:
+            async with httpx.AsyncClient(timeout=30,trust_env=False) as client:
+                result = await discovery.inspect(client,text(form,"url",2500))
+            target = None
+            if form.get("target"):
+                target = next((r for r in discovery.targets() if f"{r['kind']}/{r['id']}"==form["target"]),None)
+                if not target:
+                    raise ValueError("关注对象已失效")
+            discovery.store(result,target,manual=True)
+            return redirect("/admin/sources","已核对地址，请检查候选信源")
+        except ITEM_ERRORS as error:
+            return redirect("/admin/sources",error=fetch_error(error) if isinstance(error,httpx.HTTPError) else message(error))
+
+    @router.post("/admin/candidates/{identifier}/{action}")
+    async def decide_source(identifier: RecordId,action: Literal["approve","official","reject","recheck"],form=submitted):
+        try:
+            if action=="reject":
+                discovery.reject(identifier)
+            elif action in {"approve","official"}:
+                discovery.activate(identifier,confirm_official=action=="official")
+            else:
+                row = required("SELECT * FROM source_candidates WHERE id=?",(identifier,))
+                async with httpx.AsyncClient(timeout=30,trust_env=False) as client:
+                    result = await discovery.inspect(client,row["url"])
+                discovery.store(result,manual=True)
+            return redirect("/admin/sources","信源状态已更新")
+        except ITEM_ERRORS as error:
+            return redirect("/admin/sources",error=fetch_error(error) if isinstance(error,httpx.HTTPError) else message(error))
 
     @router.get("/admin/sources")
     def sources(request: Request, edit: OptionalRecordId = None, archived: bool = False):
