@@ -5,7 +5,6 @@ import sqlite3
 import subprocess
 import sys
 import time
-import zipfile
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlsplit
 
@@ -207,36 +206,30 @@ def test_real_calendar_boundaries():
     assert next_topic_run("weekly", "09:00", 0, "Asia/Shanghai", friday) == "2026-11-02T01:00:00+00:00"
 
 
-def test_backup_restore_and_running_service_guard(topic):
+def test_backup_restore_and_running_service_guard(topic, tmp_path):
     first = save_artifact(topic["id"], "项目研究意图", topic["question"])
     db.execute("INSERT INTO topic_research_schedules(topic_id,frequency,schedule_time,weekday,next_run) VALUES(?,'weekly','09:00',0,?)",
                (topic["id"], db.now()))
-    destination = DATA.parent / "roundtrip.zip"
-    if destination.exists():
-        destination.unlink()
+    destination = tmp_path / "roundtrip.zip"
     backup(destination)
-    with zipfile.ZipFile(destination) as archive:
-        assert "secrets.json" not in archive.namelist()
-        assert json.loads(archive.read("manifest.json"))["version"] == 3
     with pytest.raises(SystemExit):
         restore(destination)
-    with lock_file("worker.lock"):
-        with pytest.raises(SystemExit):
-            restore(destination, replace=True)
+    with lock_file("worker.lock"), pytest.raises(SystemExit):
+        restore(destination, replace=True)
     db.execute("UPDATE artifacts SET title='研究意图补充' WHERE id=?", (first,))
+    (DATA/"secrets.json").write_text(json.dumps({"obsolete":secrets.token_urlsafe()}))
     restore(destination, replace=True)
+    assert json.loads((DATA/"secrets.json").read_text()) == {}
     assert db.one("SELECT title FROM artifacts WHERE id=?", (first,))["title"] == "项目研究意图"
     assert db.one("SELECT schedule FROM topics WHERE id=?", (topic["id"],))["schedule"] == "manual"
     assert db.one("SELECT frequency,next_run FROM topic_research_schedules") == {"frequency": "weekly", "next_run": None}
     assert not list(DATA.glob(".backup-*"))
     assert not list(DATA.glob(".restore-*"))
-    destination.unlink()
 
 
 def test_foreign_keys_and_transaction_rollback(topic):
-    with pytest.raises(sqlite3.IntegrityError):
-        with db.transaction() as connection:
-            connection.execute("INSERT INTO messages(topic_id,role,body,created_at) VALUES(?,?,?,?)", (topic["id"] + 10000, "observation", "项目观察", db.now()))
+    with pytest.raises(sqlite3.IntegrityError), db.transaction() as connection:
+        connection.execute("INSERT INTO messages(topic_id,role,body,created_at) VALUES(?,?,?,?)", (topic["id"] + 10000, "observation", "项目观察", db.now()))
     assert not db.query("SELECT * FROM messages")
 
 

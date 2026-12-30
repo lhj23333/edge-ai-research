@@ -1,5 +1,6 @@
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import shutil
@@ -10,11 +11,23 @@ import sys
 import tempfile
 import time
 import zipfile
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 from . import db
-from .config import DATA, ROOT, CostSettings, Limits, Profile, ResearchSettings, config_lock, prepare_data, read_json, stored_routes, write_json
+from .config import (
+    DATA,
+    ROOT,
+    CostSettings,
+    Limits,
+    Profile,
+    ResearchSettings,
+    config_lock,
+    prepare_data,
+    read_json,
+    stored_routes,
+    write_json,
+)
 
 
 def lock_file(name):
@@ -63,28 +76,131 @@ def run(port):
         raise SystemExit(1)
 
 
+def file_digest(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def backup(destination, include_secrets=False):
     destination = Path(destination).resolve()
     if destination.exists():
         raise SystemExit("备份目标已存在，请选择新文件名")
-    db.initialize()
+    source = DATA / "researcher.sqlite3"
+    if not source.is_file():
+        raise SystemExit("数据目录没有可备份的数据库")
     with config_lock(), tempfile.TemporaryDirectory(prefix=".backup-", dir=DATA) as staging:
-        connection = db.connect()
         snapshot_path = Path(staging) / "researcher.sqlite3"
-        snapshot = sqlite3.connect(snapshot_path)
-        try:
+        with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as connection, closing(sqlite3.connect(snapshot_path)) as snapshot:
             connection.backup(snapshot)
-        finally:
-            connection.close()
-            snapshot.close()
-        descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(descriptor, "wb") as handle, zipfile.ZipFile(handle, "w", zipfile.ZIP_DEFLATED) as archive:
-            archive.write(snapshot_path, "researcher.sqlite3")
-            archive.writestr("config.json", json.dumps(read_json("config.json", {}), ensure_ascii=False))
-            archive.writestr("manifest.json", json.dumps({"version": 3, "created_at": db.now(), "includes_secrets": include_secrets}))
-            if include_secrets:
-                archive.writestr("secrets.json", json.dumps(read_json("secrets.json", {})))
+            db.verify(snapshot, versions=db.SUPPORTED_VERSIONS)
+        files = [snapshot_path]
+        for name in (["config.json", "secrets.json"] if include_secrets else ["config.json"]):
+            write_json(name, read_json(name, {}), directory=Path(staging))
+            files.append(Path(staging) / name)
+        manifest = {"version": 4, "created_at": db.now(), "includes_secrets": include_secrets,
+                    "sha256": {path.name: file_digest(path) for path in files}}
+        if sum(path.stat().st_size for path in files) + len(json.dumps(manifest)) > 8_000_000_000:
+            raise SystemExit("备份超过 8 GB 的恢复限制")
+        with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".backup-") as output:
+            with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+                for path in files:
+                    archive.write(path, path.name)
+                archive.writestr("manifest.json", json.dumps(manifest))
+            output.flush()
+            os.fsync(output.fileno())
+            os.link(output.name, destination)
     print(f"备份已保存：{destination}；{'包含密钥，请妥善保管' if include_secrets else '不包含 API 密钥'}")
+
+
+def prepare_restore(source, staging):
+    from .task_state import pause_imported_tasks
+
+    with zipfile.ZipFile(source) as archive:
+        names = archive.namelist()
+        if len(set(names)) != len(names) or not {"researcher.sqlite3", "config.json", "manifest.json"} <= set(names):
+            raise ValueError("备份条目缺失或重复")
+        if sum(info.file_size for info in archive.infolist()) > 8_000_000_000:
+            raise ValueError("备份超过 8 GB 的恢复限制")
+        if any(info.file_size > 16_000_000 for info in archive.infolist() if info.filename != "researcher.sqlite3"):
+            raise ValueError("备份配置超过大小限制")
+        manifest = json.loads(archive.read("manifest.json"))
+        if not isinstance(manifest, dict) or manifest.get("version") not in (3, 4):
+            raise ValueError("备份版本不受支持")
+        legacy = manifest["version"] == 3
+        if legacy and set(manifest) != {"version", "created_at", "includes_secrets"}:
+            raise ValueError("旧版备份清单格式错误")
+        secrets = manifest.get("includes_secrets", False)
+        if not isinstance(secrets, bool) or secrets != ("secrets.json" in names):
+            raise ValueError("密钥文件与备份清单不一致")
+        files = {"researcher.sqlite3", "config.json"}
+        if secrets:
+            files.add("secrets.json")
+        if set(names) != files | {"manifest.json"} or (not legacy and set(manifest["sha256"]) != files):
+            raise ValueError("备份文件与摘要清单不匹配")
+        for name in sorted(files):
+            path = staging / name
+            with archive.open(name) as stream, path.open("xb") as output:
+                shutil.copyfileobj(stream, output)
+            if not legacy and manifest["sha256"][name] != file_digest(path):
+                raise ValueError(f"备份文件校验失败（{name}）")
+    config = json.loads((staging / "config.json").read_bytes())
+    CostSettings.model_validate(config)
+    Limits(**config.get("limits", {}))
+    ResearchSettings(**config.get("research", {}))
+    routes = config["model_routes"] = stored_routes(config.get("model_routes"))
+    profiles = {}
+    for item in config.get("profiles", []):
+        profile = Profile(**item)
+        if profile.id in profiles:
+            raise ValueError("模型配置编号重复")
+        profiles[profile.id] = profile
+        item.update(chat_verified=None, search_verified=None, tools_verified=None)
+    references = [config.get("active_profile")] + [route.get("profile_id") for route in routes.values()]
+    if any(identifier and identifier not in profiles for identifier in references):
+        raise ValueError("备份引用了不存在的模型配置")
+    keys = json.loads((staging / "secrets.json").read_bytes()) if secrets else {}
+    if not isinstance(keys, dict) or any(
+        key not in profiles or profiles[key].transport != "api" or not isinstance(value, str)
+        or not value.strip() or len(value) > 2000 or "\n" in value or "\r" in value for key, value in keys.items()
+    ):
+        raise ValueError("备份中的密钥配置无效")
+    write_json("config.json", config, directory=staging)
+    write_json("secrets.json", keys, directory=staging)
+    with closing(sqlite3.connect(staging / "researcher.sqlite3")) as snapshot:
+        snapshot.row_factory = sqlite3.Row
+        snapshot.execute("PRAGMA foreign_keys=ON")
+        db.verify(snapshot, versions=(15,) if legacy else db.SUPPORTED_VERSIONS)
+        if legacy:
+            print("旧版备份没有 SHA-256 清单，已核对 ZIP 完整性、配置和数据库。", file=sys.stderr)
+        db.migrate(snapshot)
+        pause_imported_tasks(snapshot, "从备份恢复，任务没有自动重试")
+        snapshot.commit()
+        db.verify(snapshot)
+        snapshot.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    (staging / "researcher.sqlite3").chmod(0o600)
+
+
+def replace_data(staging):
+    previous = staging / "previous"
+    previous.mkdir(mode=0o700)
+    files = ("researcher.sqlite3", "config.json", "secrets.json")
+    sidecars = ("researcher.sqlite3-wal", "researcher.sqlite3-shm", "researcher.sqlite3-journal",
+                "search.sqlite3", "search.sqlite3-wal", "search.sqlite3-shm", "search.sqlite3-journal")
+    with ExitStack() as rollback:
+        for name in files + sidecars:
+            current = DATA / name
+            if current.exists():
+                if not current.is_file():
+                    raise ValueError(f"数据文件路径异常（{name}）")
+                current.replace(previous / name)
+                rollback.callback((previous / name).replace, current)
+        for name in files:
+            (staging / name).replace(DATA / name)
+            rollback.callback((DATA / name).replace, staging / name)
+        rollback.pop_all()
 
 
 def restore(source, replace=False):
@@ -96,60 +212,13 @@ def restore(source, replace=False):
         stack.enter_context(config_lock())
         staging = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".restore-", dir=DATA)))
         destination = DATA / "researcher.sqlite3"
-        if destination.exists() and not replace:
-            raise SystemExit("数据目录已有数据库；确认替换时请使用 --replace，并先备份")
-        with zipfile.ZipFile(source) as archive:
-            if sum(info.file_size for info in archive.infolist()) > 8_000_000_000:
-                raise SystemExit("备份超过 8 GB 的恢复限制")
-            manifest = json.loads(archive.read("manifest.json"))
-            if manifest["version"] != 3:
-                raise SystemExit("备份版本不受支持")
-            snapshot_path = staging / "researcher.sqlite3"
-            with archive.open("researcher.sqlite3") as source_file, snapshot_path.open("wb") as output_file:
-                shutil.copyfileobj(source_file, output_file)
-            config = json.loads(archive.read("config.json"))
-            CostSettings.model_validate(config)
-            Limits(**config.get("limits", {}))
-            ResearchSettings(**config.get("research", {}))
-            stored_routes(config.get("model_routes", {}))
-            for item in config.get("profiles", []):
-                Profile(**item)
-                item["chat_verified"] = None
-                item["search_verified"] = None
-                item["tools_verified"] = None
-            keys = json.loads(archive.read("secrets.json")) if manifest.get("includes_secrets") else None
-        snapshot = sqlite3.connect(snapshot_path)
+        if not replace and any(path.exists() for path in (destination, DATA / "config.json", DATA / "secrets.json")):
+            raise SystemExit("数据目录已有数据库或配置，请先备份并使用 --replace 确认替换")
         try:
-            version = snapshot.execute("PRAGMA user_version").fetchone()[0]
-            if snapshot.execute("PRAGMA integrity_check").fetchone()[0] != "ok" or version != db.SCHEMA_VERSION:
-                raise SystemExit("备份数据库完整性或版本检查未通过")
-            if snapshot.execute("PRAGMA foreign_key_check").fetchall():
-                raise SystemExit("备份数据库关联检查未通过")
-            snapshot.execute("UPDATE tasks SET status='interrupted',error='从备份恢复，任务没有自动重试' WHERE status IN ('queued','running')")
-            snapshot.execute("UPDATE topics SET schedule='manual',next_run=NULL")
-            snapshot.execute("UPDATE station_settings SET auto_enabled=0,next_run=NULL,last_status='never',last_error='' WHERE id=1")
-            snapshot.execute("UPDATE research_sessions SET status='interrupted' WHERE status='running'")
-            snapshot.execute("UPDATE research_gaps SET status='deferred' WHERE status='running'")
-            snapshot.execute("UPDATE feed_runs SET status='interrupted',error='从备份恢复',finished_at=? WHERE status='running'", (db.now(),))
-            snapshot.execute("UPDATE topic_research_schedules SET next_run=NULL")
-            snapshot.execute("UPDATE topic_retry_quotas SET status='finished' WHERE status='active'")
-            snapshot.execute("UPDATE usage SET status='interrupted' WHERE status='reserved'")
-            snapshot.execute("DELETE FROM runtime")
-            snapshot.commit()
-            target = sqlite3.connect(destination)
-            try:
-                snapshot.backup(target)
-            finally:
-                target.close()
-        finally:
-            snapshot.close()
-        destination.chmod(0o600)
-        write_json("config.json", config)
-        for name in ("search.sqlite3", "search.sqlite3-wal", "search.sqlite3-shm"):
-            (DATA / name).unlink(missing_ok=True)
-        if keys is not None:
-            write_json("secrets.json", keys)
-    db.initialize()
+            prepare_restore(source, staging)
+        except (ValueError, TypeError, KeyError, AttributeError, zipfile.BadZipFile, sqlite3.Error) as error:
+            raise SystemExit(f"备份校验失败（{type(error).__name__}），原有数据未更改") from error
+        replace_data(staging)
     print("数据已恢复。自动研究已暂停，请检查模型密钥、重新测试连接并确认调度。")
 
 
