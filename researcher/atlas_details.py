@@ -66,10 +66,6 @@ def aliases(item):
     names = [a["name"] for a in item["aliases"]]
     names.extend(r["name"] for r in db.query("""SELECT a.name FROM entity_aliases a JOIN entities e ON e.id=a.entity_id
         WHERE coalesce(e.canonical_entity_id,e.id)=?""", (item["id"],)))
-    if item["kind"] == "厂商":
-        for brand, others in atlas.CATALOG.get("vendor_aliases", {}).items():
-            if item["normalized_name"] in {station.entity_key(n) for n in [brand, *others]}:
-                names.extend([brand, *others])
     return list(dict.fromkeys(n for n in names if n != item["name"]))
 
 

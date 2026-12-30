@@ -30,7 +30,7 @@ def rock():
     return doc, identifier, item
 
 
-def test_trace_and_compare_real_board(client, rock):
+def test_trace_and_compare_real_board(client, csrf, rock):
     _, identifier, item = rock
     quote = "智核 DX-M1 / DX-M1M 产品目前实测可以搭配瑞莎多款单板计算机 (SBC) 使用。\n瑞莎兼容主板（实测）\n- ROCK 5A\n- ROCK 5B"
     _, chunk = source_chunk("Radxa 兼容", quote)
@@ -71,6 +71,12 @@ def test_trace_and_compare_real_board(client, rock):
     panorama = client.post("/api/industry/network", json={}).json()
     assert next(n for n in panorama["nodes"] if n["kind"] == "加速模组")["count"] == 2
     board = next(n["id"] for n in graph["nodes"] if n["name"] == "ROCK 5B")
+    radxa = station.entity("厂商", "Radxa")
+    stamp = db.one("SELECT updated_at FROM entities WHERE id=?", (radxa,))["updated_at"]
+    res_alias = client.post("/api/industry/edits", data={
+        "csrf": csrf, "action": "alias", "id": radxa, "alias": "瑞莎", "stamp": stamp,
+    })
+    assert "厂商别名已更新" in res_alias.text
     assert station.entity("单板计算机", "ROCK 5B", brand="Radxa") == board
     assert station.entity("厂商", "Radxa") == station.entity("厂商", "瑞莎")
     assert client.get("/api/industry/search?q=瑞莎&kind=厂商").json()["total"] == 1
@@ -210,6 +216,20 @@ def test_queue_only_accepts_current_original(rock):
         atlas_jobs.queue_version(c, version)
     assert db.one("SELECT status FROM facts WHERE id=?", (identifier,))["status"] == "pending"
     assert db.one("SELECT count(*) n FROM document_versions WHERE document_id=?", (doc,))["n"] == 2
+
+
+def test_completed_specs_reuse_task_for_current_rules(rock):
+    _, _, item = rock
+    version = db.one("SELECT version_id FROM document_chunks WHERE id=?", (item.chunk_id,))["version_id"]
+    # 已完成的队列条目作为测试输入，重复提交必须在解析模型路由之前返回。
+    with db.transaction() as c:
+        task = c.execute("""INSERT INTO tasks(kind,status,profile_id,profile_fingerprint,provider,model,created_at)
+                            VALUES('industry','success','','','','',?)""", (db.now(),)).lastrowid
+        c.execute("""INSERT INTO industry_queue(version_id,rules,status,task_id)
+                     VALUES(?,?,'done',?)""", (version, atlas_jobs.SPEC_RULES, task))
+    assert atlas_jobs.enqueue(version=version, specs_only=True) == task
+    assert db.one("SELECT count(*) n FROM tasks")["n"] == 1
+    assert not db.query("SELECT id FROM usage")
 
 
 def test_map_identity_and_versions(client, csrf):

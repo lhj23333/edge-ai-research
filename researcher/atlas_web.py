@@ -319,6 +319,10 @@ def register(app, page, submitted, redirect, text):
               JOIN document_versions v ON v.id=c.document_version_id JOIN documents d ON d.id=v.document_id
               WHERE f.subject=? AND v.content_hash=d.content_hash AND f.status!='rejected'
               GROUP BY f.id,v.id ORDER BY v.id DESC,f.id""",(item["id"],))
+        item["alias_records"] = db.query(
+            """SELECT DISTINCT name,normalized_name FROM entity_aliases WHERE origin='' AND entity_id IN
+               (SELECT id FROM entities WHERE coalesce(canonical_entity_id,id)=?) ORDER BY name""", (item["id"],)
+        )
         return page(
             request, "industry_entity.html", title=item["name"], item=item, offset=offset, products=atlas.PRODUCTS
         )
@@ -377,6 +381,11 @@ def register(app, page, submitted, redirect, text):
         action = form.get("action")
         try:
             with db.transaction() as c:
+                if action in {"alias", "remove_alias"}:
+                    identifier = parse_record_id(form.get("id"))
+                    atlas.edit_vendor_alias(c, identifier, text(form, "alias", 120),
+                                            remove=action == "remove_alias", stamp=form.get("stamp"))
+                    return redirect(f"/map/entity/{identifier}", "厂商别名已更新")
                 if action in {"classify", "review_case"}:
                     identifier = parse_record_id(form.get("id"))
                     reason = text(form, "reason", 600)
