@@ -4,7 +4,7 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
-from . import atlas, atlas_catalog, atlas_jobs, atlas_network, continuity, db, station
+from . import atlas, atlas_catalog, atlas_jobs, atlas_model, atlas_network, continuity, db, station
 from . import atlas_queries as queries
 from .web_ids import OptionalRecordId, RecordId, parse_record_id
 
@@ -22,6 +22,21 @@ VIEWS = {
     "sources": "资料维护",
     "missing": "待补充",
 }
+
+
+class EcosystemQuery(atlas.Strict):
+    evidence: Literal["published", "verified", "no_conflict"] = "published"
+    q: str = ""
+
+
+class AtlasQuery(EcosystemQuery):
+    chip_role: Literal["discrete", "all", "host"] = "discrete"
+    scope: Literal["all", "integrated", "hardware_and_scheme", "commercial", "compat"] = "all"
+    include_pending: bool = False
+    task: str = ""
+    software: str = ""
+    stage: str = ""
+    host: str = ""
 
 
 def parameters(
@@ -113,6 +128,14 @@ def register(app, page, submitted, redirect, text):
     @router.get("/overview")
     def overview():
         return queries.overview()
+
+    @router.get("/atlas")
+    def atlas_data(query: Annotated[AtlasQuery, Query()]):
+        return atlas_model.build_atlas(**query.model_dump())
+
+    @router.get("/ecosystem")
+    def ecosystem_data(query: Annotated[EcosystemQuery, Query()]):
+        return atlas_model.build_ecosystem(**query.model_dump())
 
     @router.get("/search")
     def search(options=options_param):
