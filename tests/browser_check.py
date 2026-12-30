@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / ".work"
 URL = "http://127.0.0.1:18765"
 PAGES = ("/", "/updates", "/map", "/map?view=vendor", "/map?view=compare", "/map?view=sources", "/map?view=review", "/map?view=market", "/map?view=deployment", "/evidence", "/questions", "/research",
-         "/personal", "/watchlist", "/settings", "/tasks", "/topics", "/library",
+         "/briefings", "/evidence?view=documents", "/personal", "/watchlist", "/settings", "/tasks", "/topics", "/library",
          "/admin/sources", "/admin/funnel", "/admin/eval")
 
 

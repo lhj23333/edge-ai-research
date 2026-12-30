@@ -19,6 +19,11 @@ async def perform(task):
     if task.get("session_id") and task["kind"] in {"interactive", "onboard", "question", "revise", "followup", "event_research"}:
         from .research_engine import perform as perform_research
         await perform_research(task)
+        from .ingest import briefing
+        briefing.compose()
+    elif task["kind"] in {"archive", "local_search"}:
+        from .archive import perform as perform_archive
+        await perform_archive(task)
     elif task["kind"] == "industry":
         from .atlas_jobs import perform as collect_industry
         await collect_industry(task)

@@ -2,10 +2,11 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
-from . import atlas, db, knowledge as evidence_store, research, station
+from . import atlas, db, research, station
+from . import knowledge as evidence_store
 from .config import settings
 from .industry import selection
 from .ingest import briefing, jobs
@@ -15,7 +16,7 @@ from .listing import listing
 from .providers import ResearchError, Source, usage_day_bounds
 from .research_models import FACT_LABELS
 from .scheduler import next_run, pause_topic_schedule
-from .service import usage_summary
+from .service import task_documents, usage_summary
 from .web_ids import OptionalRecordId, RecordId, parse_record_id
 
 LABEL_ORDER = ("公开披露", "厂商宣称", "分析判断", "待核实")
@@ -140,11 +141,11 @@ def dashboard_context():
     }
 
 
-def register(app, page, form_data, redirect, required, text):
+def register(app, page, submitted, redirect, required, text):
     router = APIRouter()
 
     @router.post("/reading/visit")
-    def reading_visit(form=Depends(form_data)):
+    def reading_visit(form=submitted):
         now = datetime.now(timezone.utc)
         try:
             visit_at, feed_at = (datetime.fromisoformat(value).astimezone(timezone.utc) if value else None
@@ -159,7 +160,7 @@ def register(app, page, form_data, redirect, required, text):
         return JSONResponse({"status": "saved"})
 
     @router.post("/tasks/{task_id}/retry")
-    def retry_task(task_id: RecordId, form=Depends(form_data)):
+    def retry_task(task_id: RecordId, form=submitted):
         try:
             research.retry(task_id)
             return redirect(f"/tasks/{task_id}", "任务将继续使用原有调用额度")
@@ -171,14 +172,14 @@ def register(app, page, form_data, redirect, required, text):
         return page(request, "watchlist.html", title="关注与更新设置", station=station.status(), proposals=db.query("SELECT p.*,d.title AS document_title,d.url AS document_url FROM watchlist_proposals p LEFT JOIN documents d ON d.id=p.document_id ORDER BY p.kind,p.id"), entities=db.query("SELECT * FROM entities WHERE followed=1 ORDER BY kind,name"), topics=db.query("SELECT * FROM topics WHERE research_state='active' ORDER BY id"))
 
     @router.post("/watchlist/propose")
-    def propose(form=Depends(form_data)):
+    def propose(form=submitted):
         try:
             return redirect(f"/tasks/{research.enqueue('onboard')}")
         except ValueError as error:
             return redirect("/watchlist", error=str(error))
 
     @router.post("/watchlist/confirm")
-    def confirm_watchlist(form=Depends(form_data)):
+    def confirm_watchlist(form=submitted):
         try:
             selected = {parse_record_id(value) for value in form.getlist("proposal_id")}
             if not selected and not db.one("SELECT id FROM entities WHERE followed=1 AND state='active' LIMIT 1") and not db.one("SELECT id FROM topics WHERE research_state='active' LIMIT 1"):
@@ -212,7 +213,7 @@ def register(app, page, form_data, redirect, required, text):
             return redirect("/watchlist", error=str(error))
 
     @router.post("/watchlist/add")
-    def add_watch(form=Depends(form_data)):
+    def add_watch(form=submitted):
         try:
             kind = text(form, "kind", 20)
             name = text(form, "name", 160)
@@ -234,7 +235,7 @@ def register(app, page, form_data, redirect, required, text):
             return redirect("/watchlist", error=str(error))
 
     @router.post("/watchlist/automation")
-    def automation(form=Depends(form_data)):
+    def automation(form=submitted):
         try:
             enabled = str(form.get("enabled")) == "yes"
             if enabled and not db.one("SELECT id FROM feed_sources WHERE enabled=1 LIMIT 1"):
@@ -248,7 +249,7 @@ def register(app, page, form_data, redirect, required, text):
             return redirect("/watchlist", error=str(error))
 
     @router.post("/updates/collect")
-    def collect_updates(form=Depends(form_data)):
+    def collect_updates(form=submitted):
         try:
             return redirect(f"/tasks/{jobs.enqueue()}")
         except ValueError as error:
@@ -319,7 +320,7 @@ def register(app, page, form_data, redirect, required, text):
                     runs=db.query("SELECT r.*,s.name FROM feed_runs r JOIN feed_sources s ON s.id=r.source_id ORDER BY r.id DESC LIMIT 8"))
 
     @router.post("/updates/manual")
-    def manual_event(form=Depends(form_data)):
+    def manual_event(form=submitted):
         try:
             title = text(form, "title", 180)
             what = text(form, "what_happened", 700)
@@ -362,7 +363,7 @@ def register(app, page, form_data, redirect, required, text):
                     latest_research=db.one("SELECT id,session_id,status FROM tasks WHERE kind='event_research' AND json_extract(job_json,'$.target_id')=? ORDER BY id DESC LIMIT 1", (event_id,)))
 
     @router.post("/events/{event_id}/research")
-    def research_event(event_id: RecordId, form=Depends(form_data)):
+    def research_event(event_id: RecordId, form=submitted):
         required("SELECT id FROM events WHERE id=?", (event_id,))
         try:
             task_id = research.enqueue_event(event_id)
@@ -372,27 +373,41 @@ def register(app, page, form_data, redirect, required, text):
             return redirect(f"/events/{event_id}", error=str(error))
 
     @router.get("/evidence", response_class=HTMLResponse)
-    def evidence(request: Request, q: str = "", label: str = ""):
+    def evidence(request: Request, q: str = "", label: str = "", p: RecordId = 1, view: str = "claims", history: bool = False):
+        from .archive import document_list
+        if view=="documents":
+            documents,pager = document_list(q.strip()[:200],history,p)
+            return page(request,"evidence.html",title="原文与证据",view=view,q=q,history=history,
+                        documents=evidence_store.document_access(documents),pager=pager)
         args = []
         where = []
         if q:
-            where.append("(c.statement LIKE ? OR d.title LIKE ? OR d.url LIKE ?)")
-            args.extend(["%" + q[:100] + "%"] * 3)
+            where.append("(instr(lower(c.statement),?) OR instr(lower(c.excerpt),?) OR instr(lower(d.title),?) OR instr(lower(d.url),?))")
+            args.extend([q[:200].lower()] * 4)
         search = ("WHERE " + " AND ".join(where) if where else "", tuple(args))
         if label:
             where.append("c.label=?")
             args.append(label)
-        claims = db.query(f"SELECT c.*,d.title AS document_title,d.url,d.published_at,d.last_fetched_at,d.extent,{CLAIM_CHUNK} FROM claims c JOIN documents d ON d.id=c.document_id " + ("WHERE " + " AND ".join(where) if where else "") + " ORDER BY c.id DESC LIMIT 150", tuple(args))
+        claims, pager = listing("/evidence", p, {"q": q, "label": label},
+                                f"c.*,d.title AS document_title,d.url,d.published_at,d.last_fetched_at,d.extent,{CLAIM_CHUNK}",
+                                "FROM claims c JOIN documents d ON d.id=c.document_id " + ("WHERE " + " AND ".join(where) if where else ""),
+                                args, "c.id DESC")
         label_counts = {row["label"]: row["n"] for row in db.query("SELECT c.label,count(*) AS n FROM claims c JOIN documents d ON d.id=c.document_id " + search[0] + " GROUP BY c.label", search[1])}
-        documents = evidence_store.document_access(db.query("SELECT * FROM documents ORDER BY id DESC LIMIT 30"))
-        return page(request, "evidence.html", title="证据管理", claims=evidence_store.document_access(claims), documents=documents, q=q, label=label, labels=LABEL_ORDER, label_counts=label_counts)
+        documents = evidence_store.document_access(db.query(
+            "SELECT id,title,url,extent,last_fetched_at FROM documents WHERE :q='' OR instr(lower(title),:q) "
+            "OR instr(lower(url),:q) OR instr(lower(content),:q) ORDER BY id DESC LIMIT 30", {"q": q[:200].lower()}))
+        return page(request, "evidence.html", title="证据管理", claims=evidence_store.document_access(claims), pager=pager,
+                    documents=documents, q=q, label=label, labels=LABEL_ORDER, label_counts=label_counts)
 
     @router.get("/documents/{document_id}", response_class=HTMLResponse)
     def document_page(request: Request, document_id: RecordId, version: OptionalRecordId = None):
         document = required("SELECT * FROM documents WHERE id=?", (document_id,))
-        selected = required("SELECT * FROM document_versions WHERE id=? AND document_id=?", (version, document_id)) if version else db.one("SELECT * FROM document_versions WHERE document_id=? ORDER BY CASE WHEN extent LIKE '%原文%' THEN 0 ELSE 1 END,id DESC LIMIT 1", (document_id,))
+        selected = required("SELECT * FROM document_versions WHERE id=? AND document_id=?", (version, document_id)) if version else db.one(
+            "SELECT * FROM document_versions WHERE document_id=? ORDER BY (content_hash=?) DESC,id DESC LIMIT 1",
+            (document_id, document["content_hash"]))
         if selected:
-            document.update(content=selected["content"], extent=selected["extent"], verification=selected["verification"], last_fetched_at=selected["fetched_at"])
+            document.update(content=selected["content"], extent=selected["extent"], verification=selected["verification"],
+                            verified_at=selected["verified_at"], last_fetched_at=selected["fetched_at"])
         versions = db.query("SELECT id,extent,fetched_at,verification,content_hash FROM document_versions WHERE document_id=? ORDER BY id DESC", (document_id,))
         claims = db.query(f"SELECT c.*,d.title AS document_title,d.url,d.published_at,d.last_fetched_at,d.extent,{CLAIM_CHUNK} FROM claims c JOIN documents d ON d.id=c.document_id WHERE c.document_id=? ORDER BY c.id DESC", (document_id,))
         chunks = db.query("SELECT * FROM document_chunks WHERE version_id=? ORDER BY position", (selected["id"],)) if selected else []
@@ -408,7 +423,7 @@ def register(app, page, form_data, redirect, required, text):
         return Response(snapshot["body"], media_type=snapshot["content_type"], headers={"Content-Disposition": f'attachment; filename="source-{document_id}-v{snapshot["version_id"]}.{extension}"'})
 
     @router.post("/claims/{claim_id}/verify")
-    def verify_claim(claim_id: RecordId, form=Depends(form_data)):
+    def verify_claim(claim_id: RecordId, event_id: OptionalRecordId = None, form=submitted):
         claim = required("SELECT * FROM claims WHERE id=?", (claim_id,))
         choice = str(form.get("verification"))
         if choice not in {"人工核对原网页摘录", "人工核对发现不符", "待核实"}:
@@ -465,7 +480,7 @@ def register(app, page, form_data, redirect, required, text):
                     events=events, cases=cases)
 
     @router.post("/knowledge/{topic_id}/archive")
-    def archive_topic(topic_id: RecordId, form=Depends(form_data)):
+    def archive_topic(topic_id: RecordId, form=submitted):
         required("SELECT id FROM topics WHERE id=?", (topic_id,))
         with db.transaction() as connection:
             connection.execute("UPDATE topics SET research_state='archived',schedule='manual',next_run=NULL WHERE id=?", (topic_id,))
@@ -473,7 +488,7 @@ def register(app, page, form_data, redirect, required, text):
         return redirect("/map", "专题已归档，判断历史仍可查阅")
 
     @router.post("/knowledge/{topic_id}/revise")
-    def revise_knowledge(topic_id: RecordId, form=Depends(form_data)):
+    def revise_knowledge(topic_id: RecordId, form=submitted):
         topic = required("SELECT id,title,question,research_state FROM topics WHERE id=?", (topic_id,))
         path = f"/knowledge/{topic_id}"
         try:
@@ -538,7 +553,7 @@ def register(app, page, form_data, redirect, required, text):
         return page(request, "questions.html", title="定向研究", target_kind=target_kind, target_id=target_id, event_id=event["id"] if event else None, claim_id=claim_id if claim else None, action=action, prefill=prefill, topics=db.query("SELECT id,title FROM topics WHERE research_state='active' OR id=? ORDER BY title", (target_id if target_kind == "topic" else None,)), entities=db.query("SELECT id,name,kind FROM entities WHERE state!='archived' OR id=? ORDER BY kind,name", (target_id if target_kind == "entity" else None,)), notes=notes, questions=db.query("SELECT * FROM research_questions ORDER BY id DESC LIMIT 30"))
 
     @router.post("/questions")
-    def create_question(form=Depends(form_data)):
+    def create_question(form=submitted):
         question_id = None
         try:
             target_kind = text(form, "target_kind", 20)
@@ -567,14 +582,12 @@ def register(app, page, form_data, redirect, required, text):
             for note_id in note_ids:
                 if not db.one("SELECT id FROM annotations WHERE id=? AND archived=0", (note_id,)):
                     raise ValueError("选中的个人笔记不存在")
-            job = {"target_kind": target_kind, "target_id": target_id, "purpose": purpose, "main_question": main, "subquestions": subquestions, "conditions": conditions, "completion": completion, "selected_note_ids": note_ids}
             needs_input = purpose == "部署决策" and not conditions.get("scenario")
             timestamp = db.now()
             question_id = db.execute("INSERT INTO research_questions(target_kind,target_id,purpose,main_question,subquestions_json,conditions_json,selected_note_ids_json,completion,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)", (target_kind, target_id, purpose, main, station.encode(subquestions), station.encode(conditions), station.encode(note_ids), completion, "needs_input" if needs_input else "ready", timestamp, timestamp))
             if needs_input:
                 return redirect(f"/questions/{question_id}", "部署问题需要补充应用场景后才能检索")
-            task_id = research.enqueue("question", job)
-            db.execute("UPDATE research_questions SET task_id=?,status='running',updated_at=? WHERE id=?", (task_id, db.now(), question_id))
+            research.start_question(question_id)
             return redirect(f"/questions/{question_id}")
         except (ValueError, TypeError) as error:
             return redirect(f"/questions/{question_id}" if question_id else "/questions", error=str(error))
@@ -583,36 +596,32 @@ def register(app, page, form_data, redirect, required, text):
     def question_page(request: Request, question_id: RecordId):
         item = required("SELECT * FROM research_questions WHERE id=?", (question_id,))
         task = db.one("SELECT * FROM tasks WHERE id=?", (item["task_id"],)) if item["task_id"] else None
-        documents = db.query("SELECT d.* FROM documents d JOIN document_task_links l ON l.document_id=d.id WHERE l.task_id=? ORDER BY d.id", (item["task_id"],)) if task else []
+        documents = task_documents(item["task_id"]) if task else []
         conditions = {key: value for key, value in station.decode(item["conditions_json"]).items() if key != "research_context"}
         return page(request, "question.html", title=item["main_question"], item=item, task=task, result=station.decode(task["result_json"]) if task else {}, documents=documents, conditions=conditions, subquestions=station.decode(item["subquestions_json"]))
 
     @router.post("/questions/{question_id}/start")
-    def start_question(question_id: RecordId, form=Depends(form_data)):
+    def start_question(question_id: RecordId, form=submitted):
         item = required("SELECT * FROM research_questions WHERE id=?", (question_id,))
         try:
-            if item["task_id"]:
-                raise ValueError("该问题已经创建研究任务")
             scenario = text(form, "scenario", 200) if item["purpose"] == "部署决策" else str(form.get("scenario", "")).strip()[:200]
-            conditions = station.decode(item["conditions_json"])
-            if scenario:
-                conditions["scenario"] = scenario
-            job = {"target_kind": item["target_kind"], "target_id": item["target_id"], "purpose": item["purpose"], "main_question": item["main_question"], "subquestions": station.decode(item["subquestions_json"]), "conditions": conditions, "completion": item["completion"], "selected_note_ids": station.decode(item["selected_note_ids_json"])}
-            task_id = research.enqueue("question", job)
-            db.execute("UPDATE research_questions SET task_id=?,conditions_json=?,status='running',updated_at=? WHERE id=?", (task_id, station.encode(conditions), db.now(), question_id))
+            research.start_question(question_id, scenario)
             return redirect(f"/questions/{question_id}")
         except ValueError as error:
             return redirect(f"/questions/{question_id}", error=str(error))
 
     @router.get("/personal", response_class=HTMLResponse)
-    def personal(request: Request, q: str = "", archived: bool = False):
-        notes = db.query("SELECT * FROM annotations WHERE archived=? AND body LIKE ? ORDER BY id DESC LIMIT 150", (int(archived), "%" + q[:100] + "%"))
+    def personal(request: Request, q: str = "", archived: bool = False, p: RecordId = 1):
+        notes, pager = listing("/personal", p, {"archived": "true" if archived else "", "q": q}, "*",
+                               "FROM annotations WHERE archived=? AND instr(lower(body),?)", (int(archived), q[:200].lower()), "id DESC")
         for note in notes:
             note["target"] = annotation_location(note)
-        return page(request, "personal.html", title="个人区域", notes=notes, q=q, archived=archived, artifacts=db.query("SELECT a.*,t.title AS topic_title FROM artifacts a JOIN topics t ON t.id=a.topic_id ORDER BY a.id DESC LIMIT 15"), briefs=db.query("SELECT b.*,t.title AS topic_title FROM briefs b JOIN topics t ON t.id=b.topic_id ORDER BY b.id DESC LIMIT 15"))
+        return page(request, "personal.html", title="个人区域", notes=notes, pager=pager, q=q, archived=archived,
+                    artifacts=db.query("SELECT id,title,version,created_at FROM artifacts ORDER BY id DESC LIMIT 15"),
+                    briefs=db.query("SELECT b.id,b.title,b.created_at,t.title AS topic_title FROM briefs b JOIN topics t ON t.id=b.topic_id ORDER BY b.id DESC LIMIT 15"))
 
     @router.post("/annotations")
-    def add_annotation(form=Depends(form_data)):
+    def add_annotation(form=submitted):
         try:
             target_kind = text(form, "target_kind", 20)
             target_id = parse_record_id(form.get("target_id"))
@@ -636,7 +645,7 @@ def register(app, page, form_data, redirect, required, text):
         return page(request, "annotation.html", title="个人批注", note=note, target=annotation_location(note), versions=versions)
 
     @router.post("/annotations/{annotation_id}")
-    def update_annotation(annotation_id: RecordId, form=Depends(form_data)):
+    def update_annotation(annotation_id: RecordId, form=submitted):
         required("SELECT id FROM annotations WHERE id=?", (annotation_id,))
         try:
             body = text(form, "body", 20000)
@@ -649,7 +658,7 @@ def register(app, page, form_data, redirect, required, text):
             return redirect(f"/annotations/{annotation_id}", error=str(error))
 
     @router.post("/annotations/{annotation_id}/archive")
-    def archive_annotation(annotation_id: RecordId, form=Depends(form_data)):
+    def archive_annotation(annotation_id: RecordId, form=submitted):
         required("SELECT id FROM annotations WHERE id=?", (annotation_id,))
         archived = str(form.get("archive", "yes")) != "no"
         db.execute("UPDATE annotations SET archived=?,updated_at=? WHERE id=?", (int(archived), db.now(), annotation_id))

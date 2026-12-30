@@ -2,7 +2,6 @@ from typing import Annotated
 
 from pydantic import BeforeValidator, Field, TypeAdapter, ValidationError
 
-
 SQLITE_MAX_ID = 2**63 - 1
 RecordId = Annotated[int, Field(ge=1, le=SQLITE_MAX_ID)]
 OptionalRecordId = Annotated[RecordId | None, BeforeValidator(lambda value: None if value == "" else value)]

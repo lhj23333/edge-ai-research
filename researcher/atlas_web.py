@@ -89,10 +89,9 @@ def change_entity(c, form):
     atlas.audit(c, action, entity=identifier)
 
 
-def register(app, page, form_data, redirect, text):
+def register(app, page, submitted, redirect, text):
     router = APIRouter(prefix="/api/industry")
     options_param = Depends(parameters)
-    submitted = Depends(form_data)
 
     @router.get("/overview")
     def overview():

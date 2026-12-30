@@ -479,11 +479,6 @@ async def public_target(value, allowed_hosts=()):
     return target, min(addresses, key=lambda address: address.version)
 
 
-async def public_url(value, allowed_hosts=()):
-    url, _ = await public_target(value, allowed_hosts)
-    return str(url)
-
-
 @dataclass(frozen=True)
 class Resource:
     url: str

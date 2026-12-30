@@ -1,5 +1,5 @@
 {% extends 'base.html' %}
-{% from 'ui.html' import icon, page_header, empty %}
+{% from 'ui.html' import icon, page_header, empty, pagination %}
 {% block content %}
 {% call page_header('Personal space', '个人区域', '个人批注单独保存；旧研究简报和成果保留历史入口。') %}
   <a class="button" href="/library">{{ icon('archive') }}全部历史成果</a>
@@ -16,12 +16,13 @@
 
 <div class="layout-split">
   <section class="panel">
-    <div class="panel-head"><h2>{{ icon('note') }}{{ '已归档批注' if archived else '个人批注' }}</h2><span class="panel-note mono">{{ notes|length }} 条</span></div>
+    <div class="panel-head"><h2>{{ icon('note') }}{{ '已归档批注' if archived else '个人批注' }}</h2><span class="panel-note mono">{{ pager.total }} 条</span></div>
     <div class="list">
       {% for note in notes %}<a class="list-item" href="/annotations/{{ note.id }}"><strong>{{ note.body[:180] }}</strong><small><span class="badge">{{ note.target.label }}</span> {{ note.target.title }} · <span class="mono">{{ note.updated_at|localtime }}</span></small></a>{% else %}
       {{ empty('暂无匹配批注', '在事件、厂商或专题页面可记录个人想法。', 'note') }}
       {% endfor %}
     </div>
+    {{ pagination(pager) }}
   </section>
   <aside class="stack">
     <section class="panel">

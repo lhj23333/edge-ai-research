@@ -1,0 +1,5 @@
+<details {{ 'open' if request.query_params.get('pinned_version_ids') }}><summary>固定本地资料</summary>
+<p class="field-help">输入编号，多个编号用逗号或空格分隔。固定文档会检索当前版本，固定档案会读取其公开证据。</p>
+{% for key,label in [('pinned_document_ids','文档'),('pinned_version_ids','版本'),('pinned_entity_ids','产业档案'),('chunk_ids','原文片段')] %}
+<label>{{ label }}编号<input name="{{ key }}" value="{{ pins.get(key,[])|join(', ') if pins else request.query_params.get(key,'') }}"></label>
+{% endfor %}</details>

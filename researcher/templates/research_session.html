@@ -14,6 +14,15 @@
     {% if result.skipped_reason == 'evidence_unchanged' %}<p class="field-help">证据版本未变化，已复用<a href="/tasks/{{ result.reused_task_id }}">已有研究</a>。</p>
     {% elif result.reused_task_id %}<p class="field-help">本次复用了证据仍有效的研究任务 #{{ result.reused_task_id }}，上次检查时间为 {{ result.checked_at|localtime }}。</p>{% endif %}
     {% if result.changes %}<section class="panel compact"><h2>本次知识变化</h2><div class="meta">{% for key,label in [('new','新增事实'),('evidence','补充证据'),('existing','沿用知识'),('updated','事实修订'),('conflict','证据冲突')] %}<span>{{ label }}：{{ result.changes|selectattr('change_type','equalto',key)|list|length }}</span>{% endfor %}</div></section>{% endif %}
+    {% if task %}<section class="panel stack"><h2>本轮实际读取清单与未覆盖提示</h2>
+    {% if not coverage %}<p>本轮没有综合取材记录，仅展示可核对的引用。</p>{% endif %}
+    {% for key,values in pins.items() if key in ['pinned_document_ids','pinned_version_ids','pinned_entity_ids','chunk_ids'] and values %}
+    <small>{{ {'pinned_document_ids':'固定文档','pinned_version_ids':'固定版本','pinned_entity_ids':'固定档案','chunk_ids':'固定片段'}[key] }} · {{ values|join(', ') }}</small>{% endfor %}
+    {% for row in inspected %}<a href="/documents/{{ row.document_id }}?version={{ row.version_id }}#chunk-{{ row.id }}">{{ row.title }} · V{{ row.version_id }} #{{ row.id }} · {{ '已引用' if row.id in result.get('chunk_ids',[]) else '综合未覆盖' if row.id in coverage.get('uncovered',[]) else '读取未引用' }}</a>{% endfor %}
+    {% for value in pins.get("pinned_entity_ids",[]) if value not in covered_entities %}<p class="alert tone-warning">档案 #{{ value }} 未覆盖</p>{% endfor %}
+    {% for key,attr in [('pinned_document_ids','document_id'),('pinned_version_ids','version_id'),('chunk_ids','id')] %}
+      {% for value in pins.get(key,[]) if value not in inspected|map(attribute=attr)|list %}<p class="alert tone-warning">{{ {'pinned_document_ids':'文档','pinned_version_ids':'版本','chunk_ids':'片段'}[key] }} #{{ value }} 未覆盖</p>{% endfor %}
+    {% endfor %}</section>{% endif %}
     {% if citations %}<section class="panel"><div class="panel-head"><h2>研究引用与归档</h2></div><div class="list">
       {% for citation in citations %}<article class="list-item"><strong>{{ citation.title }}</strong>
         {{ archive_links(citation, citation.document_id, citation.version_id, citation.chunk_id) }}
@@ -28,9 +37,15 @@
         {% elif entry.item_id %}<small>关联知识 #{{ entry.item_id }}</small>{% else %}<small>整体结果</small>{% endif %}
       </article>{% endfor %}
     </div></section>{% endif %}
-    {% if not task or task.status not in ['queued','running'] %}<section class="panel"><div class="panel-head"><h2>{{ icon('search') }}继续追问或补充条件</h2></div><form action="/research/{{ session.id }}/messages" method="post" class="stack-form">{{ token() }}<input type="hidden" name="purpose" value="{{ session.purpose }}"><label>补充或下一项问题<textarea name="message" rows="4" maxlength="5000" required placeholder="{{ result.needs_input or '继续研究这个问题，或说明希望进一步核实的内容。' }}"></textarea></label><label>应用场景（可选）<input name="scenario" maxlength="500"></label><label class="check-row"><input type="checkbox" name="force_refresh" value="yes"><span>检查最新资料</span></label>{% if notes %}<details><summary>选择本次使用的个人批注</summary>{% for note in notes %}<label class="check-row"><input type="checkbox" name="note_id" value="{{ note.id }}"><span>{{ note.body[:160] }}</span></label>{% endfor %}</details>{% endif %}<button class="button primary" type="submit">继续研究{{ icon('arrow-right') }}</button></form></section>{% endif %}
+    {% if not task or task.status not in ['queued','running'] %}<section class="panel"><div class="panel-head"><h2>{{ icon('search') }}继续追问或补充条件</h2></div><form action="/research/{{ session.id }}/messages" method="post" class="stack-form">{{ token() }}<input type="hidden" name="purpose" value="{{ session.purpose }}"><label>补充或下一项问题<textarea name="message" rows="4" maxlength="5000" required placeholder="{{ result.needs_input or '继续研究这个问题，或说明希望进一步核实的内容。' }}"></textarea></label><label>应用场景（可选）<input name="scenario" maxlength="500"></label><label class="check-row"><input type="checkbox" name="force_refresh" value="yes"><span>检查最新资料</span></label>{% include 'pins.html' %}{% if notes %}<details><summary>选择本次使用的个人批注</summary>{% for note in notes %}<label class="check-row"><input type="checkbox" name="note_id" value="{{ note.id }}"><span>{{ note.body[:160] }}</span></label>{% endfor %}</details>{% endif %}<button class="button primary" type="submit">继续研究{{ icon('arrow-right') }}</button></form></section>{% endif %}
   </div>
   <aside class="stack">
+    {% if task and task.status in ['success','partial'] and task.result_text %}
+    <section class="panel">
+      <div class="panel-head"><h2>{{ icon('archive') }}本轮研究成果</h2></div>
+      {% set private=includes_notes %}{% include 'report_actions.html' %}
+    </section>
+    {% endif %}
     {% if task %}<section class="panel"><div class="panel-head"><h2>{{ icon('terminal') }}运行情况</h2></div><dl class="fact-grid"><div><dt>API 请求</dt><dd>{{ calls.n }} / {{ task.request_limit }}</dd></div><div><dt>输入 token</dt><dd>{{ calls.inputs or 0 }}</dd></div><div><dt>输出 token</dt><dd>{{ calls.outputs or 0 }}</dd></div><div><dt>结果</dt><dd>{{ {'complete':'已完成','partial':'部分回答','needs_input':'需要补充'}.get(result.outcome,task.progress) }}</dd></div></dl><a class="button full" href="/tasks/{{ task.id }}">查看完整任务记录</a></section>{% endif %}
     {% if steps %}<section class="panel"><div class="panel-head"><h2>{{ icon('layers') }}研究进展</h2></div><ol class="timeline">{% for step in steps %}<li class="timeline-item tone-{{ step.status|tone }}"><strong>{{ step.stage }}</strong><small>{{ step.status }} · {{ step.updated_at|localtime }}</small></li>{% endfor %}</ol></section>{% endif %}
     {% if knowledge %}<section class="panel"><div class="panel-head"><h2>{{ icon('database') }}本次知识积累</h2><span class="badge">{{ knowledge|length }}</span></div><div class="list">{% for item in knowledge %}<div class="list-item"><strong>{{ item.body }}</strong><small>{{ item.kind }} · {{ {'supported':'有证据支持','needs_review':'需要重新核验'}.get(item.status,item.status) }} · 版本 {{ item.revision }}</small></div>{% endfor %}</div></section>{% endif %}

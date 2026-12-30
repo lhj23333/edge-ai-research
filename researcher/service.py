@@ -8,6 +8,8 @@ from .providers import usage_day_bounds
 STATES = {"queued": "排队中", "running": "正在研究", "success": "已完成", "partial": "部分完成", "failed": "执行失败", "cancelled": "已取消", "interrupted": "已中断"}
 KINDS = {"research": "历史联网研究", "chat": "历史讨论", "summary": "整理成果", "test_chat": "连接测试", "test_search": "联网测试", "onboard": "提出关注名单", "scan": "历史行业检查", "feed": "受控信源采集", "event_research": "事件深度核验", "selectbench": "SelectBench 评测", "question": "定向研究", "revise": "根据已有证据修订专题", "interactive": "探索研究", "followup": "后续问题研究"}
 KINDS["test_tools"] = "研究工具调用测试"
+KINDS["archive"] = "公开原文归档"
+KINDS["local_search"] = "本地语义检索"
 KINDS["industry"] = "产业资料核验"
 KINDS["briefing"] = "今日简报"
 KINDS["event_index"] = "事件向量索引更新"
@@ -32,7 +34,7 @@ def task_documents(task_id):
 
 def save_artifact(topic_id, title, body, origin_task=None):
     with db.transaction() as connection:
-        previous = connection.execute("SELECT id,version,title,body FROM artifacts WHERE topic_id=? ORDER BY id DESC LIMIT 1", (topic_id,)).fetchone()
+        previous = connection.execute("SELECT id,version,title,body FROM artifacts WHERE topic_id IS ? AND (topic_id IS NOT NULL OR origin_task=?) ORDER BY id DESC LIMIT 1", (topic_id, origin_task)).fetchone()
         if previous and previous["title"] == title and previous["body"] == body:
             return previous["id"]
         cursor = connection.execute("INSERT INTO artifacts(topic_id,title,body,version,parent_id,origin_task,created_at) VALUES(?,?,?,?,?,?,?)", (topic_id, title, body, previous["version"] + 1 if previous else 1, previous["id"] if previous else None, origin_task, db.now()))

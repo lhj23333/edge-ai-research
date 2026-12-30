@@ -10,6 +10,27 @@ from ..providers import Cancelled, Gateway, ResearchError, YieldResearch
 from .cluster import refresh_heat, show_heat
 from .collectors import stamp
 
+BRIEFING_ARCHIVE = """
+FROM (
+    SELECT day AS archive_key,day,'行业简报' AS title,created_at,body,polished,event_ids_json,
+           background_ids_json,revision_ids_json,NULL AS task_id,NULL AS since,NULL AS until_time
+    FROM daily_briefings
+    UNION ALL
+    SELECT 'scan-'||d.id,local_day(d.created_at,:zone),'采集简报',d.created_at,
+           t.result_text || coalesce((
+              SELECT char(10)||char(10)||'待研究问题'||char(10)||group_concat(value,char(10))
+              FROM json_each(d.next_questions_json)
+           ),''),'',d.event_ids_json,'[]',d.revision_ids_json,r.task_id,
+           coalesce(d.coverage_start,r.window_start),coalesce(d.coverage_end,r.window_end)
+    FROM daily_issues d JOIN collection_runs r ON d.run_id=r.id JOIN tasks t ON t.id=r.task_id
+    WHERE coalesce(json_array_length(t.job_json,'$.selected_note_ids'),0)=0
+    UNION ALL
+    SELECT 'topic-'||b.id,local_day(b.created_at,:zone),b.title,b.created_at,b.body,'','[]','[]','[]',
+           b.task_id,NULL,NULL
+    FROM briefs b JOIN tasks t ON t.id=b.task_id
+    WHERE coalesce(json_array_length(t.job_json,'$.selected_note_ids'),0)=0
+)
+"""
 
 EVENT_FEEDS = """
 WITH feed_stats AS (

@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from typing import Annotated, Literal
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import Field, TypeAdapter, ValidationError
 
@@ -72,7 +72,7 @@ def message(error):
     return str(error)[:500]
 
 
-def register(app, page, form_data, redirect, required, text):
+def register(app, page, submitted, redirect, required, text):
     router = APIRouter()
 
     def source_page(request, draft=None, preview_rows=None, error=None, edit_id=0, archived=False):
@@ -93,7 +93,7 @@ def register(app, page, form_data, redirect, required, text):
         return source_page(request, draft, edit_id=edit, archived=archived)
 
     @router.post("/admin/sources/preview")
-    async def preview_source(request: Request, form=Depends(form_data)):
+    async def preview_source(request: Request, form=submitted):
         edit_id = 0
         wants_json = "application/json" in request.headers.get("accept", "")
         try:
@@ -113,7 +113,7 @@ def register(app, page, form_data, redirect, required, text):
         return source_page(request, source_fields(form), preview_rows=rows, edit_id=edit_id)
 
     @router.post("/admin/sources")
-    def edit_source(form=Depends(form_data)):
+    def edit_source(form=submitted):
         try:
             source_id = parse_record_id(form["source_id"]) if form.get("source_id") else None
             identifier = save_source(config_from_form(form), source_id)
@@ -141,7 +141,7 @@ def register(app, page, form_data, redirect, required, text):
             return JSONResponse({"error": message(error)}, status_code=422)
 
     @router.post("/admin/sources/{source_id}/{action}")
-    def source_lifecycle(source_id: RecordId, action: Literal["archive", "restore", "delete"], form=Depends(form_data)):
+    def source_lifecycle(source_id: RecordId, action: Literal["archive", "restore", "delete"], form=submitted):
         path = "/admin/sources?archived=true" if action == "restore" else "/admin/sources"
         try:
             change_source_lifecycle(source_id, action)
@@ -198,7 +198,7 @@ def register(app, page, form_data, redirect, required, text):
                     can_release=bool(item and jobs.can_release(item)), index_task=index_task, task_states=TASK_STATES)
 
     @router.post("/admin/funnel/{item_id}/score")
-    def correct_score(item_id: RecordId, form=Depends(form_data)):
+    def correct_score(item_id: RecordId, form=submitted):
         path = f"/admin/funnel?item_id={item_id}"
         try:
             score = SCORE_VALUE.validate_python(form.get("score"))
@@ -223,7 +223,7 @@ def register(app, page, form_data, redirect, required, text):
         return redirect(path, "人工评分已保存，" + SELECTION_RETRY_NOTICE if selection_retry else "人工评分已保存")
 
     @router.post("/admin/funnel/{item_id}/assign")
-    def assign_item(item_id: RecordId, form=Depends(form_data)):
+    def assign_item(item_id: RecordId, form=submitted):
         path = f"/admin/funnel?item_id={item_id}"
         try:
             correct_assignment(item_id, parse_record_id(form.get("event_id")), text(form, "reason", 500))
@@ -233,7 +233,7 @@ def register(app, page, form_data, redirect, required, text):
             return redirect(path, error=message(error))
 
     @router.post("/admin/funnel/{item_id}/retry")
-    def retry(item_id: RecordId, form=Depends(form_data)):
+    def retry(item_id: RecordId, form=submitted):
         try:
             reason = str(form.get("reason", "")).strip()[:500]
             return redirect(f"/tasks/{jobs.retry_item(item_id, reason, release=form.get('action') == 'release', confirm_charge=form.get('confirm_charge') == 'yes')}")
@@ -265,7 +265,7 @@ def register(app, page, form_data, redirect, required, text):
         return page(request, "admin_eval.html", title="SelectBench 评测", gold=gold, reports=reports, **context)
 
     @router.post("/admin/eval")
-    def run_evaluation(form=Depends(form_data)):
+    def run_evaluation(form=submitted):
         try:
             names = form.getlist("variant") if "compare" in form else ["custom"]
             overrides = {step: str(form.get(step, "")) for step in benchmark.STEPS}

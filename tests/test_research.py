@@ -10,7 +10,6 @@ from lxml import html
 from researcher import continuity, db, knowledge, research, station
 from researcher.config import COST_PROFILES, Profile, save_profile, settings, write_json
 from researcher.ingest.collectors import FeedConfig, save_source
-from researcher.knowledge import public_url
 from researcher.providers import BudgetExceeded, Gateway, ResearchError, Source
 from researcher.research_engine import ResearchRun, perform
 from researcher.research_models import Draft, Finding, Gap, Point
@@ -855,4 +854,26 @@ def test_tick_preserves_topic_due_time_and_event_key_at_cost_redline(client, csr
 @pytest.mark.parametrize("url", ["http://127.0.0.1", "http://169.254.169.254", "http://[::1]", "http://localhost"])
 def test_source_reader_rejects_private_network(url):
     with pytest.raises(ResearchError):
-        asyncio.run(public_url(url))
+        asyncio.run(knowledge.public_target(url))
+
+
+def test_pinned_reading_and_document_search(client, csrf):
+    cost_profile_for_research(limit=0.000001)
+    source, doc, version, chunk = archived_hailo()
+    message = "Hailo-10H 的部署形态"
+    response = client.post("/research", data={"csrf":csrf, "message":message, "chunk_ids":chunk["id"],
+                           "pinned_document_ids":doc, "pinned_version_ids":version})
+    assert response.template.name == "research_session.html"
+    task = claim_task(True)
+    run = ResearchRun(task)
+    chunks = run.load_archive()
+    assert [r["chunk_id"] for r in chunks] == [chunk["id"]]
+    assert chunks[0]["pinned"] and source.content in chunks[0]["content"]
+    state = {"chunks":chunks, "finish":{}, "errors":[]}
+    result = asyncio.run(run.synthesis_inputs(state))
+    assert result["chunks"] == chunks
+    assert knowledge.search_in_document(doc, message)[0]["chunk_id"] == chunk["id"]
+    assert client.get(response.url).context["coverage"]["selected"] == [chunk["id"]]
+    identity = run.request_identity()
+    run.job["chunk_ids"] = []
+    assert run.request_identity() != identity

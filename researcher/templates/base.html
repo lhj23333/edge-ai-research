@@ -76,7 +76,8 @@
       <div class="page">
         {% if notice %}<div class="alert tone-success">{{ icon('check-circle') }}<p role="status">{{ notice }}</p></div>{% endif %}
         {% if error %}<div class="alert tone-danger">{{ icon('alert') }}<p role="alert">{{ error }}</p></div>{% endif %}
-        {% if not worker_alive %}<div class="alert tone-warning">{{ icon('info') }}<p>后台研究服务未运行。阅读和保存可正常使用；排队任务将在后台服务启动后执行。<a href="/settings#operation">查看启动方式</a></p></div>{% endif %}
+        {% if not worker_alive %}<div class="alert tone-warning">{{ icon('info') }}<p>后台研究服务未运行。阅读和保存可正常使用。排队任务将在后台服务启动后执行。<a href="/settings#operation">查看启动方式</a></p></div>
+        {% elif runtime.status != 'ready' %}<div class="alert tone-warning">{{ icon('alert') }}<p>网站、后台服务或数据库版本不一致，请同时重启网站与后台服务。<a href="/settings#operation">查看运行状态</a></p></div>{% endif %}
         {% block content %}{% endblock %}
         <footer class="page-footer"><span class="mono">Researcher Web</span><span>行业变化、来源证据与认知修订均保留记录。</span></footer>
       </div>

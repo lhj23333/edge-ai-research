@@ -1,21 +1,30 @@
-from fastapi import APIRouter, Depends, Request
+import re
+
+from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse
 from pydantic import ValidationError
 
-from . import continuity, db, knowledge as evidence_store, research, station
+from . import continuity, db, research, station
+from . import knowledge as evidence_store
 from .config import ResearchSettings, config_lock, settings, write_json
+from .listing import listing
 from .web_ids import RecordId, parse_record_id
 
 
-def register(app, page, form_data, redirect, required, text):
+def register(app, page, submitted, redirect, required, text):
     router = APIRouter()
 
     @router.get("/research", response_class=HTMLResponse)
-    def research_home(request: Request, q: str = ""):
-        sessions = db.query("SELECT s.*,(SELECT id FROM tasks WHERE session_id=s.id ORDER BY id DESC LIMIT 1) AS task_id FROM research_sessions s WHERE s.title LIKE ? ORDER BY s.updated_at DESC LIMIT 60", ("%" + q[:200] + "%",))
+    def research_home(request: Request, q: str = "", p: RecordId = 1):
+        q = q.strip()[:200]
+        source = "FROM research_sessions s"
+        if q:
+            source += " WHERE instr(lower(s.title),:q) OR EXISTS (SELECT 1 FROM research_messages m WHERE m.session_id=s.id AND instr(lower(m.body),:q))"
+        sessions, pager = listing("/research", p, {"q": q}, "s.id,s.title,s.status,s.updated_at", source,
+                                  {"q": q.lower()}, "s.updated_at DESC,s.id DESC")
         gaps = db.query(f"SELECT g.*,{research.GAP_CONTINUATION_REQUIRED} AS continuation_required FROM research_gaps g "
                         "WHERE g.status!='resolved' ORDER BY g.priority DESC,g.updated_at DESC LIMIT 30")
-        return page(request, "research.html", title="探索研究", sessions=sessions, q=q, notes=db.query("SELECT id,body FROM annotations WHERE archived=0 ORDER BY id DESC LIMIT 50"), gaps=gaps, knowledge_count=db.one("SELECT count(*) AS n FROM knowledge_items WHERE status='supported'")["n"])
+        return page(request, "research.html", title="探索研究", sessions=sessions, pager=pager, q=q, notes=db.query("SELECT id,body FROM annotations WHERE archived=0 ORDER BY id DESC LIMIT 50"), gaps=gaps, knowledge_count=db.one("SELECT count(*) AS n FROM knowledge_items WHERE status='supported'")["n"])
 
     def job_from_form(form):
         purpose = str(form.get("purpose", "行业竞争"))
@@ -25,10 +34,12 @@ def register(app, page, form_data, redirect, required, text):
         for identifier in notes:
             if not db.one("SELECT id FROM annotations WHERE id=? AND archived=0", (identifier,)):
                 raise ValueError("选中的批注不存在")
-        return {"main_question": text(form, "message", 5000), "purpose": purpose, "completion": str(form.get("completion", "形成有原文依据的结论、适用条件和仍待核实的问题"))[:1000], "conditions": {"scenario": str(form["scenario"])[:500]} if form.get("scenario") else {}, "selected_note_ids": notes, "force_refresh": form.get("force_refresh") == "yes"}
+        pins = {key:[parse_record_id(x) for x in re.split(r"[，,\s]+",str(form.get(key,"")).strip()) if x]
+                for key in research.PIN_KEYS}
+        return {**pins,"main_question": text(form, "message", 5000), "purpose": purpose, "completion": str(form.get("completion", "形成有原文依据的结论、适用条件和仍待核实的问题"))[:1000], "conditions": {"scenario": str(form["scenario"])[:500]} if form.get("scenario") else {}, "selected_note_ids": notes, "force_refresh": form.get("force_refresh") == "yes"}
 
     @router.post("/research")
-    def create_research(form=Depends(form_data)):
+    def create_research(form=submitted):
         try:
             job = job_from_form(form)
             task_id = research.enqueue("interactive", job)
@@ -54,11 +65,22 @@ def register(app, page, form_data, redirect, required, text):
             JOIN documents d ON d.id=v.document_id
             WHERE t.session_id=? GROUP BY d.id,v.id ORDER BY max(t.id) DESC,min(c.id)
         """, (session_id,)))
-        return page(request, "research_session.html", title=session["title"], session=session, task=task, result=result, knowledge=knowledge, messages=db.query("SELECT * FROM research_messages WHERE session_id=? ORDER BY id", (session_id,)), steps=db.query("SELECT * FROM task_steps WHERE task_id=? ORDER BY id", (task["id"],)) if task else [], calls=db.query("SELECT count(*) AS n,sum(input_tokens) AS inputs,sum(output_tokens) AS outputs FROM usage WHERE task_id=?", (task["id"],))[0] if task else {}, notes=db.query("SELECT id,body FROM annotations WHERE archived=0 ORDER BY id DESC LIMIT 50"), feedback=feedback, gaps=db.query("SELECT * FROM research_gaps WHERE origin_task_id IN (SELECT id FROM tasks WHERE session_id=?) ORDER BY priority DESC,id", (session_id,)),
-                    citations=citations)
+        scope = db.one("SELECT outputs_json FROM task_steps WHERE task_id=? AND stage='综合取材范围' ORDER BY id DESC LIMIT 1",(task["id"],)) if task else None
+        coverage = station.decode(scope["outputs_json"]) if scope else {}
+        pins = station.decode(task["job_json"]) if task else {}
+        inspected = evidence_store.ranked_chunks(coverage.get("read",result.get("chunk_ids",[])))
+        covered_entities = {r["entity"] for r in db.query("""
+            SELECT DISTINCT j.value entity FROM json_each(?) j JOIN current_facts f ON j.value IN (f.subject,f.object)
+            JOIN fact_evidence e ON e.fact_id=f.id WHERE e.verdict='支持'
+            AND e.chunk_id IN (SELECT value FROM json_each(?))""",
+            (station.encode(pins.get("pinned_entity_ids", [])),station.encode([i["id"] for i in inspected])))}
+        return page(request, "research_session.html", covered_entities=covered_entities,
+                    pins=pins, inspected=inspected, coverage=coverage,
+                    topics=db.query("SELECT id,title FROM topics ORDER BY id DESC"), title=session["title"], session=session, task=task, result=result, knowledge=knowledge, messages=db.query("SELECT * FROM research_messages WHERE session_id=? ORDER BY id", (session_id,)), steps=db.query("SELECT * FROM task_steps WHERE task_id=? ORDER BY id", (task["id"],)) if task else [], calls=db.query("SELECT count(*) AS n,sum(input_tokens) AS inputs,sum(output_tokens) AS outputs FROM usage WHERE task_id=?", (task["id"],))[0] if task else {}, notes=db.query("SELECT id,body FROM annotations WHERE archived=0 ORDER BY id DESC LIMIT 50"), feedback=feedback, gaps=db.query("SELECT * FROM research_gaps WHERE origin_task_id IN (SELECT id FROM tasks WHERE session_id=?) ORDER BY priority DESC,id", (session_id,)),
+                    citations=citations, includes_notes=bool(task and station.decode(task["job_json"]).get("selected_note_ids")))
 
     @router.post("/research/{session_id}/messages")
-    def continue_research(session_id: RecordId, form=Depends(form_data)):
+    def continue_research(session_id: RecordId, form=submitted):
         session = required("SELECT * FROM research_sessions WHERE id=?", (session_id,))
         try:
             job = job_from_form(form)
@@ -76,7 +98,7 @@ def register(app, page, form_data, redirect, required, text):
             return redirect(f"/research/{session_id}", error=str(error))
 
     @router.post("/research/{session_id}/feedback")
-    def give_feedback(session_id: RecordId, form=Depends(form_data)):
+    def give_feedback(session_id: RecordId, form=submitted):
         required("SELECT id FROM research_sessions WHERE id=?", (session_id,))
         try:
             item_id = parse_record_id(form["item_id"]) if form.get("item_id") else None
@@ -86,7 +108,7 @@ def register(app, page, form_data, redirect, required, text):
             return redirect(f"/research/{session_id}", error=str(error))
 
     @router.post("/research/gaps/{gap_id}/start")
-    def start_gap(gap_id: RecordId, form=Depends(form_data)):
+    def start_gap(gap_id: RecordId, form=submitted):
         required("SELECT id FROM research_gaps WHERE id=?", (gap_id,))
         try:
             with db.transaction() as connection:
@@ -121,15 +143,15 @@ def register(app, page, form_data, redirect, required, text):
         return redirect("/research", "已授权自动跟进")
 
     @router.post("/research/gaps/{gap_id}/automation")
-    def gap_automation(gap_id: RecordId, form=Depends(form_data)):
+    def gap_automation(gap_id: RecordId, form=submitted):
         return set_gap_automation(gap_id, form.get("action"))
 
     @router.post("/research/gaps/{gap_id}/pause")
-    def pause_gap(gap_id: RecordId, form=Depends(form_data)):
+    def pause_gap(gap_id: RecordId, form=submitted):
         return set_gap_automation(gap_id, "pause")
 
     @router.post("/settings/research")
-    def save_research_settings(form=Depends(form_data)):
+    def save_research_settings(form=submitted):
         try:
             with config_lock():
                 saved = settings()

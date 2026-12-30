@@ -14,7 +14,7 @@
         {% if document.verified_at %}<span>{{ icon('shield') }}摘录人工核验：<span class="mono">{{ document.verified_at|localtime }}</span></span>{% endif %}
       </div>
     </div>
-    <div class="page-actions"><a class="button" href="{{ document.url }}" target="_blank" rel="noopener noreferrer">外部原文链接{{ icon('external') }}</a></div>
+    <div class="page-actions">{% if selected_version %}<a class="button" href="/research?pinned_version_ids={{ selected_version }}">固定此版本研究</a>{% endif %}<a class="button" href="{{ document.url }}" target="_blank" rel="noopener noreferrer">外部原文链接{{ icon('external') }}</a></div>
   </div>
 </header>
 

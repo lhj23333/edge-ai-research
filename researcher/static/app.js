@@ -277,7 +277,7 @@ document.addEventListener("DOMContentLoaded", () => {
     loadSavedSelection(selectedProvider);
     render();
   }
-  document.querySelectorAll("form[method='post']").forEach((form) => {
+  document.querySelectorAll("form[method='post']:not([data-download])").forEach((form) => {
     form.addEventListener("submit", (event) => {
       if (form.dataset.submitting) {
         event.preventDefault();
@@ -442,30 +442,16 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
-  document.querySelectorAll("[data-table-filter]").forEach((input) => {
-    const table = document.getElementById(input.dataset.tableFilter);
-    const group = document.querySelector(`[data-table-status="${table.id}"]`);
-    const empty = document.querySelector(`[data-filter-empty="${table.id}"]`);
-    let status = "";
-    const apply = () => {
-      const needle = input.value.trim().toLowerCase();
-      let shown = 0;
-      for (const row of table.tBodies[0].rows) {
-        const match = (!status || row.dataset.status === status) && (!needle || row.textContent.toLowerCase().includes(needle));
-        row.hidden = !match;
-        if (match) shown += 1;
-      }
-      empty.hidden = shown > 0;
-    };
-    input.addEventListener("input", apply);
-    group?.querySelectorAll("button[data-value]").forEach((button) => {
-      button.addEventListener("click", () => {
-        status = button.dataset.value;
-        group.querySelectorAll("button[data-value]").forEach((other) => other.setAttribute("aria-pressed", String(other === button)));
-        apply();
-      });
-    });
-  });
+  function revealTarget() {
+    const target = document.getElementById(location.hash.slice(1));
+    const details = target?.closest("details");
+    if (details && !details.open) {
+      details.open = true;
+      target.scrollIntoView({ block: "center" });
+    }
+  }
+  revealTarget();
+  window.addEventListener("hashchange", revealTarget);
 
   document.querySelectorAll("[data-compare-picker]").forEach((form) => {
     const boxes = [...form.querySelectorAll("input[name='id']")];

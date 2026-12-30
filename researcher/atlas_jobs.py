@@ -518,21 +518,3 @@ def schedule(enabled):
     )
     if history:
         return enqueue(version=history["version_id"], automatic=True)
-
-
-def finish_job(task):
-    job = station.decode(task["job_json"])
-    row = db.one("SELECT status,error FROM tasks WHERE id=?", (task["id"],))
-    if row["status"] not in {"interrupted", "cancelled", "failed"}:
-        return
-    with db.transaction() as c:
-        c.execute(
-            "UPDATE industry_queue SET status='failed',reason=? WHERE task_id=? AND status!='done'",
-            (row["error"] or row["status"], task["id"]),
-        )
-        if job["source"]:
-            retry = datetime.now(timezone.utc) + timedelta(hours=6)
-            c.execute(
-                "UPDATE industry_sources SET next_check=?,message=? WHERE id=?",
-                (retry.isoformat(), row["error"] or row["status"], job["source"]),
-            )

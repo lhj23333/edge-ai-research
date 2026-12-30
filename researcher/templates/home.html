@@ -4,6 +4,7 @@
 {% block content %}
 {% set run_states = {'complete':'已完成','partial':'部分完成','failed':'采集失败','running':'进行中','never':'未运行'} %}
 {% call page_header(day, '今日简报', '端侧与边缘推理独立 AI 加速器的变化、影响与待核实问题。') %}
+  <a class="button" href="/briefings">历史简报</a>
   <a class="button" href="/map?view=compare">{{ icon('bars') }}比较产品</a>
   <a class="button primary" href="/updates">查看全部动态{{ icon('arrow-right') }}</a>
 {% endcall %}
