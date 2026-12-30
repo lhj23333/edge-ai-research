@@ -1,8 +1,8 @@
 import asyncio
 import fcntl
 import hashlib
-import ipaddress
 import io
+import ipaddress
 import os
 import socket
 import sqlite3
@@ -24,6 +24,7 @@ from pypdf import PdfReader
 
 from . import continuity, db, station
 from .config import DATA, ResearchSettings, settings
+from .document_text import blocked_body, html_content, pdf_tables
 from .providers import ResearchError, Source, source_url
 
 INDEX_LOCK = threading.RLock()
@@ -96,15 +97,25 @@ def index_writer(dimension=None):
 def chunk_row(identifier):
     return db.one("SELECT c.*,d.id AS document_id,d.title,d.url,d.published_at,v.extent,v.fetched_at,v.verification FROM document_chunks c JOIN document_versions v ON v.id=c.version_id JOIN documents d ON d.id=v.document_id WHERE c.id=?", (identifier,))
 
+CHUNK_SELECT = """
+    SELECT c.*,d.id AS document_id,d.title,d.url,d.published_at,v.extent,v.fetched_at,v.verification
+    FROM document_chunks c JOIN document_versions v ON v.id=c.version_id JOIN documents d ON d.id=v.document_id
+"""
+
+
+def ranked_chunks(identifiers, *, include_history=True):
+    current = "" if include_history else " AND v.content_hash=d.content_hash"
+    return db.query(CHUNK_SELECT + " JOIN json_each(?) AS hits ON hits.value=c.id" + current + " ORDER BY hits.key",
+                    (station.encode(identifiers),))
 
 def event_documents(event_id):
     return db.query("""
         WITH materials AS (
-          SELECT i.document_id,i.version_id,i.published_at,i.tier,i.publisher_key,
+          SELECT i.document_id,i.version_id,i.published_at,i.tier,i.publisher_key,i.gate_reason='inferred_date' AS inferred_date,
                  (SELECT relation FROM event_cluster_decisions r WHERE r.item_id=i.id ORDER BY id DESC LIMIT 1) AS relation
           FROM feed_items i WHERE i.event_id=? AND i.state='clustered'
           UNION ALL
-          SELECT DISTINCT c.document_id,c.document_version_id,d.published_at,NULL,d.publisher,NULL
+          SELECT DISTINCT c.document_id,c.document_version_id,d.published_at,NULL,d.publisher,0,NULL
           FROM event_claims ec JOIN claims c ON c.id=ec.claim_id JOIN documents d ON d.id=c.document_id
           WHERE ec.event_id=? AND NOT EXISTS (SELECT 1 FROM feed_items i WHERE i.event_id=ec.event_id
             AND i.state='clustered' AND i.document_id=c.document_id AND i.version_id=c.document_version_id)
@@ -143,7 +154,47 @@ def event_chunks(event_id, limit):
         return []
     rows = db.query("SELECT id,version_id,position FROM document_chunks WHERE position<4 AND version_id IN (" + ",".join("?" for _ in versions) + ")", tuple(versions))
     rows.sort(key=lambda item: (item["position"], versions[item["version_id"]]))
-    return [{**chunk_row(row["id"]), "chunk_id": row["id"]} for row in rows[:limit]]
+    return [{**item, "chunk_id": item["id"]} for item in ranked_chunks([row["id"] for row in rows[:limit]])]
+
+
+def split_content(content, pages, model):
+    splitter = RecursiveCharacterTextSplitter.from_huggingface_tokenizer(
+        model.tokenizer, chunk_size=512, chunk_overlap=64, separators=["\n\n", "\n", "。", ". ", " ", ""])
+    start = -1
+    for position, text in enumerate(splitter.split_text(content)):
+        start = content.find(text, start+1)
+        if start < 0:
+            raise ResearchError("资料片段与原文位置不吻合")
+        page = next((item["page"] for item in pages if item["start"] <= start < item["end"]), None)
+        yield dict(id=position+1, position=position, start=start, page=page, content=text)
+
+
+def prepare_chunks(source, spans):
+    config = options()
+    with MODEL_LOCK:
+        model = embedding_model(config.embedding_model, config.device)
+        return list(split_content(source.content, spans, model))
+
+
+def publish_index(c, index, version, rows, vectors):
+    title = c.execute("SELECT d.title FROM documents d JOIN document_versions v ON v.document_id=d.id WHERE v.id=?",
+                      (version,)).fetchone()[0]
+    identifiers = {}
+    for row, vector in zip(rows, vectors, strict=True):
+        station.save_document_chunk(c,version,row["position"],row["start"],row["page"],title,row["content"])
+        item = c.execute("SELECT id,content_hash,content FROM document_chunks WHERE version_id=? AND position=?",
+                         (version,row["position"])).fetchone()
+        if item["content"] != row["content"]:
+            raise ResearchError("资料片段已变化，需重新核验原文")
+        i = identifiers[row["id"]] = item["id"]
+        index.execute("DELETE FROM chunks_vec WHERE rowid=?", (i,))
+        index.execute("DELETE FROM chunks_fts WHERE rowid=?", (i,))
+        index.execute("INSERT INTO chunks_fts(rowid,title,terms) VALUES(?,?,?)", (i,terms(title),terms(row["content"])))
+        index.execute("INSERT INTO chunks_vec(rowid,embedding) VALUES(?,?)", (i,vector.tobytes()))
+        index.execute("INSERT OR REPLACE INTO chunk_hashes VALUES(?,?)",(i,continuity.digest([item["content_hash"],title])))
+    c.execute("UPDATE ingestion_queue SET status='indexed',detail=?,updated_at=? WHERE version_id=?",
+              (f"已建立 {len(rows)} 个原文片段",db.now(),version))
+    return identifiers
 
 
 def ensure_index(rebuild=False, version_ids=None):
@@ -167,28 +218,28 @@ def ensure_index(rebuild=False, version_ids=None):
                     index.execute("DELETE FROM event_vectors")
             with index:
                 index.execute("INSERT OR REPLACE INTO metadata VALUES('signature',?)", (signature,))
-            splitter = RecursiveCharacterTextSplitter.from_huggingface_tokenizer(model.tokenizer, chunk_size=512, chunk_overlap=64, separators=["\n\n", "\n", "。", ". ", " ", ""])
             version_filter = " AND v.id IN (" + ",".join("?" for _ in version_ids) + ")" if version_ids else ""
-            pending = db.query("SELECT v.*,d.title FROM document_versions v JOIN documents d ON d.id=v.document_id LEFT JOIN ingestion_queue q ON q.version_id=v.id WHERE (q.status IS NULL OR q.status='pending')" + version_filter + " ORDER BY v.id", tuple(version_ids or []))
-            for version in pending:
-                documents = splitter.split_text(version["content"]) if version["content"].strip() else []
+            pending = db.query("SELECT v.id FROM document_versions v LEFT JOIN ingestion_queue q ON q.version_id=v.id "
+                               "WHERE (q.status IS NULL OR q.status='pending')" + version_filter + " ORDER BY v.id", tuple(version_ids or []))
+            for row in pending:
+                version = db.one("SELECT v.id,v.content,d.title FROM document_versions v JOIN documents d ON d.id=v.document_id WHERE v.id=?",
+                                 (row["id"],))
                 snapshot = db.one("SELECT headers_json FROM source_snapshots WHERE version_id=? ORDER BY id DESC LIMIT 1", (version["id"],))
                 pages = station.decode(snapshot["headers_json"]).get("page_spans", []) if snapshot else []
-                previous_start = -1
+                documents = list(split_content(version["content"], pages, model))
                 with db.transaction() as connection:
                     queue = connection.execute("SELECT status FROM ingestion_queue WHERE version_id=?", (version["id"],)).fetchone()
                     if queue and queue["status"] != "pending":
                         continue
-                    for position, document in enumerate(documents):
-                        start = version["content"].find(document, previous_start + 1)
-                        if start < 0:
-                            raise ResearchError("资料片段与原文位置不吻合")
-                        previous_start = start
-                        page = next((item["page"] for item in pages if item["start"] <= start < item["end"]), None)
-                        station.save_document_chunk(connection, version["id"], position, start, page, version["title"], document)
+                    for row in documents:
+                        station.save_document_chunk(connection, version["id"], row["position"], row["start"], row["page"],
+                                                    version["title"], row["content"])
                     connection.execute("INSERT INTO ingestion_queue(version_id,status,detail,updated_at) VALUES(?,'indexed',?,?) ON CONFLICT(version_id) DO UPDATE SET status='indexed',detail=excluded.detail,updated_at=excluded.updated_at", (version["id"], f"已建立 {len(documents)} 个原文片段", db.now()))
-            chunks = db.query("SELECT c.*,d.title FROM document_chunks c JOIN document_versions v ON v.id=c.version_id JOIN documents d ON d.id=v.document_id ORDER BY c.id")
-            hashes = {item["id"]: hashlib.sha256((item["content"] + item["title"]).encode()).hexdigest() for item in chunks}
+            # 复用归档时计算的摘要，检索时仅为需要更新的片段读取正文。
+            with db.open_database() as catalog:
+                hashes = {row[0]: continuity.digest([row[1], row[2]]) for row in catalog.execute(
+                    "SELECT c.id,c.content_hash,d.title FROM document_chunks c JOIN document_versions v ON v.id=c.version_id "
+                    "JOIN documents d ON d.id=v.document_id ORDER BY c.id")}
             indexed = {row[0]: row[1] for row in index.execute("SELECT id,hash FROM chunk_hashes")}
             with index:
                 for identifier, digest in list(indexed.items()):
@@ -197,17 +248,17 @@ def ensure_index(rebuild=False, version_ids=None):
                         index.execute("DELETE FROM chunks_fts WHERE rowid=?", (identifier,))
                         index.execute("DELETE FROM chunk_hashes WHERE id=?", (identifier,))
                         del indexed[identifier]
-            missing = [chunk for chunk in chunks if chunk["id"] not in indexed]
+            missing = [identifier for identifier in hashes if identifier not in indexed]
             for start in range(0, len(missing), 16):
-                batch = missing[start:start + 16]
+                batch = ranked_chunks(missing[start:start + 16])
                 vectors = cached_embeddings([item["content"] for item in batch], config.embedding_model, config.device)
                 with index:
-                    for item, vector in zip(batch, vectors):
+                    for item, vector in zip(batch, vectors, strict=True):
                         index.execute("INSERT INTO chunks_fts(rowid,title,terms) VALUES(?,?,?)", (item["id"], terms(item["title"]), terms(item["content"])))
                         index.execute("INSERT INTO chunks_vec(rowid,embedding) VALUES(?,?)", (item["id"], np.asarray(vector, dtype=np.float32).tobytes()))
                         index.execute("INSERT INTO chunk_hashes VALUES(?,?)", (item["id"], hashes[item["id"]]))
         count = sync_event_vectors() if rebuild else None
-        return {"documents": len(pending), "new_chunks": len(missing), "chunks": len(chunks), "event_vectors": count, "model": config.embedding_model, "device": config.device}
+        return {"documents": len(pending), "new_chunks": len(missing), "chunks": len(hashes), "event_vectors": count, "model": config.embedding_model, "device": config.device}
 
 
 def cached_embeddings(texts, name, device):
@@ -303,7 +354,14 @@ def event_candidates(text, active_since, limit, *, target_id=None, topic_id=None
     return candidates
 
 
-def search(query, limit=None, include_history=False):
+def search_in_document(document_id, query, limit=6, *, version_id=None):
+    version = version_id or current_version(document_id)
+    if not db.one("SELECT id FROM document_versions WHERE id=? AND document_id=? AND extent!='获取失败'", (version, document_id)):
+        raise ResearchError("文档或版本不存在，或未取得有效正文")
+    return search(query, limit, True, version_id=version)
+
+
+def search(query, limit=None, include_history=False, *, version_id=None):
     if not db.one("SELECT id FROM document_versions LIMIT 1"):
         return []
     config = options()
@@ -313,32 +371,47 @@ def search(query, limit=None, include_history=False):
         model = embedding_model(config.embedding_model, config.device)
         vector, = cached_embeddings([query], config.embedding_model, config.device)
         with closing(index_connection(model.get_embedding_dimension())) as index:
+            # 在候选数量限制之前排除旧版本，防止同一网址的历史片段占满结果。
+            index.execute("ATTACH DATABASE ? AS corpus", (str(DATA / "researcher.sqlite3"),))
+            current = """ AND rowid IN (
+                SELECT c.id FROM corpus.documents d JOIN corpus.document_versions v ON v.document_id=d.id
+                JOIN corpus.document_chunks c ON c.version_id=v.id
+                WHERE v.extent!='获取失败' AND (? OR v.content_hash=d.content_hash) AND (? IS NULL OR v.id=?)
+            )"""
+            scope = (include_history, version_id, version_id)
             query_terms = list(dict.fromkeys(part for part in terms(query).split() if len(part) > 1))[:30]
-            lexical = [row[0] for row in index.execute("SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY bm25(chunks_fts) LIMIT 40", (" OR ".join('"' + part.replace('"', '""') + '"' for part in query_terms),))] if query_terms else []
-            semantic = [row[0] for row in index.execute("SELECT rowid,distance FROM chunks_vec WHERE embedding MATCH ? AND k=40 ORDER BY distance", (np.asarray(vector, dtype=np.float32).tobytes(),))]
+            expression = " OR ".join('"' + part.replace('"', '""') + '"' for part in query_terms)
+            lexical = [row[0] for row in index.execute(
+                "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?" + current + " ORDER BY bm25(chunks_fts) LIMIT 40",
+                (expression, *scope),
+            )] if expression else []
+            semantic = [row[0] for row in index.execute(
+                "SELECT rowid,distance FROM chunks_vec WHERE embedding MATCH ? AND k=40" + current + " ORDER BY distance",
+                (np.asarray(vector, dtype=np.float32).tobytes(), *scope),
+            )]
         scores = {}
         for ranking in (lexical, semantic):
             for rank, identifier in enumerate(ranking):
                 scores[identifier] = scores.get(identifier, 0) + 1 / (60 + rank)
         entity_ids = [row["id"] for row in db.query("SELECT id FROM entities WHERE state!='archived' AND instr(lower(?),lower(name))>0", (query,))]
-        if entity_ids:
-            related = db.query("SELECT DISTINCT ce.chunk_id FROM event_entities ee JOIN event_claims ec ON ec.event_id=ee.event_id JOIN claim_evidence ce ON ce.claim_id=ec.claim_id WHERE ee.entity_id IN (" + ",".join("?" for _ in entity_ids) + ")", tuple(entity_ids))
+        if entity_ids and not version_id:
+            related = db.query("""
+                SELECT DISTINCT ce.chunk_id FROM event_entities ee
+                JOIN event_claims ec ON ec.event_id=ee.event_id
+                JOIN claim_evidence ce ON ce.claim_id=ec.claim_id
+                JOIN document_chunks c ON c.id=ce.chunk_id
+                JOIN document_versions v ON v.id=c.version_id
+                JOIN documents d ON d.id=v.document_id
+                WHERE v.extent!='获取失败' AND (? OR v.content_hash=d.content_hash) AND ee.entity_id IN (SELECT value FROM json_each(?))
+            """, (include_history, station.encode(entity_ids)))
             for row in related:
                 scores[row["chunk_id"]] = scores.get(row["chunk_id"], 0) + 1 / 60
-        candidates = []
-        for identifier in sorted(scores, key=scores.get, reverse=True)[:60]:
-            chunk = chunk_row(identifier)
-            if not chunk:
-                continue
-            latest = current_version(chunk["document_id"])
-            if not include_history and chunk["version_id"] != latest:
-                continue
-            candidates.append(chunk)
+        candidates = ranked_chunks(sorted(scores, key=scores.get, reverse=True)[:60], include_history=include_history)
         if not candidates:
             return []
         reranker = reranking_model(config.reranker_model, config.device)
         ranked = reranker.predict([(query, item["content"]) for item in candidates], batch_size=8, show_progress_bar=False)
-        for item, score in zip(candidates, ranked):
+        for item, score in zip(candidates, ranked, strict=True):
             item["relevance"] = float(score)
             item["chunk_id"] = item.pop("id")
         candidates.sort(key=lambda item: item["relevance"], reverse=True)
@@ -349,7 +422,7 @@ def search(query, limit=None, include_history=False):
                 seen_content[content_key].setdefault("same_content_sources", []).append({"document_id": item["document_id"], "url": item["url"], "version_id": item["version_id"]})
                 continue
             count = counts.get(item["document_id"], 0)
-            if count < max(3, limit // 3):
+            if version_id or count < max(3, limit // 3):
                 selected.append(item)
                 seen_content[content_key] = item
                 counts[item["document_id"]] = count + 1
@@ -364,19 +437,19 @@ def current_version(document_id):
 
 
 def invalidate(document_id, reason, *, connection=None):
-    with (db.transaction() if connection is None else nullcontext(connection)) as connection:
+    with (db.transaction() if connection is None else nullcontext(connection)) as tx:
         from . import atlas
-        atlas.invalidate(connection, document_id, reason)
-        ids = [row[0] for row in connection.execute("SELECT DISTINCT ke.item_id FROM knowledge_evidence ke JOIN claims c ON c.id=ke.claim_id WHERE c.document_id=?", (document_id,))]
+        atlas.invalidate(tx, document_id, reason)
+        ids = [row[0] for row in tx.execute("SELECT DISTINCT ke.item_id FROM knowledge_evidence ke JOIN claims c ON c.id=ke.claim_id WHERE c.document_id=?", (document_id,))]
         for identifier in ids:
-            item = connection.execute("SELECT * FROM knowledge_items WHERE id=?", (identifier,)).fetchone()
+            item = tx.execute("SELECT * FROM knowledge_items WHERE id=?", (identifier,)).fetchone()
             if item["status"] in {"needs_review", "merged"}:
                 continue
             version = item["revision"] + 1
-            connection.execute("UPDATE knowledge_items SET status='needs_review',revision=?,updated_at=? WHERE id=?", (version, db.now(), identifier))
-            connection.execute("INSERT INTO knowledge_versions(item_id,version,body,status,reason,created_at) VALUES(?,?,?,'needs_review',?,?)", (identifier, version, item["body"], reason, db.now()))
-        connection.execute("UPDATE judgments SET status='待核实' WHERE current_version_id IN (SELECT je.version_id FROM judgment_evidence je JOIN claims c ON c.id=je.claim_id WHERE c.document_id=?)", (document_id,))
-        connection.execute("""
+            tx.execute("UPDATE knowledge_items SET status='needs_review',revision=?,updated_at=? WHERE id=?", (version, db.now(), identifier))
+            tx.execute("INSERT INTO knowledge_versions(item_id,version,body,status,reason,created_at) VALUES(?,?,?,'needs_review',?,?)", (identifier, version, item["body"], reason, db.now()))
+        tx.execute("UPDATE judgments SET status='待核实' WHERE current_version_id IN (SELECT je.version_id FROM judgment_evidence je JOIN claims c ON c.id=je.claim_id WHERE c.document_id=?)", (document_id,))
+        tx.execute("""
             WITH RECURSIVE affected(id) AS (
                 SELECT ke.item_id FROM knowledge_evidence ke JOIN claims c ON c.id=ke.claim_id WHERE c.document_id=?
                 UNION SELECT k.id FROM knowledge_items k JOIN affected a ON k.canonical_item_id=a.id
@@ -444,6 +517,8 @@ async def get_resource(client, url, *, checked=None, allowed_hosts=(), accept="*
                 url = urljoin(str(target), response.headers["location"])
                 continue
             response.raise_for_status()
+            if response.status_code != 200:
+                raise ResearchError(f"HTTP {response.status_code} {response.reason_phrase}，未取得完整正文")
             body = bytearray()
             async for piece in response.aiter_bytes(chunk_size=8192 if prefix_only else None):
                 if prefix_only and len(body) + len(piece) >= max_bytes:
@@ -464,20 +539,27 @@ def extract_resource(body, content_type, url):
     if "pdf" in content_type or urlsplit(url).path.lower().endswith(".pdf"):
         reader = PdfReader(io.BytesIO(body))
         pages, spans, offset = [], [], 0
+        tables = pdf_tables(body)
         for number, page in enumerate(reader.pages, 1):
             stream = page.get_contents()
             if stream and len(stream.get_data()) > 30_000_000:
                 raise ResearchError("PDF 页面内容超过处理上限")
             text = page.extract_text(extraction_mode="layout") or ""
+            if table := next(tables):
+                text += "\n\n" + table
             pages.append(text)
             spans.append({"page": number, "start": offset, "end": offset + len(text) + 2})
             offset += len(text) + 2
         return "\n\n".join(pages), urlsplit(url).path.rsplit("/", 1)[-1], spans, "PDF 原文（程序提取，未人工核验）"
     if "html" in content_type:
-        document = trafilatura.bare_extraction(body, url=url, include_tables=True, include_links=True, include_comments=False)
-        if document is None:
-            raise EmptyBody("网页没有可提取的正文")
-        return document.text or "", document.title or url, [], "网页原文（程序提取，未人工核验）"
+        if not body.strip():
+            raise EmptyBody("网页为空")
+        root, title, blocks, prose = html_content(body)
+        if not blocks and (len(prose)<30 or blocked_body(prose)):
+            raise EmptyBody(blocked_body(prose) or "正文过短或页面仅含导航")
+        document = trafilatura.bare_extraction(root, url=url, with_metadata=True, include_tables=False, include_links=True, include_comments=False)
+        content = document.text if document else ""
+        return "\n\n".join(filter(None, (content,blocks))), title or (document.title if document else ""), [], "网页原文（程序提取，未人工核验）"
     if content_type.startswith("text/") or "markdown" in content_type:
         return body.decode("utf-8"), url, [], "文本原文（程序提取，未人工核验）"
     raise ResearchError("资料格式不支持；当前支持网页、文本及文本型 PDF")
@@ -485,8 +567,8 @@ def extract_resource(body, content_type, url):
 
 def source_result(document_id, version_id, url, **metadata):
     version = db.one("SELECT extent FROM document_versions WHERE id=?", (version_id,))
-    chunks = db.query("SELECT id FROM document_chunks WHERE version_id=? ORDER BY position", (version_id,))
-    return {"document_id": document_id, "version_id": version_id, "url": url, "extent": version["extent"], "chunks": [{**chunk_row(item["id"]), "chunk_id": item["id"]} for item in chunks], **metadata}
+    chunks = db.query(CHUNK_SELECT + " WHERE c.version_id=? ORDER BY c.position", (version_id,))
+    return {"document_id": document_id, "version_id": version_id, "url": url, "extent": version["extent"], "chunks": [{**item, "chunk_id": item["id"]} for item in chunks], **metadata}
 
 
 async def fetch(url, task_id, force=False):
@@ -505,50 +587,79 @@ async def fetch_uncached(url, task_id):
     async with httpx.AsyncClient(timeout=httpx.Timeout(45, connect=15), follow_redirects=False, trust_env=False) as client:
         try:
             resource = await get_resource(client, url, checked=checked, accept="text/html,application/pdf,text/plain,text/markdown")
-        except (httpx.HTTPError, OSError) as error:
+        except (httpx.HTTPError, OSError, ResearchError) as error:
+            if existing:
+                record_fetch_failure(existing["id"], error)
+            if isinstance(error, httpx.HTTPStatusError):
+                raise ResearchError(fetch_error(error)) from error
+            raise
+    if resource.status == 304:
+        document_id, version_id = checked["document_id"], checked["version_id"]
+        with db.transaction() as connection:
+            mark_unchanged(document_id, connection)
+            if task_id is not None:
+                station.link_document(connection, document_id, task_id, version_id)
+        changed = "existing"
+    else:
+        try:
+            document_id, version_id, content = await asyncio.to_thread(archive_resource, resource, url, task_id)
+        except ResearchError as error:
             if existing:
                 record_fetch_failure(existing["id"], error)
             raise
-    if resource.status == 304:
-        mark_unchanged(checked["document_id"])
-        await asyncio.to_thread(ensure_index, False, [checked["version_id"]])
-        return source_result(checked["document_id"], checked["version_id"], url, change_type="existing", http_status=304)
-    document_id, version_id, content = await asyncio.to_thread(archive_resource, resource, url, task_id)
-    await asyncio.to_thread(ensure_index, False, [version_id])
-    changed = "new" if not existing else "existing" if existing["content_hash"] == hashlib.sha256(content.encode()).hexdigest() else "updated"
-    return source_result(document_id, version_id, url, change_type=changed, http_status=resource.status)
+        changed = "new" if not existing else "existing" if existing["content_hash"] == continuity.text_hash(content) else "updated"
+    return {"document_id": document_id, "version_id": version_id, "url": url, "change_type": changed, "http_status": resource.status}
 
 
 def record_fetch_failure(document_id, error):
-    detail = f"HTTP {error.response.status_code}" if isinstance(error, httpx.HTTPStatusError) else type(error).__name__
+    detail = fetch_error(error)
     db.execute("INSERT INTO document_fetch_failures(document_id,checked_at,error) VALUES(?,?,?) "
                "ON CONFLICT(document_id) DO UPDATE SET checked_at=excluded.checked_at,error=excluded.error",
                (document_id, db.now(), detail))
 
 
-def mark_unchanged(document_id):
-    with db.transaction() as connection:
-        connection.execute("UPDATE source_checks SET checked_at=? WHERE document_id=?", (db.now(), document_id))
-        connection.execute("DELETE FROM document_fetch_failures WHERE document_id=?", (document_id,))
+def fetch_error(error):
+    if isinstance(error, httpx.HTTPStatusError):
+        return f"HTTP {error.response.status_code} {error.response.reason_phrase}"
+    return str(error) if isinstance(error, ResearchError) else type(error).__name__
 
 
-def archive_resource(resource, requested_url, task_id, publication=None, publisher=None, fallback_title=None):
+def mark_unchanged(document_id, connection=None):
+    with (db.transaction() if connection is None else nullcontext(connection)) as tx:
+        tx.execute("UPDATE source_checks SET checked_at=? WHERE document_id=?", (db.now(), document_id))
+        tx.execute("DELETE FROM document_fetch_failures WHERE document_id=?", (document_id,))
+
+
+def read_resource(resource, publication=None, fallback_title=None):
+    if resource.status != 200:
+        raise ResearchError(f"HTTP {resource.status}，未取得完整正文")
     content_type = resource.headers.get("content-type", "text/html")
     content, title, spans, extent = extract_resource(resource.body, content_type, resource.url)
     if not content.strip():
         raise ResearchError("原文没有可提取文字，不能据此形成证据")
-    if title == resource.url:
-        title = fallback_title or title
-    document_id, version_id = station.save_document(Source(title, resource.url, content, extent, publication), task_id)
+    if issue := blocked_body(content):
+        raise EmptyBody(issue)
+    if not title or title == resource.url:
+        title = fallback_title or ""
+    source = Source(title, resource.url, content, extent, publication)
+    return source, spans
+
+
+def archive_resource(resource, requested_url, task_id, publication=None, publisher=None, fallback_title=None,
+                     *, transaction=None, prepared=None, chunks=()):
+    source, spans = prepared or read_resource(resource, publication, fallback_title)
+    content_type = resource.headers.get("content-type", "text/html")
     metadata = {**resource.headers, "final_url": resource.url, "page_spans": spans}
-    with db.transaction() as connection:
+    digest = hashlib.sha256(resource.body).hexdigest()
+    with (nullcontext(transaction) if transaction is not None else db.transaction()) as connection:
+        document_id, version_id = station.save_document(source, task_id, transaction=connection, pages=spans,chunks=chunks)
         connection.executemany("INSERT OR IGNORE INTO source_aliases(url,document_id) VALUES(?,?)", ((continuity.canonical_url(alias), document_id) for alias in {requested_url, resource.url}))
-        connection.execute("INSERT OR IGNORE INTO source_snapshots(version_id,content_type,content_hash,body,headers_json,method,created_at) VALUES(?,?,?,?,?,'direct_http',?)", (version_id, content_type, hashlib.sha256(resource.body).hexdigest(), resource.body, station.encode(metadata), db.now()))
+        connection.execute("INSERT OR IGNORE INTO source_snapshots(version_id,content_type,content_hash,body,headers_json,method,created_at) VALUES(?,?,?,?,?,'direct_http',?)", (version_id, content_type, digest, resource.body, station.encode(metadata), db.now()))
         connection.execute("INSERT INTO source_checks(document_id,version_id,checked_at,final_url,etag,last_modified) VALUES(?,?,?,?,?,?) ON CONFLICT(document_id) DO UPDATE SET version_id=excluded.version_id,checked_at=excluded.checked_at,final_url=excluded.final_url,etag=excluded.etag,last_modified=excluded.last_modified", (document_id, version_id, db.now(), resource.url, metadata.get("etag", ""), metadata.get("last-modified", "")))
         connection.execute("DELETE FROM document_fetch_failures WHERE document_id=?", (document_id,))
         if publisher:
             connection.execute("UPDATE documents SET publisher=? WHERE id=? AND publisher=''", (publisher, document_id))
-    return document_id, version_id, content
+    return document_id, version_id, source.content
 
 
 def put_knowledge(body, kind, claim_ids, task_id, conditions=None, topic_id=None, entity_id=None, reason="新增经核验的资料", existing_id=None, change_type="new", revalidated=False):

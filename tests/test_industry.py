@@ -229,3 +229,109 @@ def test_specs_are_properties(client):
     ]
     graph = client.get("/api/industry/graph", params={"center": result["nodes"][0]["id"]}).json()
     assert graph["edges"] == [] and graph["nodes"][0]["specs"][0]["id"] == identifier
+
+
+def test_spec_evidence_and_manual_revisions():
+    chip = atlas.Node(kind="芯片", name="RK3588", brand="Rockchip")
+    firefly = ("The core board CORE-3588L is equipped with Rockchip's octa-core 64-bit RK3588 processor, "
+               "featuring an ARM Mali-G610 MP4 quad-core GPU and a built-in NPU with 6 TOPS of computing power.")
+    radxa = ("| SoC | Rockchip RK3588 |  | \n"
+             "| CPU | Quad-core Cortex-A76 up to 2.4GHz Quad-small-core Cortex-A55 up to 1.8GHz |  | \n"
+             "| GPU | Mali G610MP4 supports OpenGLES 1.1/2.0/3.2 OpenCL 1.1/1.2/2.2 Vulkan 1.1 and 1.2 |  | \n"
+             "| NPU | NPU supports INT4/INT8/INT16/FP16/BF16 and TF32 acceleration with up to 6TOPs of computation power. |  |")
+    _, first = source_chunk("Firefly", firefly)
+    _, second = source_chunk("Radxa ROCK 5B", radxa)
+
+    def spec(chunk, quote, field, value):
+        return atlas.Assertion(source=chip, target=chip, predicate="规格", chunk_id=chunk, quote=quote,
+                               details=atlas.Details(field=field, value=value))
+
+    with db.transaction() as c:
+        perf = atlas.save(c, spec(first, firefly, "NPU算力", "6 TOPS"), manual=True)
+        cpu = atlas.save(c, spec(first, firefly, "CPU", "八核 64 位"), manual=True)
+        for _ in range(2):
+            assert atlas.save(c, spec(second, radxa, "NPU算力", "6TOPS"), grade="厂商宣称") == perf
+        conflict = atlas.save(c, spec(second, radxa, "CPU", "四核 Cortex-A76 最高 2.4GHz，四核 Cortex-A55 最高 1.8GHz"),
+                              grade="厂商宣称")
+    assert db.one("SELECT count(*) n FROM fact_evidence WHERE fact_id=?", (perf,))["n"] == 2
+    assert {r["id"] for r in db.query("SELECT id FROM current_facts WHERE manual AND revision=1")} == {cpu, perf}
+    assert "冲突" in db.one("SELECT reason FROM review_items WHERE id=?", (conflict,))["reason"]
+    assert {(r["fact"],r["peer"]) for r in db.query("SELECT * FROM active_conflicts")} == {(cpu,conflict),(conflict,cpu)}
+
+
+def test_software_version_identity_and_brand_scope(rock):
+    board = station.entity("单板计算机", "ROCK 5B")
+    assert board != station.entity("单板计算机", "ROCK 5B", brand="瑞莎")
+    owners = [station.entity("软件", name) for name in ("DX-AllSuite", "DX-COM", "DX-RT", "DX-APP")]
+    releases = [station.entity("软件版本", "v2.5.0", software_id=i) for i in owners]
+    assert len(set(releases)) == 4
+    assert station.entity("软件版本", "v2.5.0", software_id=owners[1]) == releases[1]
+    with pytest.raises(ValueError, match="所属软件"):
+        station.entity("软件版本", "v2.5.0")
+    assert "dx_com.__version__" in atlas.visible_text("print(dx_com.__version__)")
+
+
+def test_preserve_evidence_on_counter_update():
+    url = "https://www.hyundaimotorgroup.com/en/news/hyundai-motor-groups-robotics-lab-unveils-physical-ai-implementation-plan-with-deepx-at-ces-foundry-2026"
+    title = "Hyundai Motor Group’s Robotics LAB Unveils Physical AI Implementation Plan with DEEPX at CES Foundry 2026"
+    quote = "DAL-e Delivery, an advanced delivery robot currently in the demonstration and validation phase."
+
+    def article(count):
+        return Source(title, url, f"- January 9, 2026 (KST)\n- 분량9min\n- 조회수 {count}Views\n{quote}", "网页原文")
+
+    doc, first = station.save_document(article("16,844"), None)
+    with db.transaction() as c:
+        station.save_document_chunk(c, first, 0, 0, None, title, article("16,844").content)
+        chunk = c.execute("SELECT id FROM document_chunks WHERE version_id=?", (first,)).fetchone()[0]
+        fact = atlas.save(c, atlas.Assertion(
+            source=atlas.Node(kind="整机", name="DAL-e Delivery"), predicate="应用于",
+            target=atlas.Node(kind="业务场景", name="配送"), chunk_id=chunk, quote=quote))
+    _, latest = station.save_document(article("16,854"), None)
+    assert db.one("SELECT id FROM current_facts WHERE id=?", (fact,))
+    assert db.one("""SELECT e.fact_id FROM fact_evidence e JOIN document_chunks c ON e.chunk_id=c.id
+        WHERE c.version_id=? AND e.fact_id=?""", (latest, fact))
+    assert db.one("SELECT id FROM fact_revisions WHERE fact_id=? AND action LIKE '引文%'", (fact,))
+    station.save_document(Source(title, url, title, "网页原文"), None)
+    assert db.one("""SELECT count(*) n FROM entity_mentions WHERE fact_id=?""",(fact,))["n"] == 4
+    assert knowledge.current_version(doc) != latest
+    assert db.one("SELECT status FROM facts WHERE id=?", (fact,))["status"] == "pending"
+
+
+def test_archive_rejects_interstitial_and_preserves_code_and_table():
+    from lxml import html
+
+    from researcher.document_text import html_table
+
+    url = "https://www.aaeon.com/"
+    denied = b"Please wait while your request is being verified..."
+    with pytest.raises(knowledge.EmptyBody, match="验证"):
+        knowledge.archive_resource(knowledge.Resource(url, 200, {"content-type":"text/plain"}, denied), url, None)
+    assert not db.query("SELECT id FROM documents") and not db.query("SELECT * FROM industry_queue")
+    table = html.fromstring("""<table><tr><th>Model</th><th>ROCK 5B</th><th>ROCK 5B+</th></tr>
+        <tr><td>SoC</td><td colspan="2">Rockchip RK3588</td></tr>
+        <tr><td rowspan="2">CPU</td><td colspan="2">Quad-core Cortex-A76 up to 2.4GHz</td></tr>
+        <tr><td colspan="2">Quad-small-core Cortex-A55 up to 1.8GHz</td></tr></table>""")
+    rows = html_table(table).splitlines()
+    assert rows[1] == "SoC | ROCK 5B: Rockchip RK3588 | ROCK 5B+: Rockchip RK3588"
+    assert rows[3].startswith("CPU | ROCK 5B: Quad-small-core")
+    assert "dx_com.__version__" in atlas.visible_text("`dx_com.__version__`")
+
+
+def test_conflicting_accessory_brands_are_reviewed():
+    system = atlas.Node(kind="部署方案", name="Raspberry Pi 5 + AI HAT+")
+    boards = [
+        ("Sixfab AI HAT+", "Sixfab", "https://sixfab.com/", "Sixfab AI HAT+"),
+        ("AI HAT+", "Raspberry Pi", "https://pip-assets.raspberrypi.com/categories/1081-raspberry-pi-ai-hat/documents/RP-008133-DS-1-raspberry-pi-ai-hat-plus-product-brief.pdf",
+         "The AI HAT+ communicates using Raspberry Pi 5’s PCIe Gen 3 interface."),
+    ]
+    facts = []
+    for name,brand,url,quote in boards:
+        _, version = station.save_document(Source(name,url,quote,"公开摘录"),None)
+        with db.transaction() as c:
+            station.save_document_chunk(c,version,0,0,None,name,quote)
+            chunk = c.execute("SELECT id FROM document_chunks WHERE version_id=?", (version,)).fetchone()[0]
+            facts.append(atlas.save(c,atlas.Assertion(source=system, predicate="包含组件",
+                target=atlas.Node(kind="扩展板",name=name,brand=brand), quote=quote, chunk_id=chunk)))
+    assert db.one("SELECT id FROM current_facts")["id"] == facts[0]
+    assert db.one("SELECT id FROM review_items")["id"] == facts[1]
+    assert db.one("SELECT peer FROM active_conflicts WHERE fact=?", (facts[0],))["peer"] == facts[1]
