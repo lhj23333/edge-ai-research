@@ -681,3 +681,75 @@ def test_unknown_request_requires_confirmation(client, csrf, tmp_path, stage):
     assert response.template.name == "task.html"
     task_state.recover()
     assert db.query("SELECT i.id" + jobs.READY_ITEMS, (db.now(),)) == [{"id": item}]
+
+
+def test_reobserved_dates_require_a_source_timestamp():
+    source_id = save_source(FeedConfig(key="dates", name="Dates", kind="external", tier="T1", publisher="dates", enabled=True))
+    source = db.one("SELECT * FROM feed_sources WHERE id=?", (source_id,))
+    now = datetime.fromisoformat("2026-11-23T11:00:00+00:00")
+    future = now + timedelta(days=365)
+    actual = now - timedelta(hours=1)
+    urls = [HAILO_URL + suffix for suffix in ("future", "pending", "legacy")]
+    policy = selection()
+    with db.transaction() as connection:
+        entries = [Entry(urls[0], "Future", published_at=future), Entry(urls[1], "Pending"), Entry(urls[2], "Legacy")]
+        observe(connection, source, entries, now, policy)
+        connection.execute("UPDATE feed_items SET state='discovered',gate_reason='inferred_date',published_at=discovered_at "
+                           "WHERE canonical_url=?", (urls[2],))
+        observe(connection, source, entries[:2], now + timedelta(minutes=1), policy)
+
+    def dates():
+        return db.query("SELECT state,gate_reason,published_at,discovered_at FROM feed_items ORDER BY canonical_url")
+
+    assert dates() == [
+        dict(state="gated_archive", gate_reason="future_date", published_at=stamp(future), discovered_at=stamp(now)),
+        dict(state="discovered", gate_reason="inferred_date", published_at=stamp(now), discovered_at=stamp(now)),
+        dict(state="pending_date", gate_reason="missing_date", published_at=None, discovered_at=stamp(now)),
+    ]
+    with db.transaction() as connection:
+        corrected = [Entry(url, "Corrected", published_at=actual) for url in urls]
+        observe(connection, source, corrected, now + timedelta(minutes=2), policy)
+    assert dates() == [dict(state="discovered", gate_reason="", published_at=stamp(actual), discovered_at=stamp(now))] * 3
+
+
+def test_original_does_not_treat_legacy_discovery_time_as_publication(tmp_path, served_folder):
+    from researcher.ingest.funnel import prepare_original
+
+    (tmp_path / "undated.html").write_text("<html><body>No date here.</body></html>", encoding="utf-8")
+    source_id = save_source(FeedConfig(key="undated", name="Undated", kind="rss", tier="T1",
+                                       url=served_folder + "/feed.xml", publisher="undated", enabled=True))
+    source = db.one("SELECT * FROM feed_sources WHERE id=?", (source_id,))
+    policy = selection()
+    with db.transaction() as connection:
+        observe(connection, source, [Entry(served_folder + "/undated.html", "Undated")], datetime.now(timezone.utc), policy)
+        connection.execute("UPDATE feed_items SET state='discovered',gate_reason='inferred_date',published_at=discovered_at")
+
+    async def read_original():
+        async with httpx.AsyncClient(trust_env=False) as client:
+            return await prepare_original(db.one("SELECT * FROM feed_items"), source, client, policy)
+
+    _, _, published = asyncio.run(read_original())
+    assert published is None
+    assert db.one("SELECT state,gate_reason,published_at FROM feed_items") == {
+        "state": "pending_date", "gate_reason": "missing_date", "published_at": None,
+    }
+
+
+def test_cluster_keeps_known_event_date_when_all_item_dates_are_missing():
+    from researcher.ingest.cluster import update_event
+
+    source_id = save_source(FeedConfig(key="undated", name="Undated", kind="external", tier="T1", publisher="undated"))
+    now = datetime.now(timezone.utc)
+    with db.transaction() as connection:
+        event_id = connection.execute(
+            "INSERT INTO events(identity_key,event_type,title,what_happened,why_important,published_at,importance,created_at,updated_at) "
+            "VALUES('feed:null-safe','其他','T','W','Y',?,3,?,?) RETURNING id", (stamp(now), stamp(now), stamp(now)),
+        ).fetchone()[0]
+        summary = Writeup(title=HAILO_TITLE, summary=HAILO_SUMMARY)
+        connection.execute(
+            "INSERT INTO feed_items(source_id,canonical_url,original_url,title,published_at,discovered_at,state,tier,publisher_key,event_id,score,output_json,updated_at) "
+            "VALUES(?,?,?,?,NULL,?,'clustered','T1','undated',?,80,?,?)",
+            (source_id, HAILO_URL, HAILO_URL, HAILO_TITLE, stamp(now), event_id, station.encode(summary.model_dump()), stamp(now)),
+        )
+        update_event(connection, event_id, now, selection())
+    assert db.one("SELECT published_at FROM events WHERE id=?", (event_id,))["published_at"] == stamp(now)

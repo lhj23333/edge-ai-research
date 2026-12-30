@@ -107,7 +107,10 @@ def validate_and_salvage_draft(raw_text, allowed_chunk_ids, scope):
             ref = f"{ref}_{idx + 1}"
             repairs.append(f"重复的说法编号已重命名为 {ref}")
         candidate["ref"] = ref
-        candidate["label"] = LABEL_ALIASES.get(str(candidate.get("label") or "").strip(), "公开披露")
+        label = str(candidate.get("label") or "").strip()
+        if label not in LABEL_ALIASES:
+            repairs.append(f"发现 {ref} 缺少有效证据类别，已标为待核实")
+        candidate["label"] = LABEL_ALIASES.get(label, "待核实")
         raw_kind = str(candidate.get("kind") or "事实").strip()
         candidate["kind"] = raw_kind if raw_kind in KIND_ALIASES else "事实"
         candidate["conditions"] = _normalize_conditions(candidate.get("conditions"))
@@ -196,7 +199,7 @@ def validate_and_salvage_draft(raw_text, allowed_chunk_ids, scope):
         refs = set(item.supporting_refs + item.opposing_refs)
         if refs and not refs <= seen_refs:
             return f"引用了不存在的发现 {sorted(refs - seen_refs)}"
-        if scope_topic_ids and item.topic_id not in scope_topic_ids:
+        if item.topic_id not in scope_topic_ids:
             return f"topic_id={item.topic_id} 不在当前研究范围内"
         return None
 
@@ -212,9 +215,16 @@ def validate_and_salvage_draft(raw_text, allowed_chunk_ids, scope):
 
     raw_uncertainties = payload.get("uncertainties") or []
     uncertainties = [str(item).strip() for item in raw_uncertainties if isinstance(item, str) and item.strip()][:20] if isinstance(raw_uncertainties, list) else []
-    notes = str(payload.get("completion_notes") or "").strip() or "已基于收集到的资料完成整理。"
     answer = str(payload.get("answer") or payload.get("summary") or "").strip()[:16000]
-    complete = bool(payload.get("complete", True))
+    complete = payload.get("complete", True)
+    if isinstance(complete, str) and complete.strip().lower() in {"true", "false"}:
+        complete = complete.strip().lower() == "true"
+    if not isinstance(complete, bool):
+        errors.append("draft.complete 必须是布尔值，已按未完成处理")
+        complete = False
+    notes = str(payload.get("completion_notes") or "").strip()
+    if not notes:
+        notes = "已基于收集到的资料完成整理。" if complete else "研究尚未完成。"
 
     draft = Draft(
         answer=answer,
@@ -254,6 +264,7 @@ class State(TypedDict, total=False):
     degraded_reason: str
     degraded_detail: str
     archive_evidence_hash: str | None
+    synthesis_attempt: int
 
 
 def supported_knowledge(connection, result):
@@ -701,7 +712,8 @@ class ResearchRun:
         if state["finish"].get("needs_input"):
             draft = Draft(complete=False, completion_notes=state["finish"]["needs_input"])
             return {"draft": draft.model_dump()}
-        request_key = "synthesis:json:" + self.prompt_version
+        attempt = int(state.get("synthesis_attempt") or 0)
+        request_key = self._synthesis_key(attempt)
         if self.saved_request(request_key) is None:
             error = self.gateway.reached_cost_redline()
             if not error and not self.gateway.remaining():
@@ -819,8 +831,7 @@ class ResearchRun:
             )
             knowledge_ids.append(identifier)
 
-
-        def resolve_claims(refs):
+        def resolve_fact_claims(refs):
             ids = [cid for r in refs for cid in fact_references.get(r, [])]
             return list(dict.fromkeys(ids))
 
@@ -835,7 +846,7 @@ class ResearchRun:
             event_ids.append(self.event_id)
 
         for event in draft.events:
-            claim_ids = resolve_claims(event.claim_refs)
+            claim_ids = resolve_fact_claims(event.claim_refs)
             if not claim_ids:
                 continue
             try:
@@ -848,19 +859,24 @@ class ResearchRun:
 
         scope_topic_ids = {item["id"] for item in self.scope.get("topics", [])}
         for proposal in draft.judgments:
-            if scope_topic_ids and proposal.topic_id not in scope_topic_ids:
+            if proposal.topic_id not in scope_topic_ids:
                 continue
-            supports = resolve_claims(proposal.supporting_refs)
-            opposes = resolve_claims(proposal.opposing_refs)
+            supports = resolve_fact_claims(proposal.supporting_refs)
+            opposes = resolve_fact_claims(proposal.opposing_refs)
             if not supports and not opposes:
+                update_errors.append("专题判断缺少公开披露或厂商宣称依据，未保存：" + proposal.conclusion[:80])
                 continue
             revision_event_id = self.job.get("trigger_event_id") or (event_ids[0] if event_ids else None)
-            identifier, created = station.revise(
-                proposal.topic_id, proposal.purpose, proposal.conclusion, proposal.status,
-                proposal.boundaries, proposal.unresolved,
-                ("整理已有证据：" if self.task["kind"] == "revise" else "研究证据更新：") + proposal.reason,
-                revision_event_id, supports, opposes,
-            )
+            try:
+                identifier, created = station.revise(
+                    proposal.topic_id, proposal.purpose, proposal.conclusion, proposal.status,
+                    proposal.boundaries, proposal.unresolved,
+                    ("整理已有证据：" if self.task["kind"] == "revise" else "研究证据更新：") + proposal.reason,
+                    revision_event_id, supports, opposes,
+                )
+            except (ResearchError, ValueError) as error:
+                update_errors.append("专题判断未保存：" + str(error))
+                continue
             if created:
                 revision_ids.append(identifier)
             knowledge_ids.append(knowledge.put_knowledge(
@@ -882,7 +898,7 @@ class ResearchRun:
 
         gaps = []
         for gap in draft.gaps:
-            claim_ids = resolve_claims(gap.finding_refs)
+            claim_ids = resolve_fact_claims(gap.finding_refs)
             try:
                 gaps.append(research.save_gap(gap, self.task, claim_ids))
             except ResearchError:
@@ -951,7 +967,7 @@ class ResearchRun:
         uncertainties = list(dict.fromkeys(draft.uncertainties))
         degraded_reason = state.get("degraded_reason")
         has_content = bool(points or draft.answer or accepted)
-        complete = has_content and not state["finish"].get("needs_input") and not degraded_reason
+        complete = bool(draft.complete) and has_content and not state["finish"].get("needs_input") and not degraded_reason
 
         output = ["## 研究结论"]
         if draft.answer:
@@ -1065,7 +1081,20 @@ class ResearchRun:
                 db.execute("UPDATE research_experiences SET useful_count=useful_count+?,failure_count=failure_count+? WHERE id=?", (int(bool(result["knowledge_ids"])), int(not result["complete"]), experience["id"]))
         return True
 
+    def _synthesis_key(self, attempt=0):
+        return f"synthesis:json:{self.prompt_version}" if attempt <= 0 else f"synthesis:json:{self.prompt_version}:{attempt}"
+
+    def _next_synthesis_attempt(self, state):
+        attempt = int(state.get("synthesis_attempt") or 0)
+        while db.one(
+            "SELECT id FROM research_operations WHERE task_id=? AND operation_key=? AND status='success'",
+            (self.task["id"], self._synthesis_key(attempt)),
+        ):
+            attempt += 1
+        return attempt
+
     def restart_completed_state(self, state):
+        next_attempt = self._next_synthesis_attempt(state)
         if not state.get("chunks") or bool(state.get("finish", {}).get("needs_input")):
             next_round = state.get("round", 0)
             while db.one(
@@ -1076,11 +1105,19 @@ class ResearchRun:
             return "recall", {
                 "round": next_round, "calls": [], "no_progress": 0, "errors": [],
                 "finish": {}, "draft": {}, "outcome": {}, "degraded_reason": "", "degraded_detail": "",
+                "synthesis_attempt": next_attempt,
+            }
+        # 兼容升级前停在已移除 review 节点的旧断点：已有草稿且尚未 commit 时，直接进入 commit。
+        if state.get("draft") and not state.get("outcome") and not state.get("degraded_reason"):
+            return "synthesize", {
+                "draft": state["draft"],
+                "errors": [], "degraded_reason": "", "degraded_detail": "",
             }
         return "plan", {
             "calls": [], "errors": [],
             "finish": state.get("finish") or {"reason": "继续整理已保存资料", "complete": True},
             "draft": {}, "outcome": {}, "degraded_reason": "", "degraded_detail": "",
+            "synthesis_attempt": next_attempt,
         }
 
     def reusable_result(self):
@@ -1114,18 +1151,44 @@ class ResearchRun:
         return None
 
 
+def _research_event_target(event, event_type):
+    # 模型提供的编号可能缺失或指向其他事件。按实际写入时使用的别名核对目标。
+    def lookup(key):
+        row = db.one("""
+            SELECT id, state, canonical_event_id, event_type, product_version FROM events
+            WHERE id=coalesce((SELECT event_id FROM event_aliases WHERE identity_key=?),
+                              (SELECT id FROM events WHERE identity_key=?))
+        """, (key, key))
+        if not row:
+            return None, ""
+        if row["state"] != "active" or row["canonical_event_id"] is not None:
+            raise ResearchError("事件已停用或尚未确认，未关联新证据")
+        suffix = []
+        if row["event_type"] != event_type:
+            suffix.append(event_type)
+        if version and row["product_version"] and version != station.normalized(row["product_version"]):
+            suffix.append(version)
+        return row["id"], "|".join(suffix)
+
+    version = station.normalized(event.version)
+    key = station.normalized(event.identity_key)
+    identifier, suffix = lookup(key)
+    if suffix:
+        key = f"{key}|{suffix}"
+        identifier, conflict = lookup(key)
+        if conflict:
+            raise ResearchError("事件别名对应的类型或版本不一致，未关联新证据")
+    return key, identifier
+
+
 def save_research_event(event, chunks, claim_ids, scope):
     event_type = event.event_type if event.event_type in selection().event_types else "其他"
     valid_topics = sorted(set(event.topic_ids) & {item["id"] for item in scope.get("topics", [])})
-    existing_event_id = event.existing_event_id
-    if existing_event_id:
-        existing = db.one("SELECT identity_key,event_type,product_version FROM events WHERE id=? AND state='active' AND canonical_event_id IS NULL", (existing_event_id,))
-        if not existing:
-            existing_event_id = None
+    identity_key, existing_event_id = _research_event_target(event, event_type)
     occurred = supported_event_date(event.occurred_at, chunks)
     entities = [station.entity(item.kind, item.name, brand=item.brand, variant=item.variant) for item in event.entities]
     return station.add_event(
-        {**event.model_dump(), "event_type": event_type, "topic_ids": valid_topics, "occurred_at": occurred, "background": True},
+        {**event.model_dump(), "identity_key": identity_key, "event_type": event_type, "topic_ids": valid_topics, "occurred_at": occurred, "background": True},
         claim_ids, entities, valid_topics, existing_event_id,
     )
 
@@ -1180,7 +1243,7 @@ async def perform(task):
                 raise ResearchError("已有研究进度可能包含个人批注，请在会话中发起新一轮研究")
         if snapshot.values and run.topic_archive is not None and snapshot.values.get("archive_evidence_hash") != run.evidence_hash:
             run.evidence_hash = None
-        if snapshot.values and not snapshot.next:
+        if snapshot.values and (not snapshot.next or any(node not in graph.nodes for node in snapshot.next)):
             as_node, patch = run.restart_completed_state(snapshot.values)
             await graph.aupdate_state(config, patch, as_node=as_node)
         await graph.ainvoke(None if snapshot.values else {}, config, durability="sync")

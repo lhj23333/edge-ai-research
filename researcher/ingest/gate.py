@@ -80,6 +80,11 @@ def gate_date(published, discovered, checked, published_after, is_backfill, poli
     return "discovered", ""
 
 
+def stored_publication(item):
+    # 旧版曾将发现时间填入发布日期，只有信源或原文提供的日期可用于判断时效。
+    return None if item["gate_reason"] == "inferred_date" else parse_date(item["published_at"])
+
+
 def publication_state(connection, item, published, checked, policy):
     if item["manual_release"] and published and published <= checked:
         return "discovered", ""
@@ -166,8 +171,11 @@ def observe(connection, source, entries, checked, policy):
             eligible += state in {"discovered","pending_date"}
         connection.execute("INSERT OR IGNORE INTO feed_observations(source_id,item_id,seen_at) VALUES(?,?,?)", (source["id"], item_id, timestamp))
         if existing and (existing["state"] == "pending_date" or
-                         (existing["state"] == "gated_archive" and existing["gate_reason"] == "published_after")):
-            published = parse_date(existing["published_at"]) or entry.published_at
+                         (existing["state"] == "discovered" and existing["gate_reason"] == "inferred_date") or
+                         (existing["state"] == "gated_archive" and existing["gate_reason"] in {"published_after", "future_date"})):
+            published = stored_publication(existing)
+            if entry.published_at and (not published or existing["gate_reason"] == "future_date"):
+                published = entry.published_at
             state, reason = publication_state(connection, existing, published, checked, policy)
             published_at = stamp(published) if published else None
             if (published_at, state, reason) != (existing["published_at"], existing["state"], existing["gate_reason"]):

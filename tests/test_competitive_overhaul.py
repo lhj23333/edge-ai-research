@@ -33,7 +33,7 @@ def test_p0_validate_and_salvage_keeps_valid_items_and_normalizes_minor_issues()
             "findings": [
                 {"ref": "F1", "statement": "Radxa AICore DX-M1M 模块接口为 PCIe Gen3 x2。", "label": "公开披露", "chunk_ids": [101], "kind": "事实"},
                 {"ref": "F2", "statement": "Hailo-10H 在 Raspberry Pi AI HAT+ 2 上标称 40 TOPS INT4。", "label": "厂商宣称", "chunk_ids": [102, 999], "kind": "事实"},
-                {"ref": "F3", "statement": "未知标签自动归一为公开披露。", "label": "合作伙伴", "chunk_ids": [101], "kind": "商业进展"},
+                {"ref": "F3", "statement": "双方可能正在讨论合作。", "label": "合作伙伴", "chunk_ids": [101], "kind": "商业进展"},
                 {"ref": "F4", "statement": "空片段说法被安全跳过。", "label": "公开披露", "chunk_ids": [], "kind": "事实"},
             ],
             "points": [
@@ -47,7 +47,9 @@ def test_p0_validate_and_salvage_keeps_valid_items_and_normalizes_minor_issues()
     draft, _, repairs = validate_and_salvage_draft(raw, {101, 102}, {"topics": []})
     assert [f.ref for f in draft.findings] == ["F1", "F2", "F3"]
     assert draft.findings[1].chunk_ids == [102]
-    assert draft.findings[2].label == "公开披露"
+    assert [f.label for f in draft.findings] == ["公开披露", "厂商宣称", "待核实"]
+    assert draft.findings[2].chunk_ids == [101]
+    assert any("F3" in item for item in repairs)
     assert len(draft.points) == 2
     assert any("999" in item for item in repairs)
     assert draft.complete is True

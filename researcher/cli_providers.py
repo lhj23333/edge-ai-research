@@ -958,7 +958,7 @@ def _extract_markdown_sources(text: str, max_results: int) -> list[dict]:
     return items
 
 
-def _parse_codebuddy_output(stdout: str) -> CliInvocationResult:
+def _parse_codebuddy_output(stdout: str, *, search: bool = False) -> CliInvocationResult:
     raw = stdout.strip()
     if not raw:
         return CliInvocationResult(text="")
@@ -1012,16 +1012,21 @@ def _parse_codebuddy_output(stdout: str) -> CliInvocationResult:
         result_obj = data
     assistant_text = next((t for t in reversed(assistant_texts) if t), "")
     if isinstance(result_obj, dict):
-        if result_obj.get("is_error") and not (assistant_text or raw_sources):
+        is_error = bool(result_obj.get("is_error"))
+        if is_error:
             err_text = str(result_obj.get("result") or result_obj.get("error") or "CodeBuddy 返回错误")
             lower = err_text.lower()
             if any(p in lower for p in AUTH_PATTERNS):
                 raise CliUnavailableError(f"CodeBuddy CLI 尚未登录或会话已过期：{err_text[:200]}")
             if any(p in lower for p in TRANSIENT_PATTERNS):
                 raise CliTransientError(f"CodeBuddy CLI 暂时受限：{err_text[:200]}")
-            raise CliUnavailableError(f"CodeBuddy CLI 执行失败：{err_text[:240]}")
+            if not search or not raw_sources:
+                raise CliUnavailableError(f"CodeBuddy CLI 执行失败：{err_text[:240]}")
         structured_out = result_obj.get("structured_output")
-        if structured_out is not None:
+        if is_error:
+            # 检索中断时仅保留已取得的来源，错误内容不能作为成功回复。
+            text = ""
+        elif structured_out is not None:
             text = json.dumps(structured_out, ensure_ascii=False) if isinstance(structured_out, (dict, list)) else str(structured_out).strip()
         else:
             text = str(result_obj.get("result") or assistant_text or "").strip()
@@ -1102,11 +1107,9 @@ def _build_command(
     if provider == "cli_antigravity":
         prompt_bytes = prompt.encode("utf-8")
         use_file_prompt = len(prompt_bytes) > AGY_ARG_LIMIT_BYTES
-        cmd = [binary, "--output-format", "json", "--sandbox", "--disable-slash-commands"]
-        if search or use_file_prompt:
-            cmd += ["--mode", "auto", "--dangerously-skip-permissions"]
-        else:
-            cmd += ["--mode", "plan"]
+        # 始终使用只读 plan 模式 + sandbox，禁止 --mode auto / --dangerously-skip-permissions，
+        # 防止超长提示词或检索网页中的提示词注入执行未授权工具。
+        cmd = [binary, "--output-format", "json", "--sandbox", "--disable-slash-commands", "--mode", "plan"]
         if resolved_model:
             cmd += ["--model", resolved_model]
         if mapped_effort:
@@ -1221,7 +1224,8 @@ async def run_cli_prompt(
             if tmpdir.parent != tmp_root or tmp_root != cli_directory():
                 raise CliUnavailableError("CLI 工作目录越界")
             tmpdir.chmod(0o700)
-            cmd, stdin_bytes, out_file = _build_command(
+            cmd, stdin_bytes, out_file = await asyncio.to_thread(
+                _build_command,
                 profile,
                 binary,
                 prompt,
@@ -1273,7 +1277,7 @@ async def run_cli_prompt(
                 if profile.provider == "cli_antigravity" and stdout.strip():
                     _parse_antigravity_output(stdout)
                 elif profile.provider == "cli_codebuddy" and stdout.strip():
-                    _parse_codebuddy_output(stdout)
+                    _parse_codebuddy_output(stdout, search=search)
                 raise classify_cli_failure(profile.provider, process.returncode, stdout, stderr)
 
             if profile.provider == "cli_codex":
@@ -1282,7 +1286,7 @@ async def run_cli_prompt(
             elif profile.provider == "cli_antigravity":
                 result = _parse_antigravity_output(stdout)
             elif profile.provider == "cli_codebuddy":
-                result = _parse_codebuddy_output(stdout)
+                result = _parse_codebuddy_output(stdout, search=search)
             else:
                 raise CliUnavailableError(f"不支持的 CLI 服务商：{profile.provider}")
 

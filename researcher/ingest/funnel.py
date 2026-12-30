@@ -25,7 +25,6 @@ from .collectors import (
     article,
     detail_date,
     matches_prefix,
-    parse_date,
     source_config,
     stamp,
 )
@@ -38,6 +37,7 @@ from .gate import (
     publication_state,
     publisher_for,
     publishers,
+    stored_publication,
 )
 
 
@@ -261,13 +261,13 @@ async def prepare_original(item, source, client, policy):
     config = source_config(source)
     resource = await article(client,config,item["canonical_url"])
     declared = await asyncio.to_thread(detail_date,resource,config)
-    published = None if item["gate_reason"]=="inferred_date" else parse_date(item["published_at"])
-    if declared and (not published or declared < published):
-        published = declared
     with db.transaction() as c:
         current = c.execute("SELECT * FROM feed_items WHERE id=?", (item["id"],)).fetchone()
         if current["state"]!=item["state"]:
             return None
+        published = stored_publication(current)
+        if declared and (not published or declared < published):
+            published = declared
         state, reason = publication_state(c,current,published,datetime.now(timezone.utc),policy)
         if item["state"]=="selected" and state=="discovered":
             state = "selected"
