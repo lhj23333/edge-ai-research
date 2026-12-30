@@ -23,11 +23,6 @@ from researcher.station_web import reading_snapshot
 from researcher.worker import claim_task
 
 
-@pytest.mark.parametrize("path", ["/admin/sources", "/admin/funnel", "/admin/eval", "/settings", "/updates?view=all", "/updates?view=heat"])
-def test_pages_render(client, path):
-    assert client.get(path).status_code == 200
-
-
 def test_preview_and_collect_endpoint_use_the_same_publication_rules(client, csrf, raspberry_feed):
     source = FeedConfig(key="raspberry-pi", name="Raspberry Pi", kind="rss", tier="T1.5", url=raspberry_feed, publisher="raspberry-pi", enabled=True)
     data = {"csrf": csrf, "source": source.model_dump_json()}

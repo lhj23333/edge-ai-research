@@ -15,19 +15,27 @@ from researcher import db
 from researcher.app import BUILD_ID, render_markdown
 from researcher.cli import backup, lock_file, restore
 from researcher.config import DATA, Profile, save_profile, settings
+from researcher.providers import source_url, structured_json
 from researcher.research_engine import ResearchRun
-from researcher.providers import source_url
 from researcher.scheduler import next_run, next_topic_run, tick
 from researcher.service import save_artifact
-from researcher.providers import structured_json
 
 
-@pytest.mark.parametrize("path", ["/", "/updates", "/map", "/api/industry/overview", "/map?view=vendor", "/map?view=compare", "/map?view=market", "/map?view=deployment", "/map?view=sources", "/map?view=review", "/evidence", "/questions", "/personal", "/watchlist", "/topics", "/library", "/settings", "/tasks", "/health", "/static/style.css", "/static/station.css", "/static/station.js", "/static/app.js", "/static/htmx.min.js"])
+@pytest.mark.parametrize("path", [
+    "/", "/updates", "/updates?view=all", "/updates?view=heat", "/updates?view=published",
+    "/map", "/map?view=vendor", "/map?view=compare", "/map?view=market", "/map?view=software",
+    "/map?view=deployment", "/map?view=sources", "/map?view=review", "/evidence", "/questions",
+    "/personal", "/watchlist", "/topics", "/library", "/settings", "/tasks", "/research",
+    "/admin/sources", "/admin/funnel", "/admin/eval", "/api/industry/overview", "/health",
+    "/static/style.css", "/static/station.css", "/static/station.js", "/static/app.js", "/static/htmx.min.js",
+])
 def test_routes_and_headers(client, path):
     response = client.get(path)
     assert response.status_code == 200
     assert response.headers["x-frame-options"] == "DENY"
     assert "frame-ancestors 'none'" in response.headers["content-security-policy"]
+    if not path.startswith(("/api/", "/static/", "/health")):
+        assert "<main" in response.text and "<h1" in response.text
 
 
 def test_health_exposes_loaded_build_and_database_schema(client):
