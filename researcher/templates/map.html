@@ -1,6 +1,7 @@
 {% extends 'base.html' %}
 {% from 'ui.html' import page_header %}
 {% from 'industry_macros.html' import editor,detail,entity_form with context %}
+{% from 'macros.html' import token with context %}
 {% block content %}
 {{ page_header('Industry atlas','产业地图','从器件和部署组合追踪厂商、软件支持与下游采用。每条关系都可核对原文。') }}
 <div class="stack industry">
@@ -15,6 +16,33 @@
   {{ editor(catalog,kinds) }}
   <section class="panel stack">
     <h2>需要人工核对</h2>
+    {% if case_count is defined %}
+    <details open>
+    <summary>关系与归属 · 待核对 {{ case_count }}</summary>
+    <div class="stack">
+    <p class="panel-note">同一资料提到的产品、案例与设备只作为核对线索。请根据原文补录明确关系，或注明忽略原因。</p>
+    <nav class="chips"><a class="chip" href="?view=review">待核对</a><a class="chip" href="?view=review&issue=confirmed">已确认</a><a class="chip" href="?view=review&issue=dismissed">已忽略</a></nav>
+    {% for c in cases %}
+      <article class="list-item">
+        <strong>{{ c.issue }}</strong>
+        {% for n in [c.node,c.other] if n %}
+        <a href="/map/entity/{{ n.entity_id }}">#{{ n.entity_id }} · {{ n.kind }} · {{ n.name }} {{ n.brand }} {{ n.variant }}</a>
+        {% endfor %}
+        {% for id in c.facts %}<a href="/map/fact/{{ id }}">事实 #{{ id }}</a>{% endfor %}
+        {% if c.predicate and c.decision=='open' %}<a href="?view=review&candidate={{ c.key|urlencode }}#add-fact">根据原文补录「{{ c.predicate }}」</a>{% endif %}
+        {% if c.reason %}<small>{{ c.reason }}</small>{% endif %}
+        <form method="post" action="/api/industry/edits" class="actions">{{ token() }}
+          <input type="hidden" name="action" value="review_case"><input type="hidden" name="case_key" value="{{ c.key }}">
+          <input type="hidden" name="id" value="{{ c.node.entity_id }}"><input type="hidden" name="previous" value="{{ c.decision }}">
+          <input required name="reason" maxlength="600" placeholder="核对理由">
+          {% if c.can_confirm and c.decision=='open' %}<button class="button" name="decision" value="confirmed">确认同一组件，保留两条依据</button>{% endif %}
+          <button class="button" name="decision" value="{{ 'open' if c.decision!='open' else 'dismissed' }}">{{ '重新核对' if c.decision!='open' else '忽略线索' }}</button>
+        </form>
+      </article>
+    {% endfor %}
+    </div>
+    </details>
+    {% endif %}
     {% if identities %}
     <h3>档案身份待复核</h3>
     <p class="panel-note">同名档案缺少品牌或版本依据。请从档案核对原文，确认相同后再合并。</p>
@@ -24,9 +52,17 @@
     </div>
     {% endfor %}
     {% endif %}
-    {% for f in reviews %}<a class="list-item" href="/map/fact/{{ f.id }}"><strong>{{ f.source }} · {{ f.predicate }} → {{ f.target }}</strong><small>{{ f.reason }}</small></a>
+    {% for f in reviews %}<a class="list-item" href="/map/fact/{{ f.id }}"><strong>{{ f.source }} · {{ f.predicate }} → {{ f.target }}</strong><small>{{ '同一条件下存在不同规格值，请核对各份依据' if f.status=='published' else f.reason }}</small></a>
     {% else %}<p class="muted">本页没有待复核事实。</p>{% endfor %}
-    {% for e in errors %}<details><summary>提取异常 #{{ e.id }} · {{ e.reason }}</summary><a href="/documents/{{ e.document_id }}?version={{ e.version }}">查阅原文并补充事实</a><pre class="source-content">{{ e.snapshot }}</pre></details>{% endfor %}
+    <h3>提取异常 · 待处理 {{ open_count }}</h3>
+    <nav class="chips">{% for key,label in [('open','待处理'),('resolved','已补录'),('dismissed','已忽略')] %}<a class="chip {{ 'is-active' if issue==key }}" href="?view=review&issue={{ key }}">{{ label }}</a>{% endfor %}</nav>
+    {% for e in errors %}<details id="issue-{{ e.id }}"><summary>提取异常 #{{ e.id }} · V{{ e.version }} · {{ e.reason }}</summary>
+    <a target="_blank" href="/documents/{{ e.document_id }}?version={{ e.version }}">查阅原文</a>
+    {% if e.state=='open' %}<a href="/map?view=review&issue_id={{ e.id }}#add-fact">补录并结案</a>{% endif %}
+    {% if e.fact_id %}<a href="/map/fact/{{ e.fact_id }}">关联事实 #{{ e.fact_id }}</a>{% endif %}
+    <pre class="source-content">{{ e.snapshot }}</pre>
+    <form method="post" action="/api/industry/edits">{{ token() }}<input type="hidden" name="action" value="issue"><input type="hidden" name="issue_id" value="{{ e.id }}">
+    <button class="button" name="state" value="{{ 'dismissed' if e.state=='open' else 'open' }}">{{ '忽略' if e.state=='open' else '重新打开' }}</button></form></details>{% endfor %}
     {% if archived %}<details><summary>已归档的对象</summary>{% for n in archived %}<a class="list-item" href="/map/entity/{{ n.id }}">{{ n.name }}</a>{% endfor %}</details>{% endif %}
   </section>
 {% else %}
@@ -47,20 +83,22 @@
     {% set selected=comparison['items']|map(attribute='id')|list %}
     <form class="panel stack" data-compare-picker>
       <input type="hidden" name="view" value="compare">
-      <div class="panel-head"><h2>选择同一形态的对象</h2><span data-compare-count></span><button class="button primary">对比</button></div>
+      <div class="panel-head"><h2>选择产品、部署方案或厂商</h2><span data-compare-count></span><button class="button primary">对比</button></div>
       <div class="product-options">
       {% for n in comparison['items'] + data['items'] %}
         {% if loop.index<=selected|length or n.id not in selected %}
-        <label class="select-card"><input name="id" type="checkbox" value="{{ n.id }}" data-kind="{{ n.kind }}" {{ 'checked' if n.id in selected }}>{{ n.name }} · {{ n.kind }} {{ n.brand }} {{ n.variant }}</label>
+        <label class="select-card"><input name="id" type="checkbox" value="{{ n.id }}" data-kind="{{ n.kind }}" {{ 'checked' if n.id in selected }}>{{ n.name }} · {{ n.kind }} {{ n.brand }} {{ n.variant }} #{{ n.id }}</label>
         {% endif %}
       {% endfor %}
       </div>
     </form>
     {% if selected %}
     <section class="panel stack"><p>仅在模型、精度、批量、系统与功耗等条件一致时比较性能。空白项表示缺少依据。</p>
-    <div class="industry-viewport"><table class="compare-table"><thead><tr><th>属性</th>{% for n in comparison['items'] %}<th><a href="/map/entity/{{ n.id }}">{{ n.name }}</a></th>{% endfor %}</tr></thead>
-    <tbody>{% for key,cells in comparison.matrix.items() %}<tr><th>{{ key }}{% if key in comparison.comparable %}<small>{{ "条件一致" if comparison.comparable[key] else "仅供查阅" }}</small>{% endif %}</th>{% for cell in cells %}{% set node_id=selected[loop.index0] %}<td>
-      {% for f in cell %}<a class="compare-value" href="/map/fact/{{ f.id }}">{{ f.source if f.object==node_id and f.predicate!='规格' else f.target if f.predicate!='规格' }} {{ detail(f.details) }}</a>{% else %}—{% endfor %}
+    <div class="industry-viewport"><table class="compare-table"><thead><tr><th>属性</th>{% for n in comparison['items'] %}<th><a href="/map/entity/{{ n.id }}">{{ n.name }} · {{ n.brand or "品牌未注明" }} · {{ n.variant or n.kind }} · #{{ n.id }}</a></th>{% endfor %}</tr></thead>
+    <tbody>{% for key,cells in comparison.matrix.items() %}<tr><th>{{ key }}{% if key in comparison.comparable %}<small>{{ "条件一致" if comparison.comparable[key] else comparison.reasons[key] }}</small>{% endif %}</th>{% for cell in cells %}{% set node_id=selected[loop.index0] %}<td>
+      {% for f in cell %}<div class="compare-value">{{ f.source if f.object==node_id and f.predicate!='规格' else f.target if f.predicate!='规格' }} {{ detail(f.details) }}
+        {% if f.conflict %}<strong>存在冲突</strong>{% endif %}
+        {% for fid in f.facts or [f.id] %}<a href="/map/fact/{{ fid }}">依据 #{{ fid }}</a>{% endfor %}</div>{% else %}—{% endfor %}
     </td>{% endfor %}</tr>{% endfor %}</tbody></table></div></section>
     {% endif %}
   {% else %}
@@ -81,7 +119,7 @@
 {% endif %}
 <div class="actions">
   {% if options.offset %}<a class="button" href="{{ request.url.include_query_params(offset=[0,options.offset-options.limit]|max) }}">上一页</a>{% endif %}
-  {% if (waiting|length>=options.limit if view=='sources' else [errors|length,reviews|length,archived|length,identities|length]|max>=options.limit if view=='review' else data.remaining) %}
+  {% if (waiting|length>=options.limit if view=='sources' else [cases|default([])|length,errors|length,reviews|length,archived|length,identities|length]|max>=options.limit if view=='review' else data.remaining) %}
   <a class="button" href="{{ request.url.include_query_params(offset=options.offset+options.limit) }}">下一页</a>{% endif %}
 </div>
 </div>

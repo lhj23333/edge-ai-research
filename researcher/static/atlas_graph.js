@@ -102,7 +102,6 @@ class AtlasGraph {
     this.zoom = d3.zoom().scaleExtent([0.06, 4]).clickDistance(4)
       .on("start", event => {
         if (event.sourceEvent) {
-          this.anchorId = event.sourceEvent.target.closest(".vertex")?.dataset.id;
           this.actions.beforeMove();
         }
       })
@@ -150,7 +149,7 @@ class AtlasGraph {
     if (compact !== this.compact) {
       this.compact = compact;
       this.world.classed("compact",compact);
-      this.world.selectAll(".vertex .name")
+      this.world.selectAll(".vertex:not(.identity) .name")
         .attr("y",n => compact ? 8 : 30-n.h/2)
         .attr("font-size",n => compact ? n.compactSize : n.nameSize);
     }
@@ -168,11 +167,17 @@ class AtlasGraph {
     const space = Math.min(h/3, this.mini.node().getBoundingClientRect().height + 24);
     const k = Math.max(0.06, Math.min(1.14, (w - 24) / width, (h - space) / height));
     this.setTransform({x: w / 2 - (left + width / 2) * k, y: (h - space) / 2 - (top + height / 2) * k, k});
-    this.state.baseline = k / (1.35 ** this.state.level);
+    this.state.baseline = k;
+    this.actions.scaleChanged(k);
+  }
+
+  locate(node, k=1) {
+    const {w,h} = this.measure();
+    this.autoFit = false;
+    this.setTransform({x:w/2-node.x*k, y:h/2-node.y*k, k});
   }
 
   scale(factor) {
-    this.anchorId = null;
     this.actions.beforeMove();
     this.svg.call(this.zoom.scaleBy, factor);
     this.actions.afterMove();
@@ -183,20 +188,38 @@ class AtlasGraph {
     return Math.ceil(this.metrics.measureText(text).width);
   }
 
-  sizeNode(n, overview, more) {
-    const spec = n.specs?.[0];
-    n.title = n.name + (n.count ? " · " + n.count : "");
-    n.meta = n.count ? (n.owner ? "展开关联" : "展开分类") :
-      [n.kind,n.variant || n.brand].filter(Boolean).join(" · ");
-    n.extra = "";
-    if (more && !n.count) {
-      n.extra = spec ? [spec.field+" "+spec.value,spec.grades.join("/")].join(" · ") :
-        [n.brand,n.variant,n.degree + " 条关联"].filter(Boolean).join(" · ");
+  // 优先在词间换行。连续的长料号按字符分行，保留每一位型号和后缀。
+  wrap(value, width, size, weight) {
+    const lines = [];
+    let line = "";
+    for (const token of value.match(/[a-zA-Z0-9_.+-]+|./gu) || []) {
+      if (line && this.width(line+token,size,weight)>width) {
+        lines.push(line);
+        line = "";
+      }
+      for (const char of token) {
+        if (line && this.width(line+char,size,weight)>width) {
+          lines.push(line);
+          line = "";
+        }
+        line += char;
+      }
     }
+    if (line) lines.push(line);
+    return lines;
+  }
+
+  sizeNode(n, overview) {
+    n.title = n.name + (n.count ? " · " + n.count : "");
+    n.meta = n.related_facts ? "查看跨页关系" : n.model_group ? [n.kind,n.brand,"展开变体"].join(" · ") : n.count ? (n.owner ? "展开关联" : "展开分类") :
+      [n.kind, n.software_name || n.variant, n.brand, n.category, "#" + n.id, n.identity_review && "待核对"].filter(Boolean).join(" · ");
     n.fontSize = overview ? 21 : 17;
-    n.w = Math.min(overview ? 224 : 280, Math.max(overview ? 178 : 198,
-      this.width(n.title,n.fontSize,600)+60, this.width(n.meta,14)+82, this.width(n.extra,14)+30));
-    n.h = n.extra ? 108 : 78;
+    n.w = Math.min(overview ? 254 : 300, Math.max(overview ? 178 : 198,
+      this.width(n.title,n.fontSize,600)+60, this.width(n.meta,14)+82));
+    n.lines = this.wrap(n.title,n.w-66,n.fontSize,600);
+    n.metaLines = this.wrap(n.meta,n.w-92,14,400);
+    n.titleHeight = (n.lines.length-1)*(n.fontSize+5);
+    n.h = 78 + n.titleHeight + (n.metaLines.length-1)*19;
   }
 
   // 只交换新出现的节点，缩短同一产业链各对象间的连线。
@@ -230,22 +253,22 @@ class AtlasGraph {
     const graph = new dagre.graphlib.Graph().setGraph({rankdir: "LR", ranksep: 70, nodesep: 26})
       .setDefaultEdgeLabel(() => ({}));
     const columns = new Map();
-    const more = state.level === 3;
     const compatibility = data.edges.some(edge => edge.predicate === "兼容设备");
-    const overview = global && state.level === 0 && data.nodes.length <= 22;
-    const splitBoards = compatibility && (!global || state.level >= 2 ||
+    const overview = global && data.nodes.length <= 22;
+    const splitBoards = compatibility && (!global ||
       data.nodes.filter(n => n.layer === "模组与板卡").length > 6);
     for (const n of data.nodes) {
       let rank = order.indexOf(n.layer)*2;
-      if (splitBoards && ["加速卡","加速模组","扩展板"].includes(n.kind)) rank++;
-      if (!global) {
-        if (n.kind === "采用案例") rank--;
-        if (n.kind === "计算架构") rank--;
+      if (n.layer === "软件与模型" && state.view === "software") {
+        rank = {"软件":10, "软件版本":12, "模型":14}[n.kind];
+        if (n.kind === "软件" && ["驱动","系统依赖","固件"].includes(n.category)) rank = 8;
       }
+      if (splitBoards && ["加速卡","加速模组","扩展板"].includes(n.kind)) rank++;
+      if (!global && n.kind === "采用案例") rank--;
       delete n.y;
       if (!columns.has(rank)) columns.set(rank, []);
       columns.get(rank).push(n);
-      this.sizeNode(n,overview,more);
+      this.sizeNode(n,overview);
       graph.setNode(String(n.id), {width: n.w, height: n.h});
     }
     for (const e of data.edges) graph.setEdge(String(e.source), String(e.target));
@@ -256,14 +279,17 @@ class AtlasGraph {
     const focusIndex = active.findIndex(rank => columns.get(rank).some(n => n.id === state.center));
     const origin = global ? (active.length-1)/2 : Math.max(0,focusIndex);
     let bottom = 0;
-    const stride = this.stride = overview ? 338 : 406;
-    const gap = 168;
+    const stride = this.stride = overview ? 364 : 426;
+    const gap = Math.max(168, (d3.max(data.nodes,n=>n.h) || 0)+48);
     for (const [i, rank] of active.entries()) {
       const nodes = columns.get(rank).sort((a,b) =>
         graph.node(String(a.id)).y - graph.node(String(b.id)).y);
       const occupied = [];
       const x = (i - origin) * stride;
       let heading = global ? nodes[0].layer : [...new Set(nodes.map(n => n.kind))].join(" / ");
+      if (nodes[0].kind === "设备与部署") heading = "设备与部署";
+      if (state.view === "software" && nodes[0].layer === "软件与模型")
+        heading = rank === 8 ? "驱动与系统依赖" : nodes[0].kind;
       if (global && splitBoards && rank === 4) heading = "主板与核心板";
       if (global && splitBoards && rank === 5) heading = "加速与扩展";
       const previous = n => this.positions[n.id] || this.positions["kind-" + n.kind];
@@ -296,7 +322,7 @@ class AtlasGraph {
     for (const [j,n] of software.entries()) {
       const start = Math.floor(j / span) * span;
       n.x = (Math.floor((span - Math.min(software.length - start, span)) / 2) + j - start - origin) * stride;
-      n.y = bottom + 176 + Math.floor(j / span) * gap;
+      n.y = bottom + 92 + gap/2 + Math.floor(j / span) * gap;
     }
     const top = d3.min(data.nodes, n => n.y - n.h / 2) ?? 0;
     for (const lane of lanes) lane.y = top - 40;
@@ -310,28 +336,23 @@ class AtlasGraph {
     this.headings = lanes.map(lane => ({x:lane.x,y:lane.y-4,w:210,h:34}));
   }
 
-  // 先排数量和接口，再排关系名称。标签与卡片、标题或已排标签相交时沿线换位置。
+  // 聚合数量优先，沿线寻找不遮挡卡片、标题和已有标签的位置。
   captions(groups,lines) {
     const occupied = [...this.data.nodes,...this.headings];
-    const overview = this.state.level === 0 && !this.state.center;
+    const overview = !this.state.center;
     const size = overview ? 17 : 14;
     const candidates = groups.nodes().map((el,i) => {
       const g = d3.select(el), edge = g.datum();
-      const info = edge.details, count = edge.facts.length;
-      const params = [info.role,info.interface,info.quantity && "× " + info.quantity,info.level,info.date]
-        .filter(Boolean).join(" · ");
+      const count = edge.relations;
       const tally = count > 1 ? "× " + count : "";
-      edge.description = [edge.label,params,tally,edge.grades.join(" / ")].filter(Boolean).join(" · ");
-      const important = info.quantity || info.interface || info.role;
-      const show = this.state.level === 3 || (important && (this.state.center || this.state.view === "deployment"));
-      const caption = [edge.label,params,tally].filter(Boolean).join(" · ");
-      const choices = show ? [caption,params || tally || edge.label] : [tally || edge.label];
-      g.classed("summary",Boolean(important || tally));
-      return {note:g,line:lines[i],choices,always:Boolean(show || tally),priority:important ? 2 : tally ? 1 : 0};
+      edge.description = [edge.label,tally].filter(Boolean).join(" · ");
+      const choices = [edge.description,tally || edge.label];
+      g.classed("summary",Boolean(tally));
+      return {note:g,line:lines[i],choices,priority:tally ? 1 : 0};
     });
-    for (const {note,line,choices,always} of candidates.sort((a,b) => b.priority-a.priority)) {
+    for (const {note,line,choices} of candidates.sort((a,b) => b.priority-a.priority)) {
       const length = line.getTotalLength();
-      note.attr("display",null).classed("labeled",always);
+      note.attr("display",null);
       const text = note.select("text").attr("font-size",size);
       let placed = false;
       for (const label of new Set(choices)) {
@@ -355,7 +376,7 @@ class AtlasGraph {
     }
   }
 
-  // 提示采用屏幕坐标，缩小全景时仍能读到完整型号、版本和关系条件。
+  // 提示采用屏幕坐标，缩小全景时仍能读到完整型号与关系名称。
   describe(event, title, description) {
     const node = this.tip.node();
     const stage = node.parentElement.getBoundingClientRect();
@@ -375,23 +396,10 @@ class AtlasGraph {
     node.style.top = Math.max(6,Math.min(stage.height-node.offsetHeight-6,top))+"px";
   }
 
-  writeText(text, value, width, fontSize) {
-    text.text(value).attr("font-size",fontSize);
-    if (!value) return;
-    const target = text.node();
-    const length = target.getComputedTextLength();
-    if (length <= width) return;
-    const size = Math.max(13,Math.floor(fontSize*width/length));
-    text.attr("font-size",size);
-    if (target.getComputedTextLength() <= width) return;
-    let low = 0, high = value.length;
-    while (low+1 < high) {
-      const mid = Math.floor((low+high)/2);
-      text.text(value.slice(0,mid)+"…");
-      if (target.getComputedTextLength() <= width) low = mid;
-      else high = mid;
-    }
-    text.text(value.slice(0,low)+"…");
+  writeText(text, lines, size, step) {
+    text.attr("font-size",size).attr("xml:space","preserve");
+    text.selectAll("tspan").data(lines).join("tspan")
+      .attr("x",text.attr("x")).attr("dy",(_,i)=>i ? step : 0).text(line=>line);
   }
 
   draw(data, state, mode, restore) {
@@ -399,7 +407,6 @@ class AtlasGraph {
     this.state = state;
     if (restore) this.positions = restore.positions;
     if (mode === "new") this.positions = {};
-    const anchor = mode === "zoom" && this.positions[this.anchorId];
     this.layout(data,state);
     const byId = new Map(data.nodes.map(n => [n.id,n]));
     new AtlasRoutes(byId,data.edges,this.stride,this.headings);
@@ -408,21 +415,8 @@ class AtlasGraph {
     const shared = new Set(matches.map(m => m.id));
     const sharedFacts = new Set(matches.flatMap(m => m.facts));
     for (const edge of data.edges) edge.shared = edge.facts.some(id => sharedFacts.has(id));
-    // 分别沿供应和采用方向追踪，兼容与合作不会延伸出采用路径。
-    const path = new Set();
-    for (const [from,to] of [["source","target"],["target","source"]]) {
-      const seen = new Set(state.selected);
-      const queue = [...seen];
-      for (const id of queue) {
-        for (const e of data.edges) {
-          if (e[from] !== id || e.style !== "direct") continue;
-          path.add(e);
-          if (!seen.has(e[to])) {
-            seen.add(e[to]);
-            queue.push(e[to]);
-          }
-        }
-      }
+    for (const edge of data.edges) if (edge.shared) {
+      for (const id of [edge.source,edge.target]) if (!state.selected.includes(id)) shared.add(id);
     }
     const edgeKey = d => d.facts.join(",");
     const lanes = d3.select("#atlas-wires").selectAll("g.connection").data(data.edges,edgeKey)
@@ -433,7 +427,6 @@ class AtlasGraph {
         return g;
       })
       .attr("class", d => ["connection",d.style,d.shared && "shared"].filter(Boolean).join(" "))
-      .classed("path",d => !state.common && path.has(d))
       .attr("aria-label", d => byId.get(d.source).name + " " + d.label + " " + byId.get(d.target).name)
       .on("keydown", activate);
     // 标签统一绘制在连线之上，交叉处的其他连线不会遮盖文字。
@@ -449,7 +442,8 @@ class AtlasGraph {
       .on("click", (event,d) => this.actions.evidence(d.facts))
       .on("mouseenter focus", (event,d) => {
         this.highlight(null,d);
-        this.describe(event,byId.get(d.source).title+" → "+byId.get(d.target).title,d.description);
+        this.describe(event,byId.get(d.source).title+" → "+byId.get(d.target).title,
+          [d.description,d.facts.length+" 条事实",d.sources+" 个来源"].join(" · "));
       })
       .on("mouseleave blur", () => this.highlight());
     // select 让子元素继承当前关系数据，重用的连线及其点击区域必须同时更新。
@@ -464,7 +458,7 @@ class AtlasGraph {
         const g = enter.append("g").attr("class","vertex").attr("tabindex",0).attr("role","button");
         g.append("rect").attr("class","tile").attr("rx",11);
         g.append("use").attr("width",16).attr("height",16);
-        for (const key of ["name","meta","extra"]) g.append("text").attr("class",key);
+        for (const key of ["name","meta"]) g.append("text").attr("class",key);
         const toggle = g.append("g").attr("class","toggle").attr("role","button");
         toggle.append("circle").attr("r",12);
         toggle.append("text").attr("text-anchor","middle").attr("y",6);
@@ -472,12 +466,13 @@ class AtlasGraph {
       })
       .attr("transform", n => "translate(" + n.x + " " + n.y + ")")
       .attr("data-layer",n => n.layer).attr("data-id",n => n.id).attr("data-kind",n => n.kind)
-      .attr("aria-label", n => [n.name,n.kind,n.brand,n.variant,n.count].filter(Boolean).join(" · "))
+      .attr("aria-label", n => n.count ? n.title : [n.name,n.kind,n.meta].join(" · "))
+      .classed("identity",n => !n.count || n.model_group || n.lines.length>1 || n.metaLines.length>1)
       .classed("selected", n => state.selected.includes(n.id) || state.center === n.id)
       .classed("shared",n => shared.has(n.id))
       .on("mouseenter focus", (event,n) => {
         this.highlight(n.id);
-        const info = n.count ? n.layer : [n.kind,n.brand,n.variant,n.specs?.length && n.extra,n.degree+" 条关系"]
+        const info = n.count ? n.layer : [n.meta,n.degree+" 条关系"]
           .filter(Boolean).join(" · ");
         if (this.transform.k < 1 || event.currentTarget.textContent.includes("…") || n.variant)
           this.describe(event,n.title,info);
@@ -495,17 +490,16 @@ class AtlasGraph {
       const left = -n.w/2, top = -n.h/2;
       const opened = graph.actions.opened(n);
       g.select(".tile").attr("x",left).attr("y",top).attr("width",n.w).attr("height",n.h);
-      g.select("use").attr("href","#atlas-icon-" + n.layer).attr("x",left+14).attr("y",top+44);
-      graph.writeText(g.select(".name").attr("x",left+14).attr("y",top+30),n.title,n.w-58,n.fontSize);
+      g.select("use").attr("href","#atlas-icon-" + n.layer).attr("x",left+14).attr("y",top+44+n.titleHeight);
+      graph.writeText(g.select(".name").attr("x",left+14).attr("y",top+30),n.lines,n.fontSize,n.fontSize+5);
       n.nameSize = Number(g.select(".name").attr("font-size"));
       n.compactSize = Math.max(n.nameSize,Math.min(25,Math.floor((n.w-60)*n.nameSize /
         Math.max(1,g.select(".name").node().getComputedTextLength()))));
-      graph.writeText(g.select(".meta").attr("x",left+37).attr("y",top+58),n.meta,n.w-80,14);
-      graph.writeText(g.select(".extra").attr("x",left+14).attr("y",top+87),n.extra,n.w-28,14);
+      graph.writeText(g.select(".meta").attr("x",left+37).attr("y",top+58+n.titleHeight),n.metaLines,14,19);
       const visible = n.count || (!state.common && (n.degree || state.branches[n.id]));
       const toggle = g.select(".toggle").attr("transform","translate("+(n.w/2-22)+" 0)")
         .attr("display",visible ? null : "none").attr("tabindex",visible ? 0 : -1)
-        .attr("aria-label",(opened ? "收起" : "展开") + n.name)
+        .attr("aria-label",n.related_facts ? "查看"+n.name+"关系" : (opened ? "收起" : "展开") + n.name)
         .on("click",event => { event.stopPropagation(); graph.actions.toggle(n); })
         .on("dblclick", event => event.stopPropagation()).on("keydown",activate);
       toggle.select("text").text(opened ? "−" : "＋");
@@ -521,12 +515,15 @@ class AtlasGraph {
     if (restore) {
       this.autoFit = restore.autoFit;
       this.setTransform(restore);
-    } else if (mode === "new" || mode === "fit" || this.autoFit && mode !== "zoom") this.fit();
-    else if (anchor && this.positions[this.anchorId]) {
-      const next = this.positions[this.anchorId];
-      const {x,y,k} = this.transform;
-      this.setTransform({x:x+(anchor.x-next.x)*k, y:y+(anchor.y-next.y)*k, k});
-    } else this.move(this.transform);
+    } else if (mode === "new" || mode === "fit" || this.autoFit) {
+      this.fit();
+      if (this.transform.k < .58 && data.nodes.length > 60) {
+        const anchor = data.nodes.find(n => n.id === state.center || n.id === state.detail) ||
+          data.nodes.find(n => n.kind === state.locating) || data.nodes[0];
+        this.locate(anchor,.85);
+      }
+    }
+    else this.move(this.transform);
 
     function activate(event) {
       if (!["Enter"," "].includes(event.key)) return;
@@ -540,7 +537,7 @@ class AtlasGraph {
     this.tip.property("hidden",true);
     const active = new Set(id ? [id] : edge ? [edge.source,edge.target] : []);
     const enabled = active.size > 0;
-    const selected = new Set(this.state.common ? [] : this.state.selected);
+    const selected = new Set(this.state.common ? [] : [...this.state.selected,this.state.detail].filter(Number.isInteger));
     const linked = e => id ? [e.source,e.target].includes(id) : e === edge;
     d3.selectAll("#connections .connection, #connections .annotation").each(function(e) {
       const near = linked(e);
@@ -550,6 +547,8 @@ class AtlasGraph {
         .classed("chosen",!enabled && (selected.has(e.source) || selected.has(e.target)));
     });
     d3.selectAll("#vertices .vertex").classed("dim",n => enabled && !active.has(n.id))
+      .classed("related",n => !enabled && !selected.has(n.id) && this.data.edges.some(e =>
+        (e.source === n.id && selected.has(e.target)) || (e.target === n.id && selected.has(e.source))))
       .classed("near",n => active.has(n.id));
     if (enabled) d3.selectAll("#connections .near").raise();
   }

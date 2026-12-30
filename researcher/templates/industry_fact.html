@@ -7,11 +7,14 @@
 {{ page_header('Evidence · #' ~ fact.id,'核对事实',{'published':'已确认','pending':'待复核','rejected':'已驳回'}[fact.status] ~ ' · 修订 ' ~ fact.revision) }}
 <div class="layout-split">
   <div class="stack">
-    <section class="panel">{{ relation(fact) }}<p>{{ fact.reason }}</p></section>
+    <section class="panel">{{ relation(fact) }}<p>{{ fact.reason }}</p>{% for id in fact.conflict %}<a href="/map/fact/{{ id }}">冲突事实 #{{ id }}</a>{% endfor %}</section>
     {% for r in fact.references %}
     <article class="panel stack">
-      <h2><a href="/documents/{{ r.document_id }}?version={{ r.version_id }}#chunk-{{ r.chunk_id }}">{{ r.title }}</a></h2>
+      <h2><a href="/documents/{{ r.document_id }}?version={{ r.version_id }}#chunk-{{ r.chunk_id }}">{{ r.title or '文档 #' ~ r.document_id ~ '（版本 #' ~ r.version_id ~ '）' }}</a></h2>
       <div class="chips"><span class="badge">{{ r.grade }}</span><span>{{ r.verdict }} · {{ r.verification }} · {{ '当前版本' if r.current else '历史版本' }} · 片段 {{ r.chunk_id }}</span></div>
+      {% for m in fact.mentions if m.claim_id==r.claim_id and m.chunk_id==r.chunk_id %}
+        <small>{{ '历史档案' if m.historical else '提取名称' }} · {{ '主体' if m.side=='subject' else '对象' }} · {{ [m.name,m.kind,m.brand,m.variant,m.category]|select|join(' · ') }}</small>
+      {% endfor %}
       <blockquote>{{ r.excerpt }}</blockquote><details><summary>阅读本地片段</summary><pre class="source-content">{{ r.content }}</pre></details>
       <div class="actions"><a class="button" href="{{ r.url }}" rel="noopener noreferrer" target="_blank">外部原文</a>{% if r.task_id %}<a class="button" href="/tasks/{{ r.task_id }}">提取任务</a>{% endif %}</div>
     </article>

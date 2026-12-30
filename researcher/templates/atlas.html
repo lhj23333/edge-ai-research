@@ -18,7 +18,7 @@
       <div class="map-menu" id="atlas-results" hidden></div>
     </div>
     <nav id="atlas-views" aria-label="研究视角">
-      {% for key in ['overview','deployment','vendor','market'] %}<button data-view="{{ key }}" aria-pressed="{{ 'true' if view==key else 'false' }}">{{ views[key] }}</button>{% endfor %}
+      {% for key in ['vendor','deployment','market','software','overview'] %}<button data-view="{{ key }}" aria-pressed="{{ 'true' if view==key else 'false' }}">{{ views[key] }}</button>{% endfor %}
     </nav>
     <details class="atlas-popup" id="filters">
       <summary class="button">{{ icon('filter') }}筛选</summary>
@@ -26,8 +26,17 @@
         {% for key,label,values in [('group','产业环节',catalog.groups),('kind','类别',kinds),('predicate','关系',catalog.relations),('grade','证据来源',['人工核对','厂商宣称','客户确认','合作方确认','独立实测','媒体转述'])] %}
         <label>{{ label }}<select name="{{ key }}"><option value="">全部</option>{% for value in values %}<option {{ 'selected' if options[key]==value }}>{{ value }}</option>{% endfor %}</select></label>
         {% endfor %}
+        <label>分类<select name="classification"><option value="">全部</option>
+          {% for key in ['软件类别','AI任务','案例类别'] %}<optgroup label="{{ key }}">{% for label in catalog.terms[key] %}<option {{ 'selected' if options.classification==label }}>{{ label }}</option>{% endfor %}</optgroup>{% endfor %}
+          <option {{ 'selected' if options.classification=='待分类' }}>待分类</option>
+        </select></label>
+        <label>查找关联对象或条件<input type="search" id="facet-query" placeholder="名称、编号、规格、接口或职责"></label>
         <label>关联对象<select name="facet"><option value="">全部</option>
-          {% for key,items in facets.items() %}<optgroup label="{{ views[key] }}">{% for f in items %}<option value="{{ f.target }}" {{ 'selected' if options.facet==f.target }}>{{ f.target_kind }} · {{ f.target }}</option>{% endfor %}</optgroup>{% endfor %}
+          {% if options.facet %}<option selected value="{{ options.facet }}">{{ options.facet }}</option>{% endif %}
+        </select></label>
+        <button id="more-facets" type="button" hidden>更多关联对象</button>
+        <label>日期依据<select name="date_kind">
+          {% for value, label in [('business','业务发生'),('published','资料发布'),('recorded','首次收录'),('updated','事实更新')] %}<option value="{{ value }}" {{ 'selected' if options.date_kind==value }}>{{ label }}</option>{% endfor %}
         </select></label>
         <label>起始日期<input type="date" name="since" value="{{ options.since }}"></label>
         <div class="actions"><button class="button primary">应用筛选</button><button class="button" type="reset">清除筛选</button></div>
@@ -39,7 +48,7 @@
       <summary class="button">{{ icon('sliders') }}管理</summary>
       <nav class="map-menu">
         <a href="?view=sources">资料维护</a>
-        <a href="?view=review">待复核 · {{ overview.pending }}</a>
+        <a href="?view=review">复核事实与关系</a>
         <a href="?view=missing">待补充 · {{ overview.unlinked }}</a>
       </nav>
     </details>
@@ -51,13 +60,17 @@
       {% for g in overview.groups %}
         <div data-layer="{{ g.name }}">
           <input type="checkbox" checked aria-label="显示{{ g.name }}" value="{{ g.name }}">
-          <a href="?group={{ g.name }}" title="筛选{{ g.name }}">{{ icon(symbols[loop.index0]) }}{{ g.name }}<b>{{ g.count }}</b></a>
+          <a href="?group={{ g.name }}" title="筛选{{ g.name }}">{{ icon(symbols[loop.index0]) }}{{ g.name }}<b title="画布对象数"></b></a>
         </div>
       {% endfor %}
       </div>
+      <details open><summary>展开分类与定位</summary>
+        <input id="category-query" type="search" placeholder="搜索类别或型号" aria-label="搜索类别或型号">
+        <div id="category-list" class="stack"></div>
+      </details>
       <details open><summary>厂商目录 · {{ vendors|length }}</summary>
         <div class="vendor-list">{% for n in vendors %}
-          <a href="{{ '/map?view=vendor&center=' ~ n.id if n.degree else '/map/entity/' ~ n.id }}" {% if n.degree %}data-id="{{ n.id }}"{% endif %}>{{ n.name }}<span aria-hidden="true">{{ n.degree or '待补充' }}</span></a>
+          <a href="{{ '/map?view=vendor&center=' ~ n.id if n.canvas_degree else '/map/entity/' ~ n.id }}" {% if n.degree %}data-id="{{ n.id }}" data-links="{{ n.canvas_degree }}"{% endif %}>{{ n.name }}<span aria-hidden="true">{{ n.degree or '待补充' }}</span></a>
         {% endfor %}</div>
       </details>
       {% if topics %}<details open><summary>研究专题</summary>{% for t in topics %}<a href="/knowledge/{{ t.id }}">{{ t.title }}</a>{% endfor %}</details>{% endif %}
@@ -65,6 +78,7 @@
         <h3>关系图例</h3>
         <span><i></i>归属、搭载于、集成与采用</span><span><i class="support"></i>兼容与软件支持</span>
         <span><i class="partner"></i>合作与分销</span><span><i class="application"></i>应用方向</span>
+        <p>品牌目录按档案品牌整理，供应产品仅列有供货依据的对象。</p>
         <p>数量表示已收录的资料规模，无法据此推断销量或市场份额。</p>
       </section>
     </aside>
@@ -92,10 +106,15 @@
           <button id="zoom-out" aria-label="缩小">−</button><output id="atlas-scale"></output><button id="zoom-in" aria-label="放大">＋</button>
         </div>
       </div>
-      <div class="atlas-footer"><span id="atlas-status" aria-live="polite"></span><span>滚轮缩放 · 双击聚焦 · Shift 多选</span></div>
+      <div class="atlas-footer"><span id="atlas-status" aria-live="polite"></span><span>滚轮缩放 · 双击聚焦 · 对比篮最多 3 项</span></div>
     </div>
     <aside id="atlas-panel" aria-label="地图详情" hidden>
-      <header><div></div><button id="panel-close" aria-label="关闭详情">{{ icon('x') }}</button></header>
+      <header>
+        <button id="panel-back" aria-label="返回此前详情">{{ icon('arrow-left') }}</button>
+        <div></div>
+        <button id="panel-expand" aria-expanded="false">展开阅读</button>
+        <button id="panel-close" aria-label="关闭详情">{{ icon('x') }}</button>
+      </header>
       <div id="panel-content"></div>
     </aside>
   </div>

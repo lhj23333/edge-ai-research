@@ -2,8 +2,9 @@
 {% from 'industry_macros.html' import relation, entity_form with context %}
 {% from 'station_macros.html' import annotation_form with context %}
 {% from 'ui.html' import page_header %}
+{% from 'macros.html' import token with context %}
 {% block content %}
-<a class="back-link" href="/map?center={{ item.id }}#network">← 以此为中心查看关系</a>
+<a class="back-link" href="/map?view={{ 'software' if item.kind in ['软件','软件版本','模型'] else 'vendor' }}&center={{ item.id }}#network">← 以此为中心查看关系</a>
 {{ page_header(item.kind ~ ' · #' ~ item.id,item.name,[item.brand,item.variant,item.summary]|select|join(' · ')) }}
 <div class="layout-split">
   <section class="panel">
@@ -15,16 +16,48 @@
   <aside class="stack">
     <section class="panel stack">
       <h2>档案管理</h2>
+      {% if item.categories and item.state=='active' %}
+      <form method="post" action="/api/industry/edits" class="stack-form">{{ token() }}
+        <input type="hidden" name="action" value="classify"><input type="hidden" name="id" value="{{ item.id }}">
+        <input type="hidden" name="stamp" value="{{ item.updated_at }}">
+        <label>当前分类 · {{ item.classification|join(' · ') }}<select required name="category">
+          <option value="">选择人工分类</option>
+          {% for label in item.categories %}<option>{{ label }}</option>{% endfor %}
+        </select></label>
+        <input required name="reason" maxlength="600" placeholder="分类依据"><button class="button">保存分类</button>
+      </form>
+      {% endif %}
       <div class="actions">
         {% if item.state=='archived' %}{{ entity_form(item,'restore','恢复档案') }}{% else %}
         {{ entity_form(item,'unfollow' if item.followed else 'follow','取消关注' if item.followed else '关注') }}
         {{ entity_form(item,'archive','归档') }}
-        {% if item.kind in products or item.kind=='部署方案' %}<a class="button" href="/map?view=compare&kind={{ item.kind }}&id={{ item.id }}">加入对比</a>{% endif %}
+        {% if item.kind in products or item.kind in ['部署方案','厂商','软件'] %}<a class="button" href="/map?view=compare&kind={{ item.kind }}&id={{ item.id }}">加入对比</a>{% endif %}
         {% endif %}
       </div>
       {% for other in item.similar %}<a href="/map/entity/{{ other.id }}">相近型号 #{{ other.id }} · {{ other.name }} {{ other.brand }} {{ other.variant }}</a>{% endfor %}
+      <datalist id="entity-targets">{% for n in item.candidates if not n.canonical_entity_id and n.id!=item.id %}<option value="{{ n.id }}">{{ n.name }} · {{ n.brand }} {{ n.variant }}</option>{% endfor %}</datalist>
+      <details><summary>搜索档案与预览影响</summary>
+        <input type="search" data-owner-query aria-label="搜索档案" placeholder="名称、品牌、变体、编号">
+        {% for n in item.candidates %}<div class="list-item" data-owner="{{ n.id }}">
+          <a href="/map/entity/{{ n.id }}">#{{ n.id }} {{ n.name }} · {{ n.brand or '未注明品牌' }} · {{ n.variant or '未注明版本' }}</a>
+          <small>{{ n.affected }} 条事实 · {{ n.conflicts }} 条冲突 {{ ' · 品牌不一致' if item.brand and n.brand and n.brand!=item.brand }} {{ ' · 变体不一致' if item.variant and n.variant and n.variant!=item.variant }}</small>
+          <blockquote>{{ n.example or '暂无证据' }}</blockquote>
+          {% if n.id!=item.id and not n.canonical_entity_id %}<button class="button" data-choose="{{ n.id }}">选为目标</button>{% endif %}
+        </div>{% endfor %}
+      </details>
+      <details><summary>批量迁移主体归属</summary>
+      {% for version,rows in item.owners|groupby('version') %}
+        <details><summary>版本 #{{ version }} · {{ rows|length }} 条</summary>
+          <form method="post" action="/api/industry/edits" class="stack-form">{{ token() }}
+          <input type="hidden" name="id" value="{{ item.id }}"><input type="hidden" name="version" value="{{ version }}">
+          <label>目标档案编号<input name="target" list="entity-targets" required></label>
+          <label>修订说明<input name="reason" required></label>
+          {% for f in rows %}<label><input type="checkbox" name="fact_id" value="{{ f.id }}">#{{ f.id }} · {{ f.predicate }} {{ f.field or f.name }} · {{ f.quote }}</label>{% endfor %}
+          <button class="button" name="action" value="transfer">迁移所选事实</button></form>
+        </details>{% endfor %}
+      </details>
       <details><summary>合并同一对象的档案</summary><p>仅合并同一形态与版本的对象。原始记录可在保留的档案中分离。</p>{{ entity_form(item,'merge','合并') }}</details>
-      {% for a in item.aliases %}{{ entity_form(a,'separate','分离 ' ~ a.name) }}{% endfor %}
+      {% for a in item.aliases %}{{ entity_form(a,'separate','分离源档案 #' ~ a.id ~ ' · ' ~ a.name) }}{% endfor %}
     </section>
     {% if item.alternatives %}<section class="panel stack"><h2>同平台可选组件</h2>
       {% for a in item.alternatives %}<a href="/map/entity/{{ a.id }}">{{ a.name }} · {{ a.platform }}</a>{% endfor %}

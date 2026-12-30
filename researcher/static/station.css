@@ -261,6 +261,8 @@
 .industry-fields { grid-template-columns: repeat(auto-fit,minmax(min(145px,100%),1fr)); align-items: end; }
 .industry-fields label { display: grid; gap: 6px; color: var(--text-3); }
 .industry-fields :is(input,select) { width: 100%; min-width: 0; }
+.industry-viewport .compare-table thead th { position: sticky; top: 0; z-index: 3; background: var(--surface, #19212f); }
+.industry-viewport .compare-table thead th:first-child { z-index: 4; }
 .industry-viewport { overflow: auto; max-height: 65vh; }
 .industry-link { display: grid; grid-template-columns: minmax(0,1fr) auto minmax(0,1fr); align-items: center; gap: 6px; padding: 10px 0; border-top: 1px solid var(--border-subtle); }
 .industry-link small { display: block; font-size: var(--fs-xs); color: var(--text-3); }

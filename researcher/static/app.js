@@ -8,7 +8,25 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
-  // Orca 风格本机 CLI Agent 三栏交互面板
+  const predicate = document.querySelector("#add-fact [name=predicate]");
+  if (predicate) {
+    const describe = () => {
+      const hint = {"规格":"主体与对象须相同，参数需填写 field、value","兼容设备":"参数需填写验证依据 level","参与方":"参数需填写角色 role","发布版本":"主体为软件，目标为已发布版本","关联版本":"参数 role 填写版本用途，例如最低版本、开发分支或测试版本"};
+      document.querySelector("#add-fact [data-required]").textContent = hint[predicate.value] || "请填写关系双方、片段编号、引文和核对说明";
+    };
+    predicate.addEventListener("change",describe);
+    describe();
+  }
+  const owners = document.querySelector("[data-owner-query]");
+  if (owners) {
+    owners.oninput = () => document.querySelectorAll("[data-owner]").forEach(row=>{
+      row.hidden = !row.textContent.toLowerCase().includes(owners.value.trim().toLowerCase());
+    });
+    for (const button of document.querySelectorAll("[data-choose]")) button.onclick = () => {
+      document.querySelectorAll("input[list=entity-targets]").forEach(input=>{ input.value=button.dataset.choose; });
+      button.textContent="已选择 #"+button.dataset.choose;
+    };
+  }
   const cliRoot = document.querySelector("[data-cli-workbench]");
   const cliDataTag = document.getElementById("cli-workbench-data");
   if (cliRoot && cliDataTag) {
@@ -476,8 +494,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const sync = () => {
       const count = boxes.filter((box) => box.checked).length;
       counter.textContent = `已选择 ${count} / 3`;
-      const kind = boxes.find((box) => box.checked)?.dataset.kind;
-      for (const box of boxes) box.disabled = !box.checked && (count >= 3 || (kind && kind !== box.dataset.kind));
+      for (const box of boxes) box.disabled = !box.checked && count >= 3;
     };
     boxes.forEach((box) => box.addEventListener("change", sync));
     sync();

@@ -61,7 +61,7 @@ def test_trace_and_compare_real_board(client, rock):
         client.get("/api/industry/compare", params={"id": ids}).json()["matrix"]["兼容设备"][0][0]["source"]
         == "ROCK 5B"
     )
-    assert client.get("/api/industry/compare", params={"id": ids + [root]}).status_code == 422
+    assert client.get("/api/industry/compare", params={"id": ids + [root]}).status_code == 200
     assert "厂商验证" in client.get("/map?view=compare", params={"view": "compare", "id": ids}).text
     assert "同平台可选组件" in client.get(f"/map/entity/{ids[0]}").text
     assert item.quote in client.get(f"/map/fact/{identifier}").text
@@ -81,6 +81,14 @@ def test_trace_and_compare_real_board(client, rock):
     result = client.post("/api/industry/network", json=options).json()
     assert {n["id"] for n in result["nodes"]} == {board, root, *ids}
     assert len(result["edges"]) == 3
+    assert all(edge["relations"] == edge["sources"] == 1 for edge in result["edges"])
+    assert client.get("/map").context["view"] == "vendor"
+    facets = client.get("/api/industry/facets", params={"q":"DX-M1"}).json()["items"]
+    assert {f["value"] for f in facets} == {f"id:{i}" for i in ids}
+    assert client.get("/api/industry/search", params={"facet": f"id:{root}"}).json()["items"][0]["id"] == board
+    assert client.get("/api/industry/search", params={"since":"2020-01-01","date_kind":"business"}).json()["total"] == 0
+    assert client.get("/api/industry/search", params={"since":"2020-01-01","date_kind":"recorded"}).json()["total"] == 4
+    assert client.get("/api/industry/quality").json()["relations"] == 3
     matches = client.get("/api/industry/common", params={"id": ids, "category": "兼容平台"}).json()
     assert len(matches["edges"]) == 2
     assert [m["id"] for m in matches["matches"] if m["scope"] == "共同"] == [board]
@@ -229,12 +237,13 @@ def test_specs_are_properties(client):
             details=atlas.Details(field="芯片组", value="RK3588"),
         ), grade="厂商宣称")
     result = client.post("/api/industry/network", json={"level": 3}).json()
-    assert not result["edges"]
-    assert len(result["nodes"]) == 1
-    assert result["nodes"][0]["specs"] == [
-        {"id": identifier, "field": "芯片组", "value": "RK3588", "grades": ["厂商宣称"]}
-    ]
-    graph = client.get("/api/industry/graph", params={"center": result["nodes"][0]["id"]}).json()
+    assert result == {"nodes": [], "edges": []}
+    center = db.one("SELECT subject FROM current_facts WHERE id=?", (identifier,))["subject"]
+    item = client.get("/api/industry/branch", params={"center": center}).json()
+    assert item["specifications"] == [{"name": "计算性能", "rows": [
+        {"fact": identifier, "facts":[identifier], "sources":1, "conflict":0, "field":"芯片组", "value":"RK3588"}
+    ]}]
+    graph = client.get("/api/industry/graph", params={"center": center}).json()
     assert graph["edges"] == [] and graph["nodes"][0]["specs"][0]["id"] == identifier
 
 
@@ -304,6 +313,62 @@ def test_preserve_evidence_on_counter_update():
     assert db.one("SELECT status FROM facts WHERE id=?", (fact,))["status"] == "pending"
 
 
+def test_spec_rows_draft_and_resolution(client, csrf):
+    quote = "DX-M1\nType: AI Accelerator\nAI Perf: 25 TOPS"
+    _, chunk = source_chunk("DEEPX 产品目录", quote)
+    version = db.one("SELECT version_id FROM document_chunks WHERE id=?", (chunk,))["version_id"]
+    product = atlas.Node(name="DX-M1", kind="芯片", brand="DeepX")
+    identifier = station.entity(product.kind, product.name, brand=product.brand)
+    row = {"product": identifier, "field": "AI算力", "value": "25 TOPS", "line": 3}
+    lines = [(chunk, text) for text in quote.splitlines()]
+    entries, errors = atlas_jobs.specification_rows([dict(row, line=4), dict(row, product=0), row], lines, {identifier:product})
+    assert len(entries) == 1 and len(errors) == 2
+    assert errors[1]["original"] == [[3, chunk, "AI Perf: 25 TOPS"]]
+    with db.transaction() as c:
+        issue = c.execute("""INSERT INTO fact_revisions(action,snapshot,created_at,state)
+            VALUES('提取异常',?,?,'open')""", (station.encode(dict(errors[0], version=version)), db.now())).lastrowid
+        atlas_jobs.queue_version(c, version)
+    _, other = source_chunk("Radxa ROCK 5B", "The ROCK 5B/5B+ is an elegant single-board computer (SBC) based on the RK3588 chipset.")
+    with db.transaction() as c:
+        atlas_jobs.queue_version(c, c.execute("SELECT version_id FROM document_chunks WHERE id=?", (other,)).fetchone()[0])
+        c.execute("UPDATE industry_queue SET status='failed' WHERE version_id=?", (version,))
+    assert [r["status"] for r in client.get("/map?view=sources").context["waiting"]] == ["failed", "ready"]
+    form = {"csrf": csrf, "action": "fact", "predicate": "规格", "issue_id": issue, "chunk_id": chunk, "quote": quote,
+            "reason": "核对产品目录", "details": station.encode(entries[0]["details"])}
+    for side in ("source", "target"):
+        form.update({f"{side}_{k}":v for k,v in product.model_dump().items()})
+    draft = client.post("/api/industry/edits", data=dict(form, details="{"))
+    assert draft.context["draft"]["quote"] == quote and draft.context["draft"]["details"] == "{"
+    assert draft.template.name == "map.html" and "核对产品目录" in draft.text
+    saved = client.post("/api/industry/edits", data=form)
+    assert saved.template.name == "industry_fact.html"
+    assert db.one("SELECT state,fact_id FROM fact_revisions WHERE id=?", (issue,)) == {
+        "state":"resolved","fact_id":saved.context["fact"]["id"]}
+    assert client.get("/map?view=review").context["open_count"] == 0
+    client.post("/api/industry/edits", data={"csrf": csrf, "action": "issue", "issue_id": issue, "state": "open"})
+    assert client.get("/map?view=review").context["open_count"] == 1
+
+
+def test_measurement_conditions_and_multivalued_fields():
+    from researcher.atlas_queries import comparison_reason
+
+    assert {atlas.metric(x) for x in ("AI算力", "AI 算力", "AI処理性能", "算力")} == {"AI 算力"}
+    assert atlas.metric("TDP") == atlas.metric("热设计功耗")
+    assert atlas.metric("板面尺寸") == "尺寸"
+    cells = [[{"details":{"value":v}, "conflict":[]}] for v in ("3 W", "5 W")]
+    assert not comparison_reason("热设计功耗", cells)
+    assert "精度" in comparison_reason("AI 算力", cells)
+    quote = "对于 Linux(Ubuntu、Debian) 系统，你可以参考 DX-NPU-Driver 驱动安装 教程和 DX-RT 运行时安装 安装教程安装智核 DX-M1 / DX-M1M 所需的驱动和运行环境。"
+    _, chunk = source_chunk("Radxa 兼容", quote)
+    product = atlas.Node(name="DX-M1", kind="加速模组", brand="瑞莎")
+    with db.transaction() as c:
+        for value in ("Ubuntu", "Debian"):
+            atlas.save(c, atlas.Assertion(source=product, target=product, predicate="规格", chunk_id=chunk, quote=quote,
+                       details=atlas.Details(field="OS", value=value)))
+    assert db.one("SELECT count(*) n FROM current_facts")["n"] == 2
+    assert not db.query("SELECT * FROM active_conflicts")
+
+
 def test_archive_rejects_interstitial_and_preserves_code_and_table():
     from lxml import html
 
@@ -342,3 +407,168 @@ def test_conflicting_accessory_brands_are_reviewed():
     assert db.one("SELECT id FROM current_facts")["id"] == facts[0]
     assert db.one("SELECT id FROM review_items")["id"] == facts[1]
     assert db.one("SELECT peer FROM active_conflicts WHERE fact=?", (facts[0],))["peer"] == facts[1]
+
+
+def test_release_capabilities_and_classification(client, csrf):
+    url = "https://github.com/hailo-ai/hailo_model_zoo/releases/tag/v2.20.0"
+    quote = "v2.20.0\nModels-only update on top of v2.19.0 for Hailo-8 and Hailo-8L."
+    _, version = station.save_document(Source("Hailo Model Zoo v2.20.0", url, quote, "网页原文"), None)
+    software = atlas.Node(kind="软件", name="Hailo Model Zoo", category="模型库")
+    release = atlas.Node(kind="软件版本", name="v2.20.0")
+    with db.transaction() as c:
+        station.save_document_chunk(c, version, 0, 0, None, software.name, quote)
+        chunk = c.execute("SELECT id FROM document_chunks WHERE version_id=?", (version,)).fetchone()[0]
+        atlas.save(c, atlas.Assertion(source=software, predicate="发布版本", target=release, chunk_id=chunk, quote=quote))
+        for chip in ("Hailo-8", "Hailo-8L"):
+            atlas.save(c, atlas.Assertion(
+                source=atlas.Node(kind="软件版本", name="Hailo Model Zoo v2.20.0"),
+                predicate="支持设备", target=atlas.Node(kind="芯片", name=chip, brand="Hailo"),
+                chunk_id=chunk, quote=quote))
+    owner = db.one("SELECT * FROM entities WHERE kind='软件'")
+    versions = client.get("/api/industry/releases", params={"center":owner["id"]}).json()
+    assert len(versions) == 1
+    result = client.post("/api/industry/network", json={"view":"software","center":versions[0]["id"]}).json()
+    assert len(result["edges"]) == 3
+    assert {n["name"] for n in result["nodes"] if n["kind"]=="芯片"} == {"Hailo-8", "Hailo-8L"}
+    assert client.get("/api/industry/search", params={"classification":"模型库"}).json()["total"] == 2
+    form = {"csrf":csrf, "id":owner["id"], "stamp":owner["updated_at"], "action":"classify",
+            "category":"模型库", "reason":"Hailo Model Zoo 发布说明"}
+    assert "人工分类" in client.post("/api/industry/edits", data=form).text
+    assert db.one("SELECT count(*) n FROM entity_classifications")["n"] == 1
+
+
+def test_variant_overlap_keeps_both_sources(client, csrf):
+    url = "https://deepx.ai/shop_now/"
+    quote = "LEX SYSTEM\nROCK – 2I130DW\nAI Accelerator: DEEPX® DX-M1 M.2 LPDDR5x2"
+    _, version = station.save_document(Source("DEEPX", url, quote, "网页原文"), None)
+    device = atlas.Node(kind="整机", name="ROCK-2I130DW", brand="LEX SYSTEM")
+    with db.transaction() as c:
+        station.save_document_chunk(c, version, 0, 0, None, device.name, quote)
+        chunk = c.execute("SELECT id FROM document_chunks WHERE version_id=?", (version,)).fetchone()[0]
+        for variant in ("", "LPDDR5x2"):
+            module = atlas.Node(kind="加速模组", name="DX-M1 M.2 Module", brand="DeepX", variant=variant)
+            atlas.save(c, atlas.Assertion(source=device, predicate="包含组件", target=module, chunk_id=chunk, quote=quote))
+    center = db.one("SELECT id FROM entities WHERE kind='整机'")["id"]
+    response = client.post("/api/industry/network", json={"view":"vendor","center":center}).json()
+    assert len(response["edges"]) == 1 and len(response["edges"][0]["facts"]) == 2
+    assert client.get("/api/industry/search", params={"facet":module.name}).status_code == 422
+    case = client.get("/map?view=review").context["cases"][0]
+    form = dict(csrf=csrf, action="review_case", case_key=case["key"], id=center)
+    client.post("/api/industry/edits", data=dict(form,decision="confirmed",previous="open",reason="原文明确同一组件的内存配置"))
+    assert client.get("/map?view=review").context["case_count"] == 0
+    assert client.get("/map?view=review&issue=confirmed").context["cases"][0]["key"] == case["key"]
+    result = client.post("/api/industry/network", json={"view":"deployment"}).json()
+    assert len(result["edges"]) == 1
+    edge = result["edges"][0]
+    assert sorted(edge["facts"]) == sorted(case["facts"]) == sorted(edge["conditions"][0]["facts"])
+    assert "待核对" not in edge["label"]
+    client.post("/api/industry/edits", data=dict(form,decision="open",previous="confirmed",reason="再次核对原文"))
+    client.post("/api/industry/edits", data=dict(form,decision="dismissed",previous="open",reason="保留两项独立关系供核查"))
+    assert len(client.get("/api/industry/branch",params={"center":center}).json()["components"]) == 2
+    assert len(db.query("SELECT id FROM current_facts")) == 2
+
+
+def test_confirm_release_from_review_keeps_original_version(client, csrf):
+    url = "https://github.com/hailo-ai/hailo_model_zoo/releases/tag/v2.20.0"
+    quote = "v2.20.0\nModels-only update on top of v2.19.0 for Hailo-8 and Hailo-8L."
+    software = "Hailo Model Zoo"
+    version_name = software + " v2.20.0"
+    _, version = station.save_document(Source(version_name, url, quote, "网页原文"), None)
+    with db.transaction() as c:
+        station.save_document_chunk(c, version, 0, 0, None, version_name, quote)
+        chunk = c.execute("SELECT id FROM document_chunks WHERE version_id=?", (version,)).fetchone()[0]
+        fact = atlas.save(c, atlas.Assertion(
+            source=atlas.Node(kind="软件版本", name=version_name), predicate="支持设备",
+            target=atlas.Node(kind="芯片", name="Hailo-8", brand="Hailo"), chunk_id=chunk, quote=quote))
+    release = db.one("SELECT subject FROM facts WHERE id=?", (fact,))["subject"]
+    case = client.get("/map?view=review").context["cases"][0]
+    form = client.get("/map", params={"view":"review", "candidate":case["key"]})
+    assert form.context["draft"]["release_id"] == release
+    assert 'name="release_id"' in form.text
+    data = dict(form.context["draft"], csrf=csrf, action="fact", source_name=software, chunk_id=chunk,
+                reason="核对 Hailo Model Zoo 发布说明", quote=quote)
+    response = client.post("/api/industry/edits", data=data)
+    assert response.template.name == "industry_fact.html"
+    assert db.one("SELECT version_id FROM software_releases")["version_id"] == release
+    assert client.get("/map?view=review").context["case_count"] == 0
+
+
+def test_software_branch_is_not_a_public_release(client):
+    url = "https://github.com/hailo-ai/hailo_model_zoo"
+    quote = ("The Hailo-8 and Hailo-8L devices are supported on the Hailo Model Zoo v2.x branch, "
+             "in combination with the Hailo Dataflow Compiler v3.x branch. "
+             "The master branch is intended for Hailo-10 and Hailo-15 devices only.")
+    _, version = station.save_document(Source("Hailo Model Zoo", url, quote, "网页原文"), None)
+    software = atlas.Node(kind="软件", name="Hailo Model Zoo", category="模型库")
+    with db.transaction() as c:
+        station.save_document_chunk(c, version, 0, 0, None, software.name, quote)
+        chunk = c.execute("SELECT id FROM document_chunks WHERE version_id=?", (version,)).fetchone()[0]
+        for branch in ("v2.x", "master"):
+            item = atlas.Assertion(source=software, predicate="关联版本",
+                target=atlas.Node(kind="软件版本", name=branch), chunk_id=chunk, quote=quote)
+            with pytest.raises(ValueError, match="版本用途"):
+                atlas.save(c, item)
+            item.details = atlas.Details(role="开发分支")
+            atlas.save(c, item)
+            assert station.entity("软件版本", f"{software.name} {branch}", connection=c) == c.execute(
+                "SELECT id FROM entities WHERE name=?", (branch,)).fetchone()[0]
+        with pytest.raises(ValueError, match="所属软件"):
+            station.entity("软件版本", "master", connection=c)
+    owner = db.one("SELECT id FROM entities WHERE kind='软件'")["id"]
+    assert client.get("/api/industry/releases", params={"center":owner}).json() == []
+    assert client.get("/map?view=review").context["case_count"] == 0
+    assert client.get("/api/industry/search", params={"classification":"模型库"}).json()["total"] == 3
+    options = {"view":"software", "predicate":"关联版本"}
+    summary = client.post("/api/industry/network", json=options).json()
+    assert len(summary["nodes"]) == 2 and len(summary["edges"][0]["facts"]) == 2
+    expanded = client.post("/api/industry/network", json=dict(options,kinds={"软件版本":True})).json()
+    assert {n["name"] for n in expanded["nodes"]} == {"Hailo Model Zoo","v2.x","master"}
+
+
+def test_shared_accelerator_does_not_join_different_device_rows(client):
+    rows = [("DFI", "EC710-ASL"), ("AAEON", "UP SQUARED 7100 EDGE")]
+    quotes = [f"{brand}\n{device}\nAI Accelerator: DEEPX® DX-M1 M.2 LPDDR5x2" for brand,device in rows]
+    text = "\n".join(quotes)
+    _, version = station.save_document(Source("DEEPX", "https://deepx.ai/shop_now/", text, "网页原文"), None)
+    module = atlas.Node(kind="加速模组", name="DX-M1 M.2 Module", brand="DeepX", variant="LPDDR5x2")
+    with db.transaction() as c:
+        station.save_document_chunk(c,version,0,0,None,"Industrial PCs",text)
+        chunk = c.execute("SELECT id FROM document_chunks WHERE version_id=?", (version,)).fetchone()[0]
+        for (brand,device),quote in zip(rows,quotes):
+            project = atlas.Node(kind="采用案例", name=f"{brand} {device}")
+            system = atlas.Node(kind="整机", name=device, brand=brand)
+            for node,verb in [(project,"采用产品"), (system,"包含组件")]:
+                atlas.save(c,atlas.Assertion(source=node,predicate=verb,target=module,chunk_id=chunk,quote=quote))
+    cases = client.get("/map?view=review").context["cases"]
+    assert {(case["node"]["name"],case["other"]["name"]) for case in cases} == {
+        (f"{brand} {device}", device) for brand,device in rows}
+
+
+def test_software_overview_pages_only_show_related_objects(client):
+    url = "https://github.com/hailo-ai/hailo_model_zoo/releases/tag/v2.20.0"
+    models = ["SPAN","SPANF","DDRNet","PP-LiteSeg","BiSeNetV2","ByteTrack","ViT-GPT2","YOLO26-sem",
+              "YOLO26-seg","YOLOv11-obb","PaddleOCR-v6","YamNet","MiVOLO","STARK-Lightning"]
+    quote = ("v2.20.0\nModels-only update on top of v2.19.0 for Hailo-8 and Hailo-8L.\n"
+             "Software stack unchanged: Dataflow Compiler v3.34.0 and HailoRT v4.24.0.\nNew Models:\n- "
+             + "\n- ".join(models))
+    library = atlas.Node(kind="软件", name="Hailo Model Zoo")
+    release = atlas.Node(kind="软件版本", name="v2.20.0")
+    _, version = station.save_document(Source(library.name, url, quote, "网页原文"), None)
+    with db.transaction() as c:
+        station.save_document_chunk(c,version,0,0,None,library.name,quote)
+        chunk = c.execute("SELECT id FROM document_chunks WHERE version_id=?", (version,)).fetchone()[0]
+        atlas.save(c,atlas.Assertion(source=library,predicate="发布版本",target=release,chunk_id=chunk,quote=quote))
+        source = atlas.Node(kind="软件版本",name="Hailo Model Zoo v2.20.0")
+        for name in models:
+            atlas.save(c,atlas.Assertion(source=source,predicate="支持模型",target=atlas.Node(kind="模型",name=name),
+                                         chunk_id=chunk,quote=quote))
+    network = "/api/industry/network"
+    initial = client.post(network,json={"view":"software"}).json()
+    assert len(initial["nodes"]) == 3 and len(initial["edges"]) == 2
+    assert sum(len(e["facts"]) for e in initial["edges"]) == 15
+    for index,names in enumerate([models[:12],models[12:]]):
+        page = client.post(network,json={"view":"software","kinds":{"模型":True},"pages":{"分类:模型":index}}).json()
+        assert {n["name"] for n in page["nodes"] if n["kind"]=="模型"} == set(names)
+        assert [n["software_name"] for n in page["nodes"] if n["kind"]=="软件版本"] == [library.name]
+        assert {e["predicate"] for e in page["edges"]} == {"支持模型"}
+        assert len(page["edges"]) == len(names)
