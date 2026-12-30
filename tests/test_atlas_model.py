@@ -26,6 +26,49 @@ def record():
     return save
 
 
+def test_map_exposes_only_current_views_and_routes(client):
+    for view in ("overview", "deployment", "market", "vendor", "software"):
+        assert client.get("/map", params={"view": view}).status_code == 404
+        assert client.get("/api/industry/search", params={"view": view}).status_code == 422
+    for path in ("facets", "quality", "variants", "releases", "branch", "common", "graph", "paths",
+                 "deployments", "vendors", "adoptions"):
+        assert client.get(f"/api/industry/{path}").status_code == 404
+    assert client.post("/api/industry/network", json={}).status_code == 404
+
+
+def test_filters_reject_obsolete_parameters_instead_of_returning_all_results(client):
+    for url in ("/map?center=1", "/map?view=compare&group=x", "/api/industry/atlas?hidden=x",
+                "/api/industry/ecosystem?center=1", "/api/industry/search?facet=id:1",
+                "/api/industry/search?group=x", "/api/industry/search?related_id=0"):
+        assert client.get(url).status_code == 422, url
+
+
+def test_map_and_api_share_filter_validation(client, record):
+    chip = atlas.Node(kind="芯片", name="Test-A", category="独立 AI 加速器")
+    record(chip, "规格", chip, field="算力", value="5 TOPS")
+    params = {"chip_role": "all", "include_pending": "true", "evidence": "no_conflict"}
+    page = client.get("/map", params=params)
+    assert page.context["filters"]["include_pending"] is True
+    assert page.context["filters"]["evidence"] == params["evidence"]
+    assert client.get("/api/industry/atlas", params=page.context["filters"]).json()["chips"]
+    for path in ("/map", "/api/industry/atlas"):
+        assert client.get(path, params={"chip_role": "invalid"}).status_code == 422
+    assert "canvas_degree" not in client.get("/api/industry/search").json()["items"][0]
+
+
+def test_follow_from_map_uses_json_and_checks_current_revision(client, csrf):
+    entity = station.entity("芯片", "测试芯片")
+    item = client.get(f"/api/industry/entities/{entity}").json()
+    path = "/api/industry/edits"
+    form = dict(csrf=csrf, action="follow", id=entity, stamp=item["updated_at"])
+    headers = {"Accept": "application/json"}
+    result = client.post(path, data=form, headers=headers).json()
+    assert result["followed"] and result["updated_at"] != form["stamp"]
+    form["action"] = "unfollow"
+    assert client.post(path, data=form, headers=headers).status_code == 409
+    assert not client.post(path, data=dict(form, stamp=result["updated_at"]), headers=headers).json()["followed"]
+
+
 def test_chip_scope_and_pending_switch_do_not_relax_filters(client, record):
     host = atlas.Node(kind="芯片", name="CPU-Z", category="主控处理器")
     board = atlas.Node(kind="单板计算机", name="Board Z")
@@ -59,6 +102,135 @@ def test_ecosystem_and_review_share_open_vendor_candidates(client, csrf):
     assert client.get(path).json()["kpis"]["vendor_count"] == 2
 
 
+def test_topology_uses_one_evidence_list_for_all_specifications(client, record):
+    chip = atlas.Node(kind="芯片", name="Z-Alpha", category="独立 AI 加速器")
+    board = atlas.Node(kind="加速卡", name="Z-Board")
+    mounted = record(board, "搭载芯片", chip)
+    power = record(board, "规格", board, field="功耗", value="10 W")
+    data = client.get(f"/api/industry/topology/{station.entity(board.kind, board.name)}").json()
+    rows = [r for section in data["inspector"]["specifications"] for r in section["rows"]]
+    assert {fid for row in rows for fid in row["facts"]} == {mounted, power}
+    assert all("fact" not in row for row in rows)
+
+
+def test_spec_groups_preserve_role_conditions_and_individual_evidence(client, record):
+    board = atlas.Node(kind="单板计算机", name="Board Q")
+    primary = record(board, "规格", board, field="内存", value="2 GB LPDDR4x", role="主控")
+    speed = record(board, "规格", board, field="内存", value="2 GB LPDDR4x (4266 MT/s)", role="主控")
+    other = record(board, "规格", board, field="内存", value="2 GB LPDDR4x", role="协处理器")
+    external = record(board, "规格", board, field="算力", value="8 TOPS", conditions={"设备": "外接加速卡"})
+    identifier = station.entity(board.kind, board.name)
+    data = client.get(f"/api/industry/topology/{identifier}").json()
+    specs = [r for section in data["inspector"]["specifications"] for r in section["rows"]]
+    assert {fid for row in specs for fid in row["facts"]} == {primary, speed, other, external}
+    assert data["inspector"]["kpi_cards"][0]["facts"] == []
+    assert data["inspector"]["kpi_cards"][0]["value"] == "待核对"
+    memory = [r for r in specs if r["field"] == "内存"]
+    assert len(memory) == 2
+    main = next(r for r in memory if r["role"] == "主控")
+    assert main["facts"] == [primary, speed] and main["sources"] == 2
+    assert main["attributes"] == [{"field": "内存速率", "value": "4266 MT/s", "facts": [speed]}]
+    compared = client.get("/api/industry/compare", params={"id": identifier}).json()["matrix"]["内存"][0]
+    assert {r["details"]["role"]: r["facts"] for r in compared} == {"主控": [primary, speed], "协处理器": [other]}
+
+
+def test_entity_links_and_topology_respect_the_kind_of_record(client, record):
+    maker = atlas.Node(kind="厂商", name="Atlas Labs")
+    chip = atlas.Node(kind="芯片", name="X-A", brand=maker.name, category="独立 AI 加速器")
+    record(maker, "提供产品", chip)
+    vendor = station.entity(maker.kind, maker.name)
+    software = station.entity("软件", "Tool A")
+    product = station.entity(chip.kind, chip.name, brand=maker.name)
+    for entry in (vendor, software):
+        assert client.get(f"/api/industry/topology/{entry}").status_code == 422
+        assert client.get(f"/map?view=topology&entity={entry}").status_code == 422
+        assert client.get(f"/map?view=ecosystem&entity={entry}").is_success
+    assert client.get(f"/map?view=ecosystem&entity={product}").status_code == 422
+    assert client.get(f"/map?view=topology&entity={product}").is_success
+
+
+def test_topology_returns_all_evidenced_downstream_products(client, record):
+    chip = atlas.Node(kind="芯片", name="Chip Z", category="独立 AI 加速器")
+    expected = {"modules": set(), "devices": set()}
+    for i in range(8):
+        for key, kind in (("modules", "加速卡"), ("devices", "整机")):
+            device = atlas.Node(kind=kind, name=f"Product {i}")
+            expected[key].add(record(device, "搭载芯片", chip))
+    data = client.get(f"/api/industry/topology/{station.entity(chip.kind, chip.name)}").json()
+    for key, facts in expected.items():
+        rows = data["downstream"][key]
+        assert len(rows) == len(facts)
+        assert {fid for row in rows for fid in row["facts"]} == facts
+
+
+def test_compare_recommendations_only_include_supported_entities_with_facts(client, record):
+    board = atlas.Node(kind="主板", name="Board")
+    model = atlas.Node(kind="模型", name="Detector")
+    record(board, "支持模型", model)
+    station.entity("芯片", "空白档案")
+    params = {"view": "compare", "prefer_kind": "芯片"}
+    result = client.get("/api/industry/search", params=params).json()
+    assert [(r["kind"], r["name"]) for r in result["items"]] == [("主板", "Board")]
+    assert client.get("/api/industry/compare", params={"id": result["items"][0]["id"]}).is_success
+
+
+def test_empty_record_is_excluded_from_every_compare_entry_point(client):
+    empty = station.entity("芯片", "待补充芯片")
+    assert not client.get("/api/industry/search").json()["items"][0]["comparable"]
+    assert not client.get(f"/api/industry/topology/{empty}").json()["entity"]["comparable"]
+    assert not client.get(f"/api/industry/entities/{empty}").json()["comparable"]
+    assert "加入对比" not in client.get(f"/map/entity/{empty}").text
+    for url in (f"/api/industry/compare?id={empty}", f"/map?view=compare&id={empty}", f"/map?view=drilldown&id={empty}"):
+        assert client.get(url).status_code == 422, url
+
+
+def test_compare_and_atlas_share_selection_order_limit_and_fact_lists(client, record):
+    chip = atlas.Node(kind="芯片", name="Chip Q", category="独立 AI 加速器")
+    ids = []
+    for i in range(4):
+        board = atlas.Node(kind="整机", name=f"Box {i}")
+        mounted = record(board, "搭载芯片", chip)
+        power = record(board, "规格", board, field="功耗", value="12 W")
+        ids.append(station.entity(board.kind, board.name))
+        profile = client.get(f"/api/industry/entities/{ids[-1]}").json()
+        assert profile["comparable"]
+        assert {f["predicate"]: f["facts"] for f in profile["facts"]} == {"搭载芯片": [mounted], "规格": [power]}
+    devices = client.get("/api/industry/atlas").json()["devices"]
+    assert {d["id"] for d in devices if d["comparable"]} == set(ids)
+    selected = [ids[2], ids[0], ids[2]]
+    basket = client.get("/map", params={"id": selected}).context["basket"]
+    comparison = client.get("/api/industry/compare", params={"id": selected}).json()
+    assert basket == comparison["items"]
+    assert [r["id"] for r in basket] == [ids[2], ids[0]]
+    assert set(comparison["matrix"]) == {"搭载芯片", "功耗"}
+    for cells in comparison["matrix"].values():
+        for cell in cells:
+            assert all(f["facts"] == [f["id"]] for f in cell)
+    for url in ("/map", "/api/industry/compare"):
+        assert client.get(url, params={"id": ids}).status_code == 422
+
+
+def test_unrelated_brands_and_form_factors_stay_separate(client, record):
+    chip = atlas.Node(kind="芯片", name="X100", category="独立 AI 加速器")
+    products = [
+        # 已有明确品牌后，新提取的无品牌同名产品会进入待复核。
+        atlas.Node(kind="整机", name="Box"),
+        atlas.Node(kind="整机", name="Box", brand="A"),
+        atlas.Node(kind="整机", name="Box", brand="B"),
+        atlas.Node(kind="部署方案", name="Box", brand="A"),
+    ]
+    for product in products:
+        record(product, "搭载芯片", chip)
+    assert db.one("SELECT count(*) n FROM current_facts")["n"] == len(products)
+    devices = client.get("/api/industry/atlas").json()["devices"]
+    assert {(d["kind"], d["vendor"]) for d in devices} == {(p.kind, p.brand) for p in products}
+    assert all(not d["folded_count"] for d in devices)
+    archived = devices[0]["id"]
+    db.execute("UPDATE entities SET state='archived' WHERE id=?", (archived,))
+    assert client.get(f"/api/industry/topology/{archived}").status_code == 404
+    assert client.get(f"/map/entity/{archived}").is_success
+
+
 def test_version_specific_capabilities_and_counts_keep_their_evidence(client, record):
     sw = atlas.Node(kind="软件", name="Runtime")
     for version, chip_name in (("v1.0", "X100"), ("v2.0", "Y200")):
@@ -80,6 +252,30 @@ def test_version_specific_capabilities_and_counts_keep_their_evidence(client, re
     assert software["version_count"] == 2
 
 
+def test_compatibility_does_not_prove_adoption_or_chip_support(client, record):
+    chip = atlas.Node(kind="芯片", name="X100", category="独立 AI 加速器")
+    mod = atlas.Node(kind="加速模组", name="X-M")
+    box = atlas.Node(kind="整机", name="Box")
+    case = atlas.Node(kind="采用案例", name="示例项目")
+    vendor = atlas.Node(kind="厂商", name="项目参与公司")
+    record(mod, "搭载芯片", chip)
+    record(box, "兼容设备", mod, level="厂商验证")
+    record(case, "案例设备", box)
+    record(case, "参与方", vendor, role="咨询")
+    record(box, "支持模型", atlas.Node(kind="模型", name="Detector"))
+    data = client.get("/api/industry/atlas").json()
+    device, = data["devices"]
+    assert device["bucket_id"] == "compat"
+    assert not device["vendor"]
+    assert not data["cases"] and not device["case_ids"]
+    assert [c["name"] for c in data["gaps"]["unlinked_cases"]] == [case.name]
+    eco = client.get("/api/industry/ecosystem").json()
+    assert not eco["models"]["rows"][0]["support"]
+    topo = client.get(f"/api/industry/topology/{device['id']}").json()
+    assert not topo["entity"]["vendor"]
+    assert topo["downstream"]["cases"][0]["stage"] == "待归类"
+
+
 def test_mixed_paths_only_link_their_own_chip_and_module(client, record):
     host = atlas.Node(kind="芯片", name="CPU-A", category="主控处理器")
     npu = atlas.Node(kind="芯片", name="NPU-B", category="独立 AI 加速器")
@@ -92,6 +288,27 @@ def test_mixed_paths_only_link_their_own_chip_and_module(client, record):
     flows = data["flows"]["chip_to_module"]
     assert {(f["source"], f["target"]) for f in flows} == {("cpu-a", "direct"), ("npu-b", "pcie")}
     assert all(f["device_count"] == 1 for f in flows)
+
+
+def test_topology_separates_host_from_module_accelerator_and_ignores_unrelated_skus(client, record):
+    processor = atlas.Node(kind="芯片", name="CPU-A", category="主控处理器")
+    accel = atlas.Node(kind="芯片", name="NPU-B", category="独立 AI 加速器")
+    mod = atlas.Node(kind="加速模组", name="M100")
+    module = atlas.Node(kind="加速模组", name="M200")
+    box = atlas.Node(kind="整机", name="Box")
+    record(mod, "包含组件", processor)
+    record(mod, "包含组件", accel)
+    record(box, "包含组件", mod)
+    record(module, "搭载芯片", atlas.Node(kind="芯片", name="AAA", category="独立 AI 加速器"))
+    record(box, "兼容设备", module, level="第三方实测")
+    dev_id = station.entity("整机", box.name)
+    data = client.get(f"/api/industry/topology/{dev_id}").json()
+    assert data["track_a"]["host"]["name"] == processor.name
+    assert data["track_b"]["chip"]["name"] == accel.name
+    assert data["track_b"]["module"]["name"] == mod.name
+    assert not data["track_b"]["module"]["compat"]
+    integrated = client.get("/api/industry/atlas", params={"scope": "integrated"}).json()
+    assert [c["name"] for c in integrated["chips"]] == [accel.name]
 
 
 def test_evidence_filter_excludes_unverified_categories_and_empty_matrix_rows(client, record):

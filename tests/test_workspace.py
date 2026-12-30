@@ -23,11 +23,13 @@ from researcher.service import save_artifact
 
 @pytest.mark.parametrize("path", [
     "/", "/updates", "/updates?view=all", "/updates?view=heat", "/updates?view=published",
-    "/map", "/map?view=vendor", "/map?view=compare", "/map?view=market", "/map?view=software",
-    "/map?view=deployment", "/map?view=sources", "/map?view=review", "/evidence", "/questions",
-    "/personal", "/watchlist", "/topics", "/library", "/settings", "/tasks", "/research",
-    "/admin/sources", "/admin/funnel", "/admin/eval", "/api/industry/overview", "/health",
-    "/static/style.css", "/static/station.css", "/static/station.js", "/static/app.js", "/static/htmx.min.js",
+    "/map", "/map?view=sankey", "/map?view=drilldown", "/map?view=topology", "/map?view=ecosystem",
+    "/map?view=compare", "/map?view=sources", "/map?view=review", "/map?view=missing",
+    "/evidence", "/questions", "/personal", "/watchlist", "/topics", "/library", "/settings", "/tasks", "/research",
+    "/admin/sources", "/admin/funnel", "/admin/eval", "/api/industry/overview", "/api/industry/atlas",
+    "/api/industry/ecosystem", "/health",
+    "/static/style.css", "/static/station.css", "/static/atlas.css", "/static/atlas.js",
+    "/static/station.js", "/static/app.js", "/static/htmx.min.js",
 ])
 def test_routes_and_headers(client, path):
     response = client.get(path)

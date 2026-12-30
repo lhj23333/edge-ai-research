@@ -2,122 +2,296 @@
 {% from 'ui.html' import icon %}
 {% block page_assets %}
 <link rel="stylesheet" href="/static/atlas.css?v={{ asset_version }}">
-{% for file in ['d3.min','dagre.min','atlas_graph','atlas'] %}
-<script defer src="/static/{{ file }}.js?v={{ asset_version }}"></script>
-{% endfor %}
+<script defer src="/static/atlas.js?v={{ asset_version }}"></script>
 {% endblock %}
 {% block content %}
-{% set symbols = ['building','chip','layers','archive','code','target'] %}
-<section id="network" aria-label="产业地图" data-view="{{ view }}" data-center="{{ center or '' }}" data-csrf="{{ csrf }}">
+<section id="atlas-app" aria-label="产业地图"
+  data-view="{{ view }}"
+  data-entity="{{ entity_id or '' }}"
+  data-chip="{{ chip or '' }}"
+  data-basket='{{ basket|tojson }}'
+  data-filters='{{ filters|tojson }}'
+  data-topology-kinds='{{ topology_kinds|tojson }}'
+  data-ecosystem-tabs='{{ ecosystem_tabs|tojson }}'
+  data-csrf="{{ csrf }}">
   <h1 class="sr-only">产业地图</h1>
-  <div class="atlas-tools">
-    <button class="button" id="directory-toggle" aria-label="产业目录" title="产业目录">{{ icon('sidebar') }}</button>
-    <div class="atlas-search">
-      {{ icon('search') }}
-      <input type="search" id="atlas-query" placeholder="搜索厂商、型号或场景" aria-label="搜索地图" autocomplete="off" value="{{ options.q }}">
-      <div class="map-menu" id="atlas-results" hidden></div>
-    </div>
-    <nav id="atlas-views" aria-label="研究视角">
-      {% for key in ['vendor','deployment','market','software','overview'] %}<button data-view="{{ key }}" aria-pressed="{{ 'true' if view==key else 'false' }}">{{ views[key] }}</button>{% endfor %}
-    </nav>
-    <details class="atlas-popup" id="filters">
-      <summary class="button">{{ icon('filter') }}筛选</summary>
-      <form class="map-menu">
-        {% for key,label,values in [('group','产业环节',catalog.groups),('kind','类别',kinds),('predicate','关系',catalog.relations),('grade','证据来源',['人工核对','厂商宣称','客户确认','合作方确认','独立实测','媒体转述'])] %}
-        <label>{{ label }}<select name="{{ key }}"><option value="">全部</option>{% for value in values %}<option {{ 'selected' if options[key]==value }}>{{ value }}</option>{% endfor %}</select></label>
-        {% endfor %}
-        <label>分类<select name="classification"><option value="">全部</option>
-          {% for key in ['软件类别','AI任务','案例类别'] %}<optgroup label="{{ key }}">{% for label in catalog.terms[key] %}<option {{ 'selected' if options.classification==label }}>{{ label }}</option>{% endfor %}</optgroup>{% endfor %}
-          <option {{ 'selected' if options.classification=='待分类' }}>待分类</option>
-        </select></label>
-        <label>查找关联对象或条件<input type="search" id="facet-query" placeholder="名称、编号、规格、接口或职责"></label>
-        <label>关联对象<select name="facet"><option value="">全部</option>
-          {% if options.facet %}<option selected value="{{ options.facet }}">{{ options.facet }}</option>{% endif %}
-        </select></label>
-        <button id="more-facets" type="button" hidden>更多关联对象</button>
-        <label>日期依据<select name="date_kind">
-          {% for value, label in [('business','业务发生'),('published','资料发布'),('recorded','首次收录'),('updated','事实更新')] %}<option value="{{ value }}" {{ 'selected' if options.date_kind==value }}>{{ label }}</option>{% endfor %}
-        </select></label>
-        <label>起始日期<input type="date" name="since" value="{{ options.since }}"></label>
-        <div class="actions"><button class="button primary">应用筛选</button><button class="button" type="reset">清除筛选</button></div>
-      </form>
-    </details>
-    <button class="button" id="atlas-fullscreen" aria-label="全屏" title="全屏">{{ icon('scan') }}</button>
-    <button class="button" id="atlas-reset" aria-label="重置地图" title="重置地图">{{ icon('refresh') }}</button>
-    <details class="atlas-popup">
-      <summary class="button">{{ icon('sliders') }}管理</summary>
-      <nav class="map-menu">
-        <a href="?view=sources">资料维护</a>
-        <a href="?view=review">复核事实与关系</a>
-        <a href="?view=missing">待补充 · {{ overview.unlinked }}</a>
+
+  <!-- Unified Atlas Header Bar -->
+  <header class="atlas-header">
+    <div class="atlas-header-left">
+      <nav class="mode-tabs" id="mode-tabs" aria-label="产业地图研究视角">
+        <button type="button" class="mode-tab" data-mode="sankey" aria-pressed="{{ 'true' if view=='sankey' else 'false' }}">
+          <span>产业格局</span><span class="tab-tag" id="sankey-mode-tag">宏观流向</span>
+        </button>
+        <button type="button" class="mode-tab" data-mode="drilldown" aria-pressed="{{ 'true' if view=='drilldown' else 'false' }}">
+          <span>生态下钻</span><span class="tab-tag">级联分栏</span>
+        </button>
+        <button type="button" class="mode-tab" data-mode="topology" aria-pressed="{{ 'true' if view=='topology' else 'false' }}">
+          <span>设备拆解</span><span class="tab-tag">收敛拓扑</span>
+        </button>
+        <button type="button" class="mode-tab" data-mode="ecosystem" aria-pressed="{{ 'true' if view=='ecosystem' else 'false' }}">
+          <span>生态矩阵</span><span class="tab-tag">软件与厂商</span>
+        </button>
       </nav>
-    </details>
-  </div>
-  <div class="atlas-work">
-    <aside id="directory" aria-label="产业目录">
-      <div class="panel-head"><h2>产业图层</h2><span>{{ overview.facts }} 条事实</span></div>
-      <div class="industry-groups">
-      {% for g in overview.groups %}
-        <div data-layer="{{ g.name }}">
-          <input type="checkbox" checked aria-label="显示{{ g.name }}" value="{{ g.name }}">
-          <a href="?group={{ g.name }}" title="筛选{{ g.name }}">{{ icon(symbols[loop.index0]) }}{{ g.name }}<b title="画布对象数"></b></a>
-        </div>
-      {% endfor %}
-      </div>
-      <details open><summary>展开分类与定位</summary>
-        <input id="category-query" type="search" placeholder="搜索类别或型号" aria-label="搜索类别或型号">
-        <div id="category-list" class="stack"></div>
-      </details>
-      <details open><summary>厂商目录 · {{ vendors|length }}</summary>
-        <div class="vendor-list">{% for n in vendors %}
-          <a href="{{ '/map?view=vendor&center=' ~ n.id if n.canvas_degree else '/map/entity/' ~ n.id }}" {% if n.degree %}data-id="{{ n.id }}" data-links="{{ n.canvas_degree }}"{% endif %}>{{ n.name }}<span aria-hidden="true">{{ n.degree or '待补充' }}</span></a>
-        {% endfor %}</div>
-      </details>
-      {% if topics %}<details open><summary>研究专题</summary>{% for t in topics %}<a href="/knowledge/{{ t.id }}">{{ t.title }}</a>{% endfor %}</details>{% endif %}
-      <section class="atlas-legend">
-        <h3>关系图例</h3>
-        <span><i></i>归属、搭载于、集成与采用</span><span><i class="support"></i>兼容与软件支持</span>
-        <span><i class="partner"></i>合作与分销</span><span><i class="application"></i>应用方向</span>
-        <p>品牌目录按档案品牌整理，供应产品仅列有供货依据的对象。</p>
-        <p>数量表示已收录的资料规模，无法据此推断销量或市场份额。</p>
-      </section>
-    </aside>
-    <div class="atlas-stage">
-      <div class="atlas-context"><div id="atlas-trail"></div><div id="atlas-actions"></div></div>
-      <div class="atlas-plot">
-        <svg id="atlas-canvas" role="group" aria-label="产业关系画布" tabindex="0">
-          <defs>
-            <marker id="flow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10Z" fill="#92a9c1"/></marker>
-            <marker id="lit" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10Z" fill="#73d9ff"/></marker>
-            {% for g in overview.groups %}<symbol id="atlas-icon-{{ g.name }}" viewBox="0 0 16 16">{{ icon(symbols[loop.index0]) }}</symbol>{% endfor %}
-          </defs>
-          <g id="world">
-            <g id="lanes"></g>
-            <g id="connections"><g id="atlas-wires"></g><g id="atlas-labels"></g></g>
-            <g id="vertices"></g>
-          </g>
-        </svg>
-        <div class="atlas-empty" hidden></div>
-        <div id="map-notice" role="status" hidden></div>
-        <svg id="minimap" aria-label="全局缩略地图" preserveAspectRatio="xMidYMid meet"></svg>
-        <div class="map-zoom">
-          <button id="atlas-back" title="返回上一步" aria-label="返回上一步" disabled>{{ icon('arrow-left') }}</button>
-          <button id="atlas-fit" title="适应画布" aria-label="适应画布">{{ icon('scan') }}</button>
-          <button id="zoom-out" aria-label="缩小">−</button><output id="atlas-scale"></output><button id="zoom-in" aria-label="放大">＋</button>
-        </div>
-      </div>
-      <div class="atlas-footer"><span id="atlas-status" aria-live="polite"></span><span>滚轮缩放 · 双击聚焦 · 对比篮最多 3 项</span></div>
+      <div class="atlas-context-pill" id="atlas-context-pill" hidden></div>
     </div>
-    <aside id="atlas-panel" aria-label="地图详情" hidden>
-      <header>
-        <button id="panel-back" aria-label="返回此前详情">{{ icon('arrow-left') }}</button>
-        <div></div>
-        <button id="panel-expand" aria-expanded="false">展开阅读</button>
-        <button id="panel-close" aria-label="关闭详情">{{ icon('x') }}</button>
-      </header>
-      <div id="panel-content"></div>
-    </aside>
+
+    <div class="atlas-header-right">
+      <div class="atlas-search" id="atlas-search-wrap">
+        {{ icon('search') }}
+        <input type="search" id="atlas-search" placeholder="搜索芯片、模组、整机、软件或厂商..." aria-label="搜索产业地图" autocomplete="off" value="{{ options.q }}">
+        <div class="atlas-popover search-popover" id="atlas-search-results" hidden></div>
+      </div>
+
+      <div class="atlas-basket-wrap" id="basket-wrap">
+        <button type="button" class="atlas-btn basket-btn" id="basket-toggle" aria-expanded="false">
+          {{ icon('bars') }}<span id="basket-label">对比篮 0/3</span>
+        </button>
+        <div class="atlas-popover basket-popover" id="basket-popover" hidden></div>
+      </div>
+
+      <details class="atlas-dropdown" id="atlas-manage">
+        <summary class="atlas-btn">{{ icon('sliders') }}<span>管理</span></summary>
+        <nav class="atlas-popover manage-popover" aria-label="地图数据维护">
+          <a href="/map?view=sources">资料维护</a>
+          <a href="/map?view=review">待复核 · {{ overview.pending }}</a>
+          <a href="/map?view=missing">待补充 · {{ overview.unlinked }}</a>
+          <a href="/map?view=compare">方案对比</a>
+          {% if topics %}
+          <div class="popover-sep"></div>
+          <span class="popover-label">研究专题</span>
+          {% for t in topics %}<a href="/knowledge/{{ t.id }}">{{ t.title }}</a>{% endfor %}
+          {% endif %}
+        </nav>
+      </details>
+    </div>
+  </header>
+
+  <!-- Cross-Cutting Filter Strip (Mode 1 & Mode 2) -->
+  <div class="atlas-filters" id="atlas-filters">
+    <div class="filters-left">
+      <span class="filter-caption">维度筛选：</span>
+      <label class="filter-pill is-primary">
+        <span class="pill-dot tone-cyan"></span>
+        <span>芯片定位</span>
+        <select id="f-chip-role" aria-label="芯片定位">
+          <option value="discrete" selected>AI 加速器与端侧 AI SoC</option>
+          <option value="all">全部芯片平台</option>
+          <option value="host">主控 CPU / SoC</option>
+        </select>
+      </label>
+      <label class="filter-pill">
+        <span>设备口径</span>
+        <select id="f-scope" aria-label="设备口径">
+          <option value="all" selected>全部口径</option>
+          <option value="integrated">仅集成硬件</option>
+          <option value="commercial">仅商业整机</option>
+          <option value="hardware_and_scheme">含参考方案</option>
+          <option value="compat">仅兼容清单</option>
+        </select>
+      </label>
+      <label class="filter-pill">
+        <span>模型能力</span>
+        <select id="f-task" aria-label="模型能力">
+          <option value="">全部能力</option>
+        </select>
+      </label>
+      <label class="filter-pill">
+        <span>适配软件</span>
+        <select id="f-software" aria-label="适配软件">
+          <option value="">全部软件</option>
+        </select>
+      </label>
+      <label class="filter-pill">
+        <span>商业阶段</span>
+        <select id="f-stage" aria-label="商业阶段">
+          <option value="">全部阶段</option>
+        </select>
+      </label>
+      <label class="filter-pill" id="f-host-wrap">
+        <span>主控平台</span>
+        <select id="f-host" aria-label="主控平台">
+          <option value="">全部架构</option>
+        </select>
+      </label>
+      <button type="button" class="filter-clear" id="f-clear" hidden>清除筛选</button>
+    </div>
+    <div class="filters-right">
+      <label class="filter-pill" id="f-evidence-wrap">
+        <span>证据口径</span>
+        <select id="f-evidence" aria-label="证据口径">
+          <option value="published" selected>全部已发布依据</option>
+          <option value="verified">仅人工核对 / 确认</option>
+          <option value="no_conflict">排除冲突依据</option>
+        </select>
+      </label>
+      <label class="verified-switch" title="同时显示尚无下游关系的待追踪芯片">
+        <span>含待补全</span>
+        <input type="checkbox" id="f-pending">
+        <span class="switch-track"><span class="switch-knob"></span></span>
+      </label>
+      <span class="filter-sep" aria-hidden="true">|</span>
+      <span class="filter-updated mono" id="f-updated">更新于 —</span>
+    </div>
   </div>
+
+  <!-- Error / Notice Banner -->
+  <div id="atlas-notice" class="atlas-notice" role="status" hidden></div>
+
+  <!-- ═══ MODE 1: MACRO SANKEY + CONTROLLED FOCUS EXPAND + SPLIT BREAKDOWN DRAWER ═══ -->
+  <div class="atlas-view" id="view-sankey" data-sankey-mode="macro">
+    <!-- Stage 1A KPI Strip -->
+    <section class="sankey-kpis" id="sankey-kpis" aria-label="产业链规模概览"></section>
+
+    <!-- Stage 1B Focus Context Strip -->
+    <div class="focus-strip" id="sankey-focus-bar" hidden></div>
+
+    <!-- Stage 1A/1B/1C Main Workspace -->
+    <div class="sankey-workspace" id="sankey-workspace">
+      <div class="sankey-stage-card" id="sankey-stage-card">
+        <!-- Stage 1A Slim Highlight Banner -->
+        <div class="highlight-banner" id="sankey-banner" hidden></div>
+        <!-- Stage 1C Left Compact Status Strip -->
+        <div class="compact-status-bar" id="sankey-compact-bar" hidden></div>
+        <!-- Column Headers -->
+        <div class="sankey-col-headers" id="sankey-col-headers"></div>
+        <!-- Pure SVG Sankey Stage -->
+        <div class="sankey-svg-wrap" id="sankey-svg-wrap">
+          <svg id="sankey-svg" class="sankey-svg" role="img" aria-label="边缘端侧产业链桑基流向图"></svg>
+          <div class="atlas-empty-state" id="sankey-empty" hidden></div>
+        </div>
+        <!-- Anchor Popover for Switching Compressed Chips -->
+        <div class="atlas-popover chip-switch-popover" id="chip-switch-popover" hidden></div>
+        <!-- Always-Visible Legend & Honest Data-Gap Footer -->
+        <footer class="sankey-footer" id="sankey-footer"></footer>
+      </div>
+
+      <!-- Stage 1C Scoped Breakdown & Full Device List Drawer -->
+      <aside class="breakdown-drawer" id="sankey-drawer" aria-label="下游搭载设备排行与全量明细" hidden></aside>
+    </div>
+  </div>
+
+  <!-- ═══ MODE 2: ANTI-DIVERGENCE 4-COLUMN MILLER DRILLDOWN ═══ -->
+  <div class="atlas-view" id="view-drilldown" hidden>
+    <div class="trace-bar" id="drill-trace"></div>
+    <div class="miller-grid" id="miller-grid">
+      <section class="miller-col tone-indigo" aria-label="上游芯片平台">
+        <div class="col-accent"></div>
+        <header class="miller-head">
+          <div class="miller-title"><span>1. 上游芯片平台</span><span class="col-badge" id="m-cnt-1">0</span></div>
+          <span class="miller-hint">按生态广度</span>
+        </header>
+        <div class="miller-body" id="m-col-1"></div>
+        <footer class="miller-foot" id="m-foot-1">已按本体关系与规格归并同系变体</footer>
+      </section>
+
+      <section class="miller-col tone-emerald" aria-label="中游模组与板卡">
+        <div class="col-accent"></div>
+        <header class="miller-head">
+          <div class="miller-title"><span>2. 中游模组与板卡</span><span class="col-badge" id="m-cnt-2">0</span></div>
+          <span class="miller-hint">按物理形态聚类</span>
+        </header>
+        <div class="miller-body" id="m-col-2"></div>
+        <footer class="miller-foot" id="m-foot-2">仅显示当前芯片的直接下游模组</footer>
+      </section>
+
+      <section class="miller-col tone-amber" aria-label="下游整机与设备">
+        <div class="col-accent"></div>
+        <header class="miller-head">
+          <div class="miller-title"><span>3. 下游整机与设备</span><span class="col-badge" id="m-cnt-3">0</span></div>
+          <span class="miller-hint">区分集成与兼容</span>
+        </header>
+        <div class="miller-body" id="m-col-3"></div>
+        <footer class="miller-foot" id="m-foot-3">下游扩展仅在本列滚动，绝不挤压上游</footer>
+      </section>
+
+      <section class="miller-col tone-rose miller-col-summary" aria-label="终端案例与对象速览">
+        <div class="col-accent"></div>
+        <header class="miller-head">
+          <div class="miller-title"><span>4. 终端案例与对象速览</span><span class="col-badge" id="m-cnt-4">0</span></div>
+          <span class="miller-hint">仅显示实证归类</span>
+        </header>
+        <div class="miller-split-4">
+          <div class="miller-cases" id="m-col-4-cases"></div>
+          <div class="miller-summary" id="m-col-4-summary"></div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <!-- ═══ MODE 3: ADAPTIVE CONVERGENT BOM TOPOLOGY + RECONSTRUCTED INSPECTOR ═══ -->
+  <div class="atlas-view" id="view-topology" hidden>
+    <div class="topo-split">
+      <div class="topo-canvas-pane">
+        <div class="topo-canvas-top">
+          <div class="topo-title-group">
+            <span class="topo-mode-badge" id="topo-mode-badge">收敛型单机 BOM 视图</span>
+            <span class="topo-desc" id="topo-mode-desc">严格区隔「主控计算链路」与「独立 AI 加速链路」，制造厂商归位本体</span>
+          </div>
+          <div class="topo-zoom-pill">
+            <button type="button" id="topo-zoom-out" aria-label="缩小">−</button>
+            <span id="topo-zoom-val" class="mono">100%</span>
+            <button type="button" id="topo-zoom-in" aria-label="放大">＋</button>
+            <span class="zoom-sep" aria-hidden="true">|</span>
+            <span id="topo-node-count">0 个核心节点 · 满屏可读</span>
+          </div>
+        </div>
+
+        <div class="topo-svg-wrap" id="topo-svg-wrap">
+          <svg id="topo-svg" class="topo-svg" role="img" aria-label="收敛架构拓扑图"></svg>
+          <div class="atlas-empty-state" id="topo-empty" hidden></div>
+        </div>
+
+        <section class="topo-dock" id="topo-dock" aria-label="适配软件与模型"></section>
+      </div>
+
+      <aside class="topo-inspector" id="topo-inspector" aria-label="实体研究档案详情"></aside>
+    </div>
+  </div>
+
+  <!-- ═══ MODE 4: ECOSYSTEM MATRIX (SOFTWARE/VERSIONS + MODELS + VENDORS & GAPS) ═══ -->
+  <div class="atlas-view" id="view-ecosystem" hidden>
+    <div class="eco-toolbar" id="eco-toolbar">
+      <div class="eco-subtabs" id="eco-subtabs" role="tablist" aria-label="生态矩阵子视角">
+        <button type="button" class="eco-subtab" data-eco-tab="software" aria-pressed="true">软件与版本 <span class="col-badge" id="eco-cnt-sw">0</span></button>
+        <button type="button" class="eco-subtab" data-eco-tab="models" aria-pressed="false">AI 模型适配矩阵 <span class="col-badge" id="eco-cnt-md">0</span></button>
+        <button type="button" class="eco-subtab" data-eco-tab="vendors" aria-pressed="false">厂商与数据缺口 <span class="col-badge" id="eco-cnt-vn">0</span></button>
+      </div>
+      <div class="eco-controls" id="eco-controls">
+        <input type="search" id="eco-filter-q" class="eco-search" placeholder="筛选当前列表（软件 / 模型 / 厂商 / 案例）..." aria-label="筛选生态矩阵">
+        <label class="filter-pill">
+          <span>证据口径</span>
+          <select id="eco-evidence" aria-label="生态矩阵证据口径">
+            <option value="published" selected>全部已发布依据</option>
+            <option value="verified">仅人工核对 / 确认</option>
+            <option value="no_conflict">排除冲突依据</option>
+          </select>
+        </label>
+      </div>
+    </div>
+
+    <div class="eco-kpis" id="eco-kpis"></div>
+
+    <div class="eco-workspace" id="eco-workspace">
+      <div class="eco-main" id="eco-main"></div>
+      <aside class="eco-inspector" id="eco-inspector" aria-label="生态对象详情"></aside>
+    </div>
+  </div>
+
+  <!-- Shared Evidence Inspection Modal -->
+  <dialog class="evidence-dialog" id="evidence-dialog" aria-label="原文依据核验">
+    <div class="evidence-box">
+      <header class="evidence-head">
+        <div>
+          <span class="evidence-eyebrow" id="ev-eyebrow">原文依据核验</span>
+          <h2 id="ev-title">核对依据</h2>
+        </div>
+        <button type="button" class="icon-button" id="ev-close" aria-label="关闭">{{ icon('x') }}</button>
+      </header>
+      <div class="evidence-body" id="ev-body"></div>
+    </div>
+  </dialog>
+
   <noscript>需要启用 JavaScript 才能浏览交互式产业地图。</noscript>
 </section>
 {% endblock %}

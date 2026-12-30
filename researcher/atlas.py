@@ -14,8 +14,6 @@ from .industry import INDUSTRY
 CATALOG = json.loads((INDUSTRY / "taxonomy.json").read_text())
 GROUPS = CATALOG["groups"]
 KINDS = {kind for group in GROUPS.values() for kind in group}
-ATTRIBUTE_KINDS = {"产业角色", "计算架构", "软件版本", "终端类型", "AI任务", "商业阶段"}
-ATTRIBUTE_RELATIONS = {"规格", "承担角色", "采用架构", "设备类型", "执行任务", "商业进展"} | station.VERSION_RELATIONS
 Kind = Literal[tuple(sorted(KINDS))]
 COMPONENTS = set(GROUPS["模组与板卡"]) | {"整机", "开发套件"}
 PRODUCTS = COMPONENTS | {"芯片"}
@@ -33,9 +31,8 @@ def metric(field):
     return METRICS.get(metric_key(field), field.strip())
 
 
-def on_canvas(fact):
-    return (fact["predicate"] not in ATTRIBUTE_RELATIONS
-            and fact["source_kind"] not in ATTRIBUTE_KINDS and fact["target_kind"] not in ATTRIBUTE_KINDS)
+def can_compare(kind, has_facts):
+    return kind in COMPARABLE_KINDS and bool(has_facts)
 
 
 def vendor_names(connection):

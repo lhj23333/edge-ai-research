@@ -32,13 +32,13 @@
 {% elif station.last_status=='partial' %}<div class="alert tone-warning">{{ icon('info') }}<p>部分信源抓取失败。查看<a href="/admin/sources">信源状态</a>。</p></div>{% endif %}
 
 <section class="kpi-grid" aria-label="研究数据概览">
-  <a class="kpi" href="/map?view=deployment">
+  <a class="kpi" href="/map?view=sankey">
     <span class="kpi-icon">{{ icon('chip') }}</span>
     <span class="kpi-label">硬件产品</span>
     <strong class="kpi-value">{{ metrics.products }}</strong>
     <span class="kpi-note">{{ metrics.companies }} 家厂商 · {{ metrics.followed }} 家持续关注</span>
   </a>
-  <a class="kpi" href="/map?group=软件与模型">
+  <a class="kpi" href="/map?view=ecosystem">
     <span class="kpi-icon">{{ icon('code') }}</span>
     <span class="kpi-label">软件生态</span>
     <strong class="kpi-value">{{ metrics.software }}</strong>

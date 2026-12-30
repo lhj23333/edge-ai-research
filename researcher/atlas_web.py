@@ -2,26 +2,45 @@ import sqlite3
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import Field
 
-from . import atlas, atlas_catalog, atlas_jobs, atlas_model, atlas_network, continuity, db, station
+from . import atlas, atlas_catalog, atlas_jobs, atlas_model, continuity, db, station
 from . import atlas_queries as queries
 from .web_ids import OptionalRecordId, RecordId, parse_record_id
 
 Offset = Annotated[int, Query(ge=0, le=100000000)]
 Limit = Annotated[int, Query(ge=1, le=100)]
 Ids = Annotated[list[RecordId] | None, Query(alias="id")]
+ATLAS_MODES = ("sankey", "drilldown", "topology", "ecosystem")
 VIEWS = {
-    "overview": "产业全景",
-    "deployment": "技术部署",
-    "vendor": "厂商生态",
-    "software": "软件与模型",
-    "market": "市场采用",
+    "sankey": "产业格局",
+    "drilldown": "生态下钻",
+    "topology": "设备拆解",
+    "ecosystem": "生态矩阵",
     "compare": "方案对比",
     "review": "待复核",
     "sources": "资料维护",
     "missing": "待补充",
 }
+
+
+class SearchFilters(atlas.Strict):
+    q: str = ""
+    kind: str = ""
+    offset: Offset = 0
+    limit: Limit = 24
+    predicate: str = ""
+    grade: str = ""
+    since: str = ""
+    related_id: OptionalRecordId = None
+    classification: str = ""
+    date_kind: Literal["business", "published", "recorded", "updated"] = "business"
+
+
+class SearchQuery(SearchFilters):
+    view: Literal["", "compare", "missing"] = ""
+    prefer_kind: str = ""
 
 
 class EcosystemQuery(atlas.Strict):
@@ -39,32 +58,21 @@ class AtlasQuery(EcosystemQuery):
     host: str = ""
 
 
-def parameters(
-    q: str = "",
-    kind: str = "",
-    group: str = "",
-    offset: Offset = 0,
-    limit: Limit = 24,
-    predicate: str = "",
-    grade: str = "",
-    since: str = "",
-    facet: str = "",
-    classification: str = "",
-    date_kind: Literal["business","published","recorded","updated"] = "business",
-):
-    return {
-        "q": q,
-        "kind": kind,
-        "group": group,
-        "offset": offset,
-        "limit": limit,
-        "predicate": predicate,
-        "grade": grade,
-        "since": since,
-        "facet": facet,
-        "classification": classification,
-        "date_kind": date_kind,
-    }
+class MapQuery(AtlasQuery, SearchFilters):
+    view: str = "sankey"
+    entity: OptionalRecordId = None
+    chip: str = ""
+    id: list[RecordId] = Field(default_factory=list)
+    stage_view: Literal["macro", "focus", "drawer"] | None = None
+    eco_tab: Literal["software", "models", "vendors"] = "software"
+    status: str = ""
+    source: str = ""
+    issue: str = "open"
+    candidate: str = ""
+    issue_id: OptionalRecordId = None
+    chunk: OptionalRecordId = None
+    notice: str = ""
+    error: str = ""
 
 
 def change_entity(c, form):
@@ -123,7 +131,6 @@ def change_entity(c, form):
 
 def register(app, page, submitted, redirect, text):
     router = APIRouter(prefix="/api/industry")
-    options_param = Depends(parameters)
 
     @router.get("/overview")
     def overview():
@@ -137,61 +144,13 @@ def register(app, page, submitted, redirect, text):
     def ecosystem_data(query: Annotated[EcosystemQuery, Query()]):
         return atlas_model.build_ecosystem(**query.model_dump())
 
+    @router.get("/topology/{identifier}")
+    def topology(identifier: RecordId):
+        return atlas_model.build_topology(identifier)
+
     @router.get("/search")
-    def search(options=options_param):
-        return queries.search(**options)
-
-    @router.get("/facets")
-    def facets(q: str = "", kind: str = "", offset: Offset = 0, limit: Limit = 40):
-        return queries.facets(q, kind, offset, limit)
-
-    @router.get("/quality")
-    def quality():
-        return atlas_catalog.quality()
-
-    @router.get("/variants")
-    def variants(center: RecordId):
-        return atlas_catalog.directory(atlas_network.canonical(center))
-
-    @router.get("/releases")
-    def releases(center: RecordId):
-        return db.query("""SELECT e.id,e.name,e.variant,group_concat(DISTINCT s.fact_id) evidence
-              FROM software_releases s JOIN entities e ON e.id=s.version_id
-              WHERE software_id=? GROUP BY e.id ORDER BY e.name""", (atlas_network.canonical(center),))
-
-    @router.post("/network")
-    def network(options: atlas_network.Network):
-        if options.center:
-            return atlas_network.local(options)
-        return atlas_network.panorama(options)
-
-    @router.get("/branch")
-    def branch(center: RecordId):
-        return atlas_network.branch(center)
-
-    @router.get("/common")
-    def common(ids: Ids = None, category: str = "", scope: str = "", hops: int = Query(1,ge=1,le=2),
-               kinds: Annotated[list[str] | None, Query()] = None,
-               hidden: Annotated[list[str] | None, Query()] = None, options=options_param):
-        filters = {key: options[key] for key in ("grade", "since", "kind", "predicate", "group", "facet", "date_kind", "classification")}
-        return atlas_network.common(ids or [], category, scope, atlas_network.Network(
-            hidden=hidden or [], kinds=dict.fromkeys(kinds or [], True), **filters), hops=hops)
-
-    @router.get("/graph")
-    def graph(
-        center: RecordId,
-        depth: Annotated[int, Query(ge=1, le=4)] = 1,
-        direction: Literal["in", "out", "both"] = "both",
-        predicate: str = "",
-        offset: Offset = 0,
-        limit: Limit = 24,
-    ):
-        return queries.graph(center, depth, direction, predicate, offset, limit)
-
-    @router.get("/paths")
-    def paths(center: RecordId, offset: Offset = 0, limit: Limit = 12):
-        root = queries.get_entity(center)
-        return queries.paths(root["canonical_entity_id"] or center, offset, limit)
+    def search(query: Annotated[SearchQuery, Query()]):
+        return queries.search(**query.model_dump())
 
     @router.get("/entities/{identifier}")
     def profile(identifier: RecordId, offset: Offset = 0):
@@ -205,46 +164,25 @@ def register(app, page, submitted, redirect, text):
     def compare(ids: Ids = None):
         return queries.compare(ids or [])
 
-    @router.get("/deployments")
-    def deployments(options=options_param):
-        return records("deployment", options)
-
-    @router.get("/vendors")
-    def vendors(options=options_param):
-        return records("vendor", options)
-
-    @router.get("/adoptions")
-    def adoptions(options=options_param):
-        return records("market", options)
-
-    def records(view, options):
-        result = queries.search(view=view, **options)
-        if view in {"deployment", "market", "vendor"}:
-            for item in result["items"]:
-                item["links"] = queries.edges([item["id"]], limit=8)
-        return result
-
     @app.get("/map")
-    def home(
-        request: Request,
-        view: str = "vendor",
-        center: OptionalRecordId = None,
-        ids: Ids = None,
-        status: str = "", source: str = "", issue: str = "open",
-        options=options_param,
-    ):
+    def home(request: Request, query: Annotated[MapQuery, Query()]):
+        view = query.view
         if view not in VIEWS:
             raise HTTPException(404, "视图不存在")
-        extra = {"status":status,"source":source,"issue":issue}
-        if view in {"overview", "deployment", "market", "vendor", "software"}:
+        options = query.model_dump(include=set(SearchFilters.model_fields))
+        if view in ATLAS_MODES:
+            resolved_entity = atlas_model.canonical_id(query.entity, view) if query.entity else None
+            # 搜索框查询档案，地图流向只使用已选择的筛选项。
+            filters = query.model_dump(include=set(AtlasQuery.model_fields) - {"q"})
             return page(
                 request, "atlas.html", title="产业地图", views=VIEWS, view=view, options=options,
-                overview=overview(), catalog=atlas.catalog(), kinds=sorted(atlas.KINDS),
-                center=atlas_network.canonical(center) if center else None,
-                vendors=queries.search(kind="厂商", limit=-1)["items"],
+                overview=overview(), entity_id=resolved_entity, chip=query.chip, filters=filters,
+                basket=queries.comparison_items(query.id),
+                topology_kinds=sorted(atlas_model.TOPOLOGY_KINDS), ecosystem_tabs=atlas_model.ECOSYSTEM_TABS,
                 topics=db.query("SELECT id,title FROM topics WHERE research_state='active'"),
-
             )
+        status, source, issue = query.status, query.source, query.issue
+        extra = {"status": status, "source": source, "issue": issue}
         if view == "sources":
             extra["sources"] = db.query("SELECT * FROM industry_sources ORDER BY enabled DESC,id")
             extra["queue"] = db.query("SELECT status,count(*) n FROM industry_queue GROUP BY status")
@@ -267,7 +205,7 @@ def register(app, page, submitted, redirect, text):
                 entry["requests"] = 2*((count+1)//2 + (0 if entry["rules"].startswith("spec:") else (count+7)//8))
         if view == "review":
             candidates = atlas_catalog.cases()
-            if key := request.query_params.get("candidate"):
+            if key := query.candidate:
                 case = next((r for r in candidates if r["key"] == key and r["predicate"]), None)
                 if not case:
                     raise HTTPException(409, "线索已变化，请重新查看待复核列表")
@@ -307,7 +245,7 @@ def register(app, page, submitted, redirect, text):
                     WHERE action='提取异常' AND r.state=? ORDER BY r.id DESC LIMIT ? OFFSET ?""",
                 (issue,options["limit"], options["offset"]),
             )
-        data = records(view, options) if view not in {"review", "sources"} else None
+        data = queries.search(view=view, **options) if view not in {"review", "sources"} else None
         return page(
             request,
             "map.html",
@@ -319,7 +257,7 @@ def register(app, page, submitted, redirect, text):
             data=data,
             catalog=atlas.catalog(),
             kinds=sorted(atlas.KINDS),
-            comparison=compare(ids) if view == "compare" else None,
+            comparison=compare(query.id) if view == "compare" else None,
             **extra,
         )
 
@@ -347,7 +285,8 @@ def register(app, page, submitted, redirect, text):
                (SELECT id FROM entities WHERE coalesce(canonical_entity_id,id)=?) ORDER BY name""", (item["id"],)
         )
         return page(
-            request, "industry_entity.html", title=item["name"], item=item, offset=offset, products=atlas.PRODUCTS
+            request, "industry_entity.html", title=item["name"], item=item, offset=offset,
+            topology_kinds=atlas_model.TOPOLOGY_KINDS, ecosystem_tabs=atlas_model.ECOSYSTEM_TABS,
         )
 
     @app.get("/map/fact/{identifier}")
@@ -402,6 +341,7 @@ def register(app, page, submitted, redirect, text):
     @router.post("/edits")
     def edits(request: Request, form=submitted):
         action = form.get("action")
+        json_response = action in {"follow", "unfollow"} and request.headers.get("accept") == "application/json"
         try:
             with db.transaction() as c:
                 if action in {"alias", "remove_alias"}:
@@ -530,7 +470,7 @@ def register(app, page, submitted, redirect, text):
                 else:
                     identifier = parse_record_id(form.get("id"))
                     change_entity(c, form)
-                    if action in {"follow", "unfollow"} and form.get("canvas"):
+                    if json_response:
                         return dict(c.execute("SELECT followed,updated_at FROM entities WHERE id=?", (identifier,)).fetchone())
             if action == "term":
                 return redirect("/map?view=sources", "术语已保存")
@@ -542,9 +482,9 @@ def register(app, page, submitted, redirect, text):
                     response = page(request,"industry_fact.html",title="核对事实",fact=evidence(parse_record_id(form["replace"])),**values)
                 else:
                     response = page(request,"map.html",title="补充事实",views=VIEWS,view="review",overview=overview(),
-                                    options=parameters(),errors=[],reviews=[],archived=[],identities=[],**values)
+                                    options=SearchFilters().model_dump(),errors=[],reviews=[],archived=[],identities=[],**values)
                 return response
-            if form.get("canvas"):
+            if json_response:
                 raise HTTPException(409, str(error)) from error
             return redirect("/map?view=review", error=str(error)[:400])
 

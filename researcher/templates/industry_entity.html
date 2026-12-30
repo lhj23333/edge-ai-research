@@ -4,7 +4,15 @@
 {% from 'ui.html' import page_header %}
 {% from 'macros.html' import token with context %}
 {% block content %}
-<a class="back-link" href="/map?view={{ 'software' if item.kind in ['软件','软件版本','模型'] else 'vendor' }}&center={{ item.id }}#network">← 以此为中心查看关系</a>
+{% if item.state == 'archived' %}
+<a class="back-link" href="/map?view=review">← 返回待复核</a>
+{% elif item.kind in topology_kinds %}
+<a class="back-link" href="/map?view=topology&amp;entity={{ item.id }}">← 在产业地图中查看</a>
+{% elif item.kind in ecosystem_tabs %}
+<a class="back-link" href="/map?view=ecosystem&amp;entity={{ item.id }}">← 在生态矩阵中查看</a>
+{% else %}
+<a class="back-link" href="/map?q=%23{{ item.id }}">← 在产业地图中查找</a>
+{% endif %}
 {{ page_header(item.kind ~ ' · #' ~ item.id,item.name,[item.brand,item.variant,item.summary]|select|join(' · ')) }}
 <div class="layout-split">
   <section class="panel">
@@ -31,7 +39,7 @@
         {% if item.state=='archived' %}{{ entity_form(item,'restore','恢复档案') }}{% else %}
         {{ entity_form(item,'unfollow' if item.followed else 'follow','取消关注' if item.followed else '关注') }}
         {{ entity_form(item,'archive','归档') }}
-        {% if item.kind in products or item.kind in ['部署方案','厂商','软件'] %}<a class="button" href="/map?view=compare&kind={{ item.kind }}&id={{ item.id }}">加入对比</a>{% endif %}
+        {% if item.comparable %}<a class="button" href="/map?view=compare&amp;kind={{ item.kind }}&amp;id={{ item.id }}">加入对比</a>{% endif %}
         {% endif %}
       </div>
       {% for other in item.similar %}<a href="/map/entity/{{ other.id }}">相近型号 #{{ other.id }} · {{ other.name }} {{ other.brand }} {{ other.variant }}</a>{% endfor %}

@@ -110,7 +110,7 @@ STAGES = {
 
 
 def label_versions(rows):
-    versions = {n["id"]: n for n in rows if n["kind"] == "软件版本" and not n.get("count")}
+    versions = {n["id"]: n for n in rows if n["kind"] == "软件版本"}
     if not versions:
         return
     for row in db.query(f"""SELECT v.version_id,min(s.name) name FROM ({station.VERSION_OWNERS}) v
@@ -165,26 +165,13 @@ def classifications(fact_ids=None):
     return result
 
 
-def products():
-    rows = db.query("""SELECT e.*,e.entity_id id FROM entity_identifiers e WHERE
-        kind IN (SELECT value FROM json_each(?)) AND entity_id IN (
-            SELECT subject FROM current_facts UNION SELECT object FROM current_facts)""",
-        (station.encode(sorted(atlas.PRODUCTS | {"产品型号", "产品系列"})),))
-    return {n["id"]: n for n in rows}
-
-
-def model_key(node, vendor_map=None):
+def model_key(node, vendor_map):
     brand = node["brand"]
-    if vendor_map is None:
-        with db.open_database() as c:
-            vendor_map = atlas.vendor_names(c)
     return vendor_map.get(brand, brand), node["kind"], node["normalized_name"]
 
 
-def variant_links(nodes):
+def variant_links(nodes, vendor_map):
     """目录关联保留双方证据，与明确发布的关系分开。"""
-    with db.open_database() as c:
-        vendor_map = atlas.vendor_names(c)
     links = {}
     for r in db.query("SELECT * FROM product_variants"):
         links[r["parent_id"], r["child_id"]] = (r["predicate"], [r["fact_id"]], "已发布")
@@ -230,49 +217,25 @@ def variant_links(nodes):
     return links
 
 
-def directory(center):
-    nodes = products()
-    links = variant_links(nodes)
-    node = nodes.get(center)
-    vendor = db.one("SELECT * FROM entities WHERE id=? AND kind='厂商'", (center,))
-    with db.open_database() as c:
-        names = atlas.vendor_names(c)
-    if vendor:
-        key = names.get(vendor["normalized_name"], vendor["normalized_name"])
-        members = {i for i, n in nodes.items() if names.get(n["brand"], n["brand"]) == key}
-        supplied = {r["object"] for r in db.query(
-            "SELECT object FROM current_facts WHERE subject=? AND predicate='提供产品'", (center,))}
-        members.update(supplied.intersection(nodes))
-        members.update(r["subject"] for r in db.query(
-            "SELECT subject FROM current_facts WHERE object=? AND predicate='品牌归属'", (center,))
-            if r["subject"] in nodes)
-    elif node:
-        supplied = set()
-        key = model_key(node, names)
-        members = {i for i,n in nodes.items() if model_key(n, names) == key} if node["brand"] else {center}
-        # 展示同一产品下的全部板长和料号，不跨系列引入其他型号。
-        while True:
-            prior = len(members)
-            for (a,b), (verb, _, _) in links.items():
-                if verb != "属于系列" and (a in members or b in members):
-                    members.update((a,b))
-            if len(members) == prior:
-                break
-        members.update(i for pair in links if center in pair for i in pair)
-    else:
+def variant_ids(center, nodes, links, vendor_map):
+    # 目录与拓扑复用已筛选的档案和关联。直接相邻的系列只列一次，不继续追溯同系列其他型号。
+    if center not in nodes:
         return []
-    groups = defaultdict(list)
-    for i in sorted(members):
-        n = nodes[i]
-        n["supply"] = i in supplied
-        n["related"] = []
-        for (a,b), (verb, facts, basis) in links.items():
-            if i in (a,b):
-                other = nodes[b if i == a else a]
-                n["related"].append(dict(id=other["id"], name=other["name"], variant=other["variant"],
-                                         basis=basis, predicate=verb, outgoing=i==a, facts=facts))
-        groups[model_key(n, names) if n["brand"] else (i,)].append(n)
-    return sorted(groups.values(), key=lambda g: (not any(n["supply"] for n in g),g[0]["kind"],g[0]["name"]))
+    node = nodes[center]
+    key = model_key(node, vendor_map)
+    members = {i for i, n in nodes.items() if model_key(n, vendor_map) == key} if node["brand"] else {center}
+    neighbors = defaultdict(set)
+    for (a, b), (verb, _, _) in links.items():
+        if verb != "属于系列":
+            neighbors[a].add(b)
+            neighbors[b].add(a)
+    pending = list(members)
+    while pending:
+        for other in neighbors[pending.pop()] - members:
+            members.add(other)
+            pending.append(other)
+    members.update(i for pair in links if center in pair for i in pair)
+    return sorted((members & nodes.keys()) - {center})
 
 
 OVERLAP = "同一设备同时引用通用型号和明确变体"
@@ -385,15 +348,3 @@ def cases():
             for other in vids[1:]:
                 record(VENDOR_REVIEW, vids[0], other)
     return result
-
-
-def quality():
-    counts = defaultdict(int)
-    for r in cases():
-        if r["decision"] == "open":
-            counts[r["issue"]] += 1
-    stats = db.one("""SELECT count(*) relations,sum(fact_count) facts,
-            count(*) FILTER (WHERE fact_count>1) multiple,
-            count(*) FILTER (WHERE condition_count>1) qualified FROM canonical_relations""")
-    stats["reviews"] = counts
-    return stats
