@@ -252,6 +252,35 @@ def test_version_specific_capabilities_and_counts_keep_their_evidence(client, re
     assert software["version_count"] == 2
 
 
+@pytest.mark.parametrize("board_kind,predicate", [
+    ("单板计算机", "搭载芯片"), ("单板计算机", "包含组件"), ("主板", "包含组件"), ("载板", "基于平台"),
+])
+def test_nested_board_chips_reach_the_device_and_its_case(client, record, board_kind, predicate):
+    board = atlas.Node(kind=board_kind, name="Board X")
+    box = atlas.Node(kind="整机", name="Box X")
+    case = atlas.Node(kind="采用案例", name="Project X")
+    record(box, "包含组件", board)
+    record(case, "案例设备", box)
+    record(board, predicate, atlas.Node(kind="芯片", name="NPU-X", category="独立 AI 加速器"), role="协处理器")
+    record(board, "包含组件", atlas.Node(kind="芯片", name="CPU-X", category="主控处理器"), role="主控")
+    record(board, "包含组件", atlas.Node(kind="芯片", name="Radio", category="外设与连接芯片"))
+    for role, expected in (("discrete", "NPU-X"), ("host", "CPU-X")):
+        data = client.get("/api/industry/atlas", params={"chip_role": role}).json()
+        devices = {d["name"]: d for d in data["devices"]}
+        assert set(devices) == {board.name, box.name}
+        chip, = data["chips"]
+        assert chip["name"] == expected and chip["case_count"] == 1
+        assert devices[box.name]["integrated_chip_keys"] == [chip["key"]]
+        assert devices[box.name]["host_chip"] == "CPU-X"
+        project, = data["cases"]
+        assert project["device_keys"] == [devices[box.name]["key"]]
+        assert not data["gaps"]["unlinked_devices"] and not data["gaps"]["unlinked_cases"]
+
+    topology = client.get(f"/api/industry/topology/{devices[box.name]['id']}").json()
+    assert topology["track_a"]["host"]["name"] == "CPU-X"
+    assert topology["track_b"]["chip"]["name"] == "NPU-X"
+
+
 def test_compatibility_does_not_prove_adoption_or_chip_support(client, record):
     chip = atlas.Node(kind="芯片", name="X100", category="独立 AI 加速器")
     mod = atlas.Node(kind="加速模组", name="X-M")

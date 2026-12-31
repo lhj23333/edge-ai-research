@@ -6,6 +6,8 @@ from fastapi import HTTPException
 from . import atlas, atlas_catalog, atlas_details, atlas_queries, db, station
 
 TOPOLOGY_KINDS = atlas.PRODUCTS | {"部署方案", "产品型号", "产品系列"}
+BOARD_KINDS = {"单板计算机", "核心板", "主板", "载板"}
+MODULE_CHIP_RELATIONS = atlas_details.COMPONENTS | {"属于型号", "属于系列"}
 ECOSYSTEM_TABS = {"厂商": "vendors", "软件": "software", "软件版本": "software", "模型": "models"}
 
 MODULE_BUCKETS = (
@@ -498,7 +500,7 @@ def _index_facts(entities, facts):
             idx["vendor_by_product"][s] = o
         elif p == "采用架构":
             idx["chip_archs"][s].add(f["target"])
-        elif p == "搭载芯片" or (p == "包含组件" and f["target_kind"] == "芯片"):
+        elif p in atlas_details.COMPONENTS and f["target_kind"] == "芯片":
             idx["chip_mounted_kinds"][o].add(f["source_kind"])
             if f["details"].get("role"):
                 idx["chip_edge_roles"][o].add(f["details"]["role"])
@@ -904,23 +906,13 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
     mod_accel_chips = defaultdict(set)
     mod_host_chips = defaultdict(set)
 
-    def _add_chip_to_mod(mid: int, fk: str):
-        if fk not in chip_families:
-            return
-        if chip_families[fk]["role_cls"] == "host":
-            mod_host_chips[mid].add(fk)
-        else:
-            mod_accel_chips[mid].add(fk)
-
     for mid in mod_entities:
         for f in idx["by_subj"][mid]:
-            if f["predicate"] in {"搭载芯片", "包含组件", "基于平台", "属于型号", "属于系列"} and f["object"] in entity_to_chip_fam:
-                _add_chip_to_mod(mid, entity_to_chip_fam[f["object"]])
-        if mid in idx["model_parent"] and idx["model_parent"][mid] in entity_to_chip_fam:
-            _add_chip_to_mod(mid, entity_to_chip_fam[idx["model_parent"][mid]])
-        for sp in idx["series_parent"][mid]:
-            if sp in entity_to_chip_fam:
-                _add_chip_to_mod(mid, entity_to_chip_fam[sp])
+            if f["predicate"] not in MODULE_CHIP_RELATIONS or f["object"] not in entity_to_chip_fam:
+                continue
+            fk = entity_to_chip_fam[f["object"]]
+            chips = mod_host_chips if chip_families[fk]["role_cls"] == "host" else mod_accel_chips
+            chips[mid].add(fk)
 
     mod_uf = _UnionFind()
     for mid in mod_entities:
@@ -1093,71 +1085,35 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
     unlinked_devices = []
 
     for _, members in dev_groups.items():
-        accel_mods, host_mods, compat_mods = set(), set(), set()
-        direct_accel_chips, direct_host_chips = set(), set()
-        accel_chips, host_chips = set(), set()
-        host_chips_display, host_chip_ids, host_boards_display = [], [], []
-
+        mounted_mods, compat_mods, board_ids = set(), set(), set()
         for did in members:
             for f in idx["by_subj"][did]:
                 p, o = f["predicate"], f["object"]
-                if p in {"包含组件", "基于平台"}:
+                if p == "兼容设备" and o in entity_to_mod_key:
+                    compat_mods.add(entity_to_mod_key[o])
+                elif p in atlas_details.COMPONENTS:
                     if o in entity_to_mod_key:
-                        mk = entity_to_mod_key[o]
-                        mod = modules_by_key[mk]
-                        if mod["accel_chip_keys"]:
-                            accel_mods.add(mk)
-                            accel_chips.update(mod["accel_chip_keys"])
-                        if mod["host_chip_keys"]:
-                            host_mods.add(mk)
-                            host_chips.update(mod["host_chip_keys"])
-                            for hck in mod["host_chip_keys"]:
-                                cf = chip_families[hck]
-                                if cf["name"] not in host_chips_display:
-                                    host_chips_display.append(cf["name"])
-                                host_chip_ids.extend(cf["member_ids"])
-                    elif o in entity_to_chip_fam:
-                        cf = chip_families[entity_to_chip_fam[o]]
-                        if cf["role_cls"] == "host":
-                            direct_host_chips.add(cf["key"])
-                            host_chips.add(cf["key"])
-                            if cf["name"] not in host_chips_display:
-                                host_chips_display.append(cf["name"])
-                            host_chip_ids.extend(cf["member_ids"])
-                        else:
-                            direct_accel_chips.add(cf["key"])
-                            accel_chips.add(cf["key"])
-                    elif entities[o]["kind"] in {"单板计算机", "核心板", "主板", "载板"}:
-                        if entities[o]["name"] not in host_boards_display:
-                            host_boards_display.append(entities[o]["name"])
-                        host_chip_ids.append(o)
-                        for hf in idx["by_subj"][o]:
-                            if hf["predicate"] == "搭载芯片" and hf["object"] in entity_to_chip_fam:
-                                hcf = chip_families[entity_to_chip_fam[hf["object"]]]
-                                if hcf["role_cls"] == "host":
-                                    direct_host_chips.add(hcf["key"])
-                                    host_chips.add(hcf["key"])
-                                    if hcf["name"] not in host_chips_display:
-                                        host_chips_display.append(hcf["name"])
-                                    host_chip_ids.extend(hcf["member_ids"])
-                                else:
-                                    direct_accel_chips.add(hcf["key"])
-                                    accel_chips.add(hcf["key"])
-                elif p == "搭载芯片" and o in entity_to_chip_fam:
-                    cf = chip_families[entity_to_chip_fam[o]]
-                    if cf["role_cls"] == "host":
-                        direct_host_chips.add(cf["key"])
-                        host_chips.add(cf["key"])
-                        if cf["name"] not in host_chips_display:
-                            host_chips_display.append(cf["name"])
-                        host_chip_ids.extend(cf["member_ids"])
-                    else:
-                        direct_accel_chips.add(cf["key"])
-                        accel_chips.add(cf["key"])
-                elif p == "兼容设备" and o in entity_to_mod_key:
-                    mk = entity_to_mod_key[o]
-                    compat_mods.add(mk)
-                    accel_chips.update(modules_by_key[mk]["accel_chip_keys"])
+                        mounted_mods.add(entity_to_mod_key[o])
+                    elif entities[o]["kind"] in BOARD_KINDS:
+                        board_ids.add(o)
+
+        # 整机和内置主板共用芯片关系，已由模组关联的芯片不重复记为直载。
+        direct_chips = {
+            entity_to_chip_fam[f["object"]]
+            for eid in [*members, *board_ids] for f in idx["by_subj"][eid]
+            if f["predicate"] in atlas_details.COMPONENTS and f["object"] in entity_to_chip_fam
+        }
+        compat_mods -= mounted_mods
+        accel_mods = {mk for mk in mounted_mods if modules_by_key[mk]["accel_chip_keys"]}
+        host_mods = {mk for mk in mounted_mods if modules_by_key[mk]["host_chip_keys"]}
+        module_accel = {ck for mk in accel_mods for ck in modules_by_key[mk]["accel_chip_keys"]}
+        module_hosts = {ck for mk in host_mods for ck in modules_by_key[mk]["host_chip_keys"]}
+        direct_chips -= module_accel | module_hosts
+        direct_host_chips = {ck for ck in direct_chips if chip_families[ck]["role_cls"] == "host"}
+        direct_accel_chips = direct_chips - direct_host_chips
+        host_chips = direct_host_chips | module_hosts
+        integrated_chips = direct_accel_chips | module_accel
+        accel_chips = integrated_chips | {ck for mk in compat_mods for ck in modules_by_key[mk]["accel_chip_keys"]}
 
         members.sort(key=lambda i: (entities[i]["kind"] != "整机", bool(entities[i]["variant"]), -len(idx["facts"][i]), i))
         primary_id = members[0]
@@ -1174,10 +1130,7 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
                 })
             continue
 
-        direct_accel_chips -= {ck for mk in accel_mods for ck in modules_by_key[mk]["accel_chip_keys"]}
-        direct_host_chips -= {ck for mk in host_mods for ck in modules_by_key[mk]["host_chip_keys"]}
-        compat_mods -= accel_mods | host_mods
-        integrated_chips = direct_accel_chips | {ck for mk in accel_mods for ck in modules_by_key[mk]["accel_chip_keys"]}
+        host_chip_ids = [i for ck in sorted(host_chips) for i in chip_families[ck]["member_ids"]]
 
         d_key = f"dev:{primary_id}"
         best_kind = "整机" if any(entities[m]["kind"] == "整机" for m in members) else pe["kind"]
@@ -1199,9 +1152,9 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
             "compat_mod_keys": compat_mods,
             "direct_accel_chips": direct_accel_chips,
             "direct_host_chips": direct_host_chips,
-            "host_chips": host_chips_display,
-            "host_chip_ids": list(dict.fromkeys([*host_chip_ids, *members])),
-            "host_boards": host_boards_display,
+            "host_chips": sorted({chip_families[ck]["name"] for ck in host_chips}),
+            "host_chip_ids": [*host_chip_ids, *board_ids, *members],
+            "host_boards": sorted({entities[i]["name"] for i in board_ids}),
             "specs": [r for i in members for r in idx["specs"][i]],
             "own_fact_ids": set(idx["facts"][primary_id]),
             "fact_ids": set().union(*(idx["facts"][i] for i in members)),
@@ -1322,7 +1275,6 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
 
     return {
         "idx": idx,
-        "vendor_roles_by_key": vendor_roles_by_key,
         "vendor_id_by_key": vendor_id_by_key,
         "entity_vendor": _entity_vendor,
         "chip_families": chip_families,
@@ -2003,43 +1955,38 @@ def build_topology(identifier: int) -> dict:
         })
     dedup_variants = list(variants.values())
 
-    def _chip_role(eid: int) -> str:
-        if eid in core["entity_to_chip_fam"]:
-            return core["chip_families"][core["entity_to_chip_fam"][eid]]["role_cls"]
-        _, _, vk = _vendor_of(eid)
-        explicit_cls = classifications.get(eid, ("待分类", ""))[0]
-        spec_text = " ".join(f"{r.get('field','')} {r.get('value','')}" for r in idx["specs"][eid])
-        return _classify_chip(
-            explicit_cls, core["vendor_roles_by_key"][vk], idx["chip_archs"][eid],
-            idx["chip_mounted_kinds"][eid], idx["chip_edge_roles"][eid], spec_text,
-        )
+    chip_roles = {
+        eid: core["chip_families"][key]["role_cls"]
+        for eid, key in core["entity_to_chip_fam"].items()
+    }
 
     host_nodes, npu_chips, npu_modules = {}, {}, {}
     downstream_cases, downstream_industries, downstream_modules, downstream_devices = {}, {}, {}, {}
     track_a_facts, track_b_facts = [], []
     all_scope_ids = set(peer_ids)
 
+    def _record_chip(fact: dict, *, compat=False) -> bool:
+        eid = fact["object"]
+        host = chip_roles[eid] == "host"
+        if host and compat:
+            return False
+        nodes = host_nodes if host else npu_chips
+        node = nodes.setdefault(eid, {"id": eid, "name": entities[eid]["name"], "kind": entities[eid]["kind"],
+                                      "facts": [], "docs": set()})
+        node["facts"].append(fact["id"])
+        node["docs"].update(fact["documents"])
+        (track_a_facts if host else track_b_facts).append(fact["id"])
+        if not compat:
+            all_scope_ids.add(eid)
+        return not host
+
     def _trace_module_to_chip(mid: int, *, compat=False):
         found = False
+        relations = MODULE_CHIP_RELATIONS if mid in core["entity_to_mod_key"] else atlas_details.COMPONENTS
         for mf in idx["by_subj"][mid]:
-            mc = mf["object"]
-            if mf["predicate"] not in {"搭载芯片", "包含组件", "基于平台", "属于型号", "属于系列"}:
-                continue
-            if mc not in core["entity_to_chip_fam"]:
-                continue
-            host = _chip_role(mc) == "host"
-            if host and compat:
-                continue
-            nodes = host_nodes if host else npu_chips
-            node = nodes.setdefault(mc, {"id": mc, "name": entities[mc]["name"], "kind": entities[mc]["kind"],
-                                         "facts": [], "docs": set()})
-            node["facts"].append(mf["id"])
-            node["docs"].update(mf["documents"])
-            (track_a_facts if host else track_b_facts).append(mf["id"])
-            if not compat:
-                all_scope_ids.add(mc)
-            if not host:
-                found = True
+            if mf["predicate"] in relations and mf["object"] in chip_roles:
+                if _record_chip(mf, compat=compat):
+                    found = True
         if not found and mid in core["entity_to_mod_key"]:
             mod_fam = core["modules_by_key"][core["entity_to_mod_key"][mid]]
             for fk in sorted(mod_fam["accel_chip_keys"]):
@@ -2047,7 +1994,7 @@ def build_topology(identifier: int) -> dict:
                 mc = cf["id"]
                 sibling_links = [
                     mf for sib in mod_fam["member_ids"] for mf in idx["by_subj"][sib]
-                    if mf["predicate"] in {"搭载芯片", "包含组件", "基于平台", "属于型号", "属于系列"}
+                    if mf["predicate"] in MODULE_CHIP_RELATIONS
                     and mf["object"] in cf["member_ids"]
                 ]
                 npu_chips.setdefault(mc, {
@@ -2062,23 +2009,10 @@ def build_topology(identifier: int) -> dict:
                 continue
             p, o = f["predicate"], f["object"]
             oe = entities[o]
-            if p == "搭载芯片":
-                rc = _chip_role(o)
-                if rc == "peripheral":
-                    continue
-                if rc == "host":
-                    host_nodes.setdefault(o, {"id": o, "name": oe["name"], "kind": oe["kind"], "facts": [], "docs": set()})
-                    host_nodes[o]["facts"].append(f["id"])
-                    host_nodes[o]["docs"].update(f["documents"])
-                    track_a_facts.append(f["id"])
-                else:
-                    npu_chips.setdefault(o, {"id": o, "name": oe["name"], "kind": oe["kind"], "facts": [], "docs": set()})
-                    npu_chips[o]["facts"].append(f["id"])
-                    npu_chips[o]["docs"].update(f["documents"])
-                    track_b_facts.append(f["id"])
-                all_scope_ids.add(o)
-            elif p in {"包含组件", "基于平台"}:
-                if oe["kind"] in {"加速模组", "加速卡", "扩展板"}:
+            if p in atlas_details.COMPONENTS:
+                if o in chip_roles:
+                    _record_chip(f)
+                elif oe["kind"] in {"加速模组", "加速卡", "扩展板"}:
                     _, mv, _ = _vendor_of(o)
                     npu_modules.setdefault(o, {
                         "id": o, "name": oe["name"], "kind": oe["kind"], "vendor": mv,
@@ -2093,11 +2027,10 @@ def build_topology(identifier: int) -> dict:
                         mod["facts"].append(related)
                         mod["docs"].update(facts_by_id[related]["documents"])
                     all_scope_ids.add(o)
-                elif oe["kind"] in {"单板计算机", "核心板", "主板", "载板"}:
+                elif oe["kind"] in BOARD_KINDS:
                     has_disc = any(
-                        mf["predicate"] in {"搭载芯片", "包含组件", "基于平台"}
-                        and mf["object"] in core["entity_to_chip_fam"]
-                        and _chip_role(mf["object"]) in {"discrete", "edge_soc"}
+                        mf["predicate"] in atlas_details.COMPONENTS
+                        and chip_roles.get(mf["object"]) in {"discrete", "edge_soc"}
                         for mf in idx["by_subj"][o]
                     )
                     if not has_disc:
@@ -2111,19 +2044,6 @@ def build_topology(identifier: int) -> dict:
                         npu_modules.setdefault(o, {"id": o, "name": oe["name"], "kind": oe["kind"], "vendor": mv, "facts": [], "docs": set(), "interface": f["details"].get("interface", ""), "quantity": f["details"].get("quantity")})
                         npu_modules[o]["facts"].append(f["id"])
                         npu_modules[o]["docs"].update(f["documents"])
-                        track_b_facts.append(f["id"])
-                    all_scope_ids.add(o)
-                elif oe["kind"] in {"芯片", "产品系列"} and o in core["entity_to_chip_fam"]:
-                    rc = _chip_role(o)
-                    if rc == "host":
-                        host_nodes.setdefault(o, {"id": o, "name": oe["name"], "kind": oe["kind"], "facts": [], "docs": set()})
-                        host_nodes[o]["facts"].append(f["id"])
-                        host_nodes[o]["docs"].update(f["documents"])
-                        track_a_facts.append(f["id"])
-                    elif rc != "peripheral":
-                        npu_chips.setdefault(o, {"id": o, "name": oe["name"], "kind": oe["kind"], "facts": [], "docs": set()})
-                        npu_chips[o]["facts"].append(f["id"])
-                        npu_chips[o]["docs"].update(f["documents"])
                         track_b_facts.append(f["id"])
                     all_scope_ids.add(o)
             elif p == "兼容设备" and oe["kind"] in {"加速模组", "加速卡", "扩展板"}:
@@ -2151,7 +2071,7 @@ def build_topology(identifier: int) -> dict:
                         downstream_industries.setdefault(ind_e["id"], {"id": ind_e["id"], "name": ind_e["name"], "kind": ind_e["kind"], "facts": [], "docs": set()})
                         downstream_industries[ind_e["id"]]["facts"].append(cf["id"])
                         downstream_industries[ind_e["id"]]["docs"].update(cf["documents"])
-            elif p in {"包含组件", "搭载芯片", "基于平台"} and s not in peer_ids:
+            elif p in atlas_details.COMPONENTS and s not in peer_ids:
                 if se["kind"] in {"加速模组", "加速卡", "扩展板", "核心板"} and subject_role == "chip":
                     downstream_modules.setdefault(s, {"id": s, "name": se["name"], "kind": se["kind"], "facts": [], "docs": set()})
                     downstream_modules[s]["facts"].append(f["id"])
@@ -2471,7 +2391,7 @@ def build_topology(identifier: int) -> dict:
         }
         if r["predicate"] in {"支持设备", "支持模型", "依赖软件", "发布版本", "关联版本"} or m["kind"] in {"软件", "软件版本", "模型"}:
             cross_rels.append(item)
-        elif (r["outgoing"] and r["predicate"] in {"搭载芯片", "包含组件", "基于平台", "品牌归属"}) or (
+        elif (r["outgoing"] and r["predicate"] in atlas_details.COMPONENTS | {"品牌归属"}) or (
             not r["outgoing"] and r["predicate"] in {"提供产品", "设计制造", "提供软件"}
         ):
             upstream_rels.append(item)
