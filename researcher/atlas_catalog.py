@@ -321,10 +321,11 @@ def cases():
             LEFT JOIN ({station.VERSION_OWNERS}) s ON s.version_id=e.id
             WHERE e.kind='软件版本' GROUP BY e.id HAVING owners!=1"""):
         record("版本存在多个所属软件" if r["owners"] else "缺少所属软件", r["id"], predicate="" if r["owners"] else "发布版本")
-    for r in db.query("""WITH used AS (SELECT subject id FROM current_facts UNION SELECT object FROM current_facts)
-            SELECT DISTINCT a.id series,b.id other FROM entities a JOIN entities b
+    for r in db.query(f"""WITH used AS (SELECT subject id FROM current_facts UNION SELECT object FROM current_facts),
+            candidates AS ({atlas.REVIEW_ENTITIES})
+            SELECT DISTINCT a.id series,b.id other FROM candidates a JOIN candidates b
             ON b.normalized_name=a.normalized_name AND a.id!=b.id AND b.kind IN ('芯片','加速卡','加速模组')
-            AND (a.brand=b.brand OR a.brand='' OR b.brand='') AND b.state='active'
+            AND (a.vendor=b.vendor OR a.vendor='' OR b.vendor='') AND b.state='active'
             WHERE a.kind='产品系列' AND a.state='active'
             AND a.id IN (SELECT id FROM used) AND b.id IN (SELECT id FROM used)
             AND NOT EXISTS (SELECT 1 FROM facts f WHERE f.predicate='属于系列' AND f.object=a.id AND f.subject=b.id

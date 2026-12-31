@@ -3296,6 +3296,9 @@
   }
 
   function syncBasketButton() {
+    const params = new URLSearchParams({ view: "compare" });
+    for (const id of state.basket.keys()) params.append("id", String(id));
+    $("#manage-compare").href = "/map?" + params;
     $("#basket-label").textContent = `对比篮 ${state.basket.size}/3`;
     $("#basket-toggle").classList.toggle("is-active", state.basket.size > 0);
     $$("[data-basket-id]").forEach(updateBasketAction);
@@ -3349,10 +3352,8 @@
     }
 
     const acts = el("div", "basket-actions");
-    const cmpUrl = new URLSearchParams({ view: "compare" });
-    for (const id of state.basket.keys()) cmpUrl.append("id", String(id));
     const openLink = el("a", "atlas-btn solid", "进入方案对比 →");
-    openLink.href = "/map?" + cmpUrl;
+    openLink.href = $("#manage-compare").getAttribute("href");
     acts.append(openLink);
     if (state.basket.size) {
       acts.append(btn("清空", () => {

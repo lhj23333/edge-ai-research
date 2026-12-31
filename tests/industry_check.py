@@ -125,6 +125,7 @@ def verify_evidence_and_compare(page, ready):
     expect(page.locator("#basket-label")).to_have_text("对比篮 2/3")
     link = page.locator("#basket-popover .basket-actions a")
     expect(link).to_be_visible()
+    assert page.locator("#manage-compare").get_attribute("href") == link.get_attribute("href")
     names = page.locator("#basket-popover .basket-item span").all_text_contents()
     assert len(names) == 2
     assert page.locator("#basket-popover").evaluate("""e => {
@@ -145,6 +146,7 @@ def verify_evidence_and_compare(page, ready):
     expect(compare).to_have_attribute("aria-pressed", "false")
     page.locator("#basket-popover .basket-actions button").click()
     expect(page.locator("#basket-label")).to_have_text("对比篮 0/3")
+    expect(page.locator("#manage-compare")).to_have_attribute("href", "/map?view=compare")
     assert not page.evaluate("new URL(location.href).searchParams.has('id')")
     page.keyboard.press("Escape")
 

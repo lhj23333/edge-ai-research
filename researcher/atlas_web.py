@@ -93,7 +93,6 @@ def change_entity(c, form):
             discovery.request("entity",identifier,c)
     elif action == "merge":
         target = parse_record_id(form.get("target"))
-        names = atlas.vendor_names(c)
         other = c.execute(
             "SELECT * FROM entities WHERE id=? AND state!='archived' AND canonical_entity_id IS NULL", (target,)
         ).fetchone()
@@ -103,8 +102,7 @@ def change_entity(c, form):
             or row["canonical_entity_id"]
             or row["kind"] != other["kind"]
             or (row["variant"] and other["variant"] and row["variant"] != other["variant"])
-            or (row["brand"] and other["brand"] and
-                names.get(row["brand"], row["brand"]) != names.get(other["brand"], other["brand"]))
+            or atlas.brand_conflict(row["brand"], other["brand"], c)
         ):
             raise ValueError("对象身份冲突或目标不可用")
         if not atlas.can_merge(c, identifier, target):
@@ -125,7 +123,9 @@ def change_entity(c, form):
             raise ValueError("没有待核对的同名档案")
     else:
         raise ValueError("无效的档案操作")
-    c.execute("UPDATE entities SET updated_at=? WHERE id=?", (db.now(timespec="microseconds"), identifier))
+    # 分离后原主档案的别名也已变化，两个档案都需要重新读取。
+    c.execute("UPDATE entities SET updated_at=? WHERE id IN (?,?)",
+              (db.now(timespec="microseconds"), identifier, row["canonical_entity_id"]))
     atlas.audit(c, action, entity=identifier)
 
 

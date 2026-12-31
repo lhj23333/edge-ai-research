@@ -4,11 +4,11 @@ from fastapi import HTTPException
 
 from . import atlas, atlas_catalog, db, station
 
-IDENTITY_REVIEW = """SELECT e.id,e.name,e.kind,e.brand,e.variant,e.updated_at FROM entities e
-    WHERE e.state!='archived' AND e.canonical_entity_id IS NULL AND EXISTS (
-        SELECT 1 FROM entities b WHERE b.kind=e.kind AND b.normalized_name=e.normalized_name
-        AND b.id!=e.id AND b.state!='archived' AND b.canonical_entity_id IS NULL
-        AND (e.brand='' OR b.brand='' OR e.brand=b.brand)
+IDENTITY_REVIEW = f"""WITH candidates AS ({atlas.REVIEW_ENTITIES})
+    SELECT e.id,e.name,e.kind,e.brand,e.variant,e.updated_at FROM candidates e
+    WHERE EXISTS (
+        SELECT 1 FROM candidates b WHERE b.kind=e.kind AND b.normalized_name=e.normalized_name
+        AND b.id!=e.id AND (e.vendor='' OR b.vendor='' OR e.vendor=b.vendor)
         AND (e.variant='' OR b.variant='' OR e.variant=b.variant))
     AND (e.kind!='软件版本' OR EXISTS(SELECT 1 FROM facts f WHERE
         (f.subject=e.id OR f.object=e.id) AND f.status!='rejected'))
@@ -274,8 +274,6 @@ def comparison_items(ids):
     if not ids:
         return []
     ids = list(dict.fromkeys(ids))
-    if len(ids) > 3:
-        raise HTTPException(422, "一次最多选择三项")
     rows = db.query("""SELECT e.id,e.kind,e.name,e.brand,e.variant,
             EXISTS(SELECT 1 FROM display_facts f WHERE e.id IN (f.subject,f.object)) connected
         FROM json_each(?) s JOIN entities a ON a.id=s.value
@@ -287,6 +285,8 @@ def comparison_items(ids):
         if not atlas.can_compare(row["kind"], row.pop("connected")):
             raise HTTPException(422, "请选择有当前事实的产品、软件、厂商或部署方案")
         items[row["id"]] = row
+    if len(items) > 3:
+        raise HTTPException(422, "一次最多选择三项")
     return list(items.values())
 
 
