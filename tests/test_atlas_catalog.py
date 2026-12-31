@@ -168,3 +168,135 @@ def test_vendor_suffix_is_a_word_and_review_does_not_merge(client):
     cases = client.get("/map?view=review").context["cases"]
     assert [(c["node"]["name"], c["other"]["name"]) for c in cases] == [("Alpha", "Alpha AI, Inc.")]
     assert db.one("SELECT count(*) n FROM entities WHERE kind='厂商' AND canonical_entity_id IS NULL")["n"] == 4
+
+
+@pytest.mark.parametrize("owner, qualified", [
+    ("月岚引擎", "月岚引擎 v7.4"),
+    ("New计算", "Ｎｅｗ 计算　７．４"),
+    ("霜石 Runtime", "霜石Runtime V7.4"),
+])
+def test_qualified_version_keeps_software_support_and_filter(client, owner, qualified):
+    software = atlas.Node(kind="软件", name=owner)
+    version = atlas.Node(kind="软件版本", name=qualified)
+    chip = atlas.Node(kind="芯片", name="Quill", category="独立 AI 加速器")
+    quote = f"{owner} 发布 v7.4，{qualified} 支持 Quill 和 Echo，Box 搭载 Quill。"
+    chunk = product_chunk(quote)
+    with db.transaction() as c:
+        for source, predicate, target in (
+            (software, "发布版本", atlas.Node(kind="软件版本", name="v7.4")),
+            (version, "支持设备", chip),
+            (version, "支持模型", atlas.Node(kind="模型", name="Echo")),
+            (atlas.Node(kind="整机", name="Box"), "搭载芯片", chip),
+        ):
+            atlas.save(c, atlas.Assertion(
+                source=source, predicate=predicate, target=target, chunk_id=chunk["id"], quote=quote,
+            ))
+    item, = client.get("/api/industry/ecosystem").json()["software"]["items"]
+    assert [d["name"] for d in item["supported_hardware"]] == ["Quill"]
+    assert [m["name"] for m in item["supported_models"]] == ["Echo"]
+    devices = client.get("/api/industry/atlas", params={"software_id": item["id"]}).json()["devices"]
+    assert [d["name"] for d in devices] == ["Box"]
+    assert len(db.query("SELECT id FROM entities WHERE kind='软件版本'")) == 1
+
+
+@pytest.mark.parametrize("name", ["Δ 7.4", "기계 7.4", "Поток 7.4"])
+def test_full_version_name_accepts_unicode_letters(name):
+    release = station.entity("软件版本", name)
+    assert station.entity("软件版本", name) == release
+
+
+def test_version_matching_respects_software_boundaries():
+    quote = "云桥、云桥工具、V 各自发布 v7.4。"
+    chunk = product_chunk(quote)
+    with db.transaction() as c:
+        ids = []
+        for name in ("云桥", "云桥工具", "V"):
+            release = atlas.save(c, atlas.Assertion(
+                source=atlas.Node(kind="软件", name=name), predicate="发布版本",
+                target=atlas.Node(kind="软件版本", name="v7.4"), chunk_id=chunk["id"], quote=quote,
+            ))
+            ids.append(c.execute("SELECT object FROM current_facts WHERE id=?", (release,)).fetchone()[0])
+    assert len(set(ids)) == len(ids)
+    with pytest.raises(ValueError, match="所属软件"):
+        station.entity("软件版本", "v7.4")
+    assert station.entity("软件版本", "云桥工具v7.4") == ids[1]
+    assert station.entity("软件版本", "云桥 7.4") == ids[0]
+    assert station.entity("软件版本", "云桥 v7.4-rc1") not in ids
+
+
+@pytest.mark.parametrize("branded_version", [False, True])
+def test_version_matching_checks_owner_brands_and_registered_aliases(branded_version):
+    quote = "甲厂和乙厂分别发布同名的端侧引擎 v7.4。"
+    chunk = product_chunk(quote)
+    vendor = station.entity("厂商", "乙厂")
+    stamp = revision(vendor)
+    with db.transaction() as c:
+        atlas.edit_vendor_alias(c, vendor, "Zephyr", stamp=stamp)
+        versions = {}
+        for brand in ("甲厂", "乙厂"):
+            release = atlas.save(c, atlas.Assertion(
+                source=atlas.Node(kind="软件", name="端侧引擎", brand=brand), predicate="发布版本",
+                target=atlas.Node(kind="软件版本", name="v7.4", brand=brand if branded_version else ""),
+                chunk_id=chunk["id"], quote=quote,
+            ))
+            versions[brand] = c.execute("SELECT object FROM current_facts WHERE id=?", (release,)).fetchone()[0]
+    assert versions["甲厂"] != versions["乙厂"]
+    assert station.entity("软件版本", "端侧引擎 v7.4", brand="甲厂") == versions["甲厂"]
+    assert station.entity("软件版本", "端侧引擎 v7.4", brand="Zephyr") == versions["乙厂"]
+    assert station.entity("软件版本", "端侧引擎 v7.4", brand="丙厂") not in versions.values()
+    with pytest.raises(ValueError, match="同名版本"):
+        station.entity("软件版本", "端侧引擎 v7.4")
+
+
+def test_release_key_strips_only_the_qualified_software_name():
+    assert station.release_key("云桥工具 v7.4", "云桥") == "云桥工具v7.4"
+    assert station.release_key("CloudKit v7.4", "Cloud") == "cloudkit v7.4"
+    assert station.release_key("云桥工具v7.4-rc1", "云桥工具") == "v7.4-rc1"
+    assert station.release_key("云桥 工具 v7.4", "云桥工具") == "7.4"
+
+
+@pytest.mark.parametrize("tag", ["v7.4.0-rc.1.2", "7.4.0+build.1.2", "v7.4rc1"])
+def test_version_suffix_cannot_supply_a_missing_software_name(tag):
+    with pytest.raises(ValueError, match="所属软件"):
+        station.entity("软件版本", tag)
+    assert station.release_key(f"云桥 {tag}", "云桥") == tag
+
+
+@pytest.mark.parametrize("name", ["v2.x", "master"])
+def test_qualified_version_branch_needs_the_full_owner_name(name):
+    quote = f"流光 编译器 {name} 为开发分支。"
+    chunk = product_chunk(quote)
+    with db.transaction() as c:
+        fact = atlas.save(c, atlas.Assertion(
+            source=atlas.Node(kind="软件", name="流光编译器"), predicate="关联版本",
+            target=atlas.Node(kind="软件版本", name=name), details=atlas.Details(role="开发分支"),
+            chunk_id=chunk["id"], quote=quote,
+        ))
+    version = db.one("SELECT object FROM current_facts WHERE id=?", (fact,))["object"]
+    assert station.entity("软件版本", f"流光 编译器 {name}") == version
+    with pytest.raises(ValueError, match="所属软件"):
+        station.entity("软件版本", name)
+
+
+def test_manual_version_binding_checks_existing_named_branch(client, csrf):
+    software = atlas.Node(kind="软件", name="流光编译器")
+    version = atlas.Node(kind="软件版本", name="流光编译器 beta7.4")
+    quote = f"{version.name} 开发分支支持 Quill。"
+    chunk = product_chunk(quote)
+    with db.transaction() as c:
+        support = atlas.save(c, atlas.Assertion(
+            source=version, predicate="支持设备", target=atlas.Node(kind="芯片", name="Quill"),
+            chunk_id=chunk["id"], quote=quote,
+        ))
+        atlas.save(c, atlas.Assertion(
+            source=software, predicate="关联版本", target=atlas.Node(kind="软件版本", name="beta7.4"),
+            details=atlas.Details(role="开发分支"), chunk_id=chunk["id"], quote=quote,
+        ))
+    release = db.one("SELECT subject FROM current_facts WHERE id=?", (support,))["subject"]
+    response = client.post("/api/industry/edits", data=dict(
+        csrf=csrf, action="fact", source_name=software.name, source_kind=software.kind, predicate="关联版本",
+        target_name=version.name, target_kind=version.kind, release_id=release, chunk_id=chunk["id"],
+        quote=quote, reason="核对分支", details=station.encode({"role": "开发分支"}),
+    ))
+    assert "软件版本已存在或归属冲突" in response.context["error"]
+    assert db.one("SELECT variant FROM entities WHERE id=?", (release,))["variant"] == ""

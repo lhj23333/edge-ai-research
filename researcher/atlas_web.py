@@ -442,7 +442,7 @@ def register(app, page, submitted, redirect, text):
                         owner = atlas.identify(c, assertion.source)
                         scope = station.software_scope(owner)
                         if row["variant"] not in {"", scope} or station.release_match(
-                                c, row["normalized_name"], row["brand"], owner):
+                                c, row["name"], row["brand"], owner):
                             raise ValueError("软件版本已存在或归属冲突，请先核对档案")
                         atlas.audit(c, "人工绑定前", entity=release)
                         c.execute("UPDATE entities SET variant=?,updated_at=? WHERE id=?",

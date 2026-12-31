@@ -97,13 +97,33 @@ def repair_catalog(c):
         refresh_conflicts(c, row["id"])
 
 
-def release_key(name, owner):
-    """仅规范完整的数字版本，保留预发布标识及其他后缀。"""
+_VERSION_TAG = re.compile(r"v?(?P<number>\d+(?:\.\d+)+)(?P<suffix>[-+]\S+)?")
+
+
+def _release_identity(name, owner):
     key = entity_key(name)
     label = entity_key(owner)
-    if key.startswith(label + " "):
-        key = key[len(label):].strip()
-    return key.removeprefix("v") if re.fullmatch(r"v?\d+(?:\.\d+)+", key) else key
+    qualified = False
+    if label and key.startswith(label) and key != label:
+        suffix = key[len(label):].lstrip()
+        # 中文旁的空白会被 entity_key 消除。紧邻的数字版本可由规范名称确认，
+        # 分支等任意文本则需要原文中的分隔，避免把较长的软件名当成版本。
+        qualified = (
+            key.startswith(label + " ")
+            or (_VERSION_TAG.fullmatch(suffix) is not None and entity_key(f"{label} {suffix}") == key)
+            or any(entity_key(name[:gap.start()]) == label for gap in re.finditer(r"\s+", name))
+        )
+        if qualified:
+            key = suffix
+    tag = _VERSION_TAG.fullmatch(key)
+    if tag and not tag["suffix"]:
+        key = tag["number"]
+    return key, qualified
+
+
+def release_key(name, owner):
+    """仅规范完整的数字版本，保留预发布标识及其他后缀。"""
+    return _release_identity(name, owner)[0]
 
 
 VERSION_RELATIONS = {"发布版本", "关联版本"}
@@ -112,23 +132,27 @@ VERSION_OWNERS = """SELECT subject software_id,object version_id,id fact_id
 
 
 def full_version_name(key):
-    return bool(re.search(r"[a-zA-Z\u3400-\u9fff].*?\d+(?:\.\d+)+", key.removeprefix("v")))
+    # 只检查首段数字版本前的软件名，版本后缀中的文字不作为软件名。
+    number = re.search(r"\d+(?:\.\d+)+", key)
+    return bool(number and any(c.isalpha() for c in key[:number.start()].removeprefix("v")))
 
 
-def release_match(tx, key, brand, owner=None):
+def release_match(tx, name, brand, owner=None):
+    from .atlas import brand_conflict
+
+    key = entity_key(name)
     targets = set()
     for row in tx.execute(f"""WITH owners AS ({VERSION_OWNERS})
-            SELECT e.id,e.name,e.brand,s.software_id,o.name owner FROM owners s
+            SELECT e.id,e.name,coalesce(nullif(e.brand,''),o.brand) brand,o.name owner FROM owners s
             JOIN entities e ON e.id=s.version_id JOIN entities o ON o.id=s.software_id
-            WHERE (? IS NULL OR s.software_id=?) AND (?='' OR e.brand='' OR e.brand=?)
+            WHERE (? IS NULL OR s.software_id=?)
             AND e.id NOT IN (SELECT version_id FROM owners GROUP BY version_id
                              HAVING count(DISTINCT software_id)>1)""",
-            (owner, owner, brand, brand)):
-        label = entity_key(row["owner"])
-        if not owner and not (key.startswith(label+" ") or
-                              entity_key(row["name"]) == key and (label in key or full_version_name(key))):
+            (owner, owner)):
+        requested, qualified = _release_identity(name, row["owner"])
+        if not owner and not qualified and not (entity_key(row["name"]) == key and full_version_name(key)):
             continue
-        if release_key(key, label) == release_key(row["name"], label):
+        if requested == release_key(row["name"], row["owner"]) and not brand_conflict(row["brand"], brand, tx):
             targets.add(row["id"])
     if len(targets) > 1:
         raise ValueError("同名版本存在多个档案，请核对所属软件和版本")
@@ -276,7 +300,7 @@ def entity(kind, name, state="active", summary="", *, brand="", variant="", conn
                 if not tx.execute("SELECT 1 FROM entities WHERE id=? AND kind='软件' AND state='active'", (owner,)).fetchone():
                     raise ValueError("所属软件不存在")
                 variant = software_scope(owner)
-            if match := release_match(tx, key, brand, owner):
+            if match := release_match(tx, name, brand, owner):
                 return match
             if not owner and not full_version_name(key):
                 raise ValueError("软件版本需要所属软件或软件全名与完整版本号")
