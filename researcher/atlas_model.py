@@ -1,5 +1,5 @@
 from collections import Counter, defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import re
 
 from fastapi import HTTPException
@@ -59,9 +59,14 @@ STAGE_PRIORITY = tuple(dict.fromkeys(atlas_catalog.STAGES.values()))
 VERIFIED_GRADES = {"人工核对", "客户确认", "合作方确认"}
 GENAI_TASKS = {"语言模型", "多模态推理"}
 PERIPHERAL_DUTY_RE = re.compile(r"(?i)(?:wi-?fi|bluetooth|无线|蓝牙|ethernet|\bphy\b|网卡|无线模块)")
-ISA_X86_RE = re.compile(r"(?i)\b(?:x86(?:_64|-64)?|x64|amd64|ia-?32)\b")
-ISA_ARM_RE = re.compile(r"(?i)\b(?:arm(?:v\d|64)?|aarch64|cortex-[amr]\d+)\b")
-ISA_RISCV_RE = re.compile(r"(?i)\brisc-?v\b")
+HOST_ISA_TERMS = {
+    "x86": r"x86(?:_64|-64)?|x64|amd64|ia-?32",
+    "ARM": r"arm(?:v\d+|64)?|aarch64|cortex-[amr]\d+",
+    "RISC-V": r"risc-?v",
+}
+HOST_SPEC_FIELD = re.compile(
+    r"(?:(?:cpu|processor|主控|(?:主机|中央)?处理器)(?:型号|架构|architecture|model)?|架构|architecture)"
+)
 PART_NUMBER_PATTERN = re.compile(r"^[A-Z]{2,4}\d{3,}[A-Z0-9-]*$")
 
 
@@ -349,24 +354,19 @@ def _spec_summary_pills(spec_rows: list[dict], limit: int = 3) -> list[str]:
     return [buckets[k] for k in ("compute", "power", "memory", "iface") if k in buckets][:limit]
 
 
-def _host_arch_from_specs(host_chip_ids, specs_by_ent, entities) -> str:
-    """Detect standardized ISA (x86 / ARM / RISC-V) strictly from DB specs & entity texts (zero model hardcoding)."""
-    corpus_parts = []
-    for eid in host_chip_ids:
-        for row in specs_by_ent.get(eid, []):
-            corpus_parts.append(f"{row.get('field', '')} {row.get('value', '')}")
-        if eid in entities:
-            corpus_parts.append(entities[eid].get("summary", ""))
-    corpus = " ".join(corpus_parts)
-    if not corpus.strip():
-        return ""
-    if ISA_X86_RE.search(corpus):
-        return "x86"
-    if ISA_ARM_RE.search(corpus):
-        return "ARM"
-    if ISA_RISCV_RE.search(corpus):
-        return "RISC-V"
-    return ""
+def _host_architectures(eid, idx):
+    # 仅使用当前证据范围中的架构关系与处理器规格。显卡或软件要求不能证明主控架构。
+    for text in (
+        " ".join(idx["chip_archs"][eid]),
+        " ".join(
+            r["value"] for r in idx["specs"][eid]
+            if HOST_SPEC_FIELD.fullmatch(atlas.metric_key(r["field"]))
+        ),
+    ):
+        matches = {name for name, pattern in HOST_ISA_TERMS.items() if _hardware_term(text, pattern)}
+        if matches:
+            return matches
+    return set()
 
 
 # ── Core Dataset Loader (100% Dynamic DB Aliases & Original Brand Casing) ────
@@ -685,103 +685,117 @@ def _propagate_software_ecosystems(
 
 @dataclass(frozen=True)
 class _HardwarePath:
-    """路径始终使用证据中的档案编号，只有展示与计数时才映射到家族。"""
-
-    chip_id: int
+    # 末项是可确认的芯片档案，前面保留路径中实际引用的型号与系列。
+    chip_ids: tuple[int, ...]
     module_id: int | None = None
     device_id: int | None = None
-    boards: tuple[int, ...] = ()
+    components: tuple[int, ...] = ()
     compatible: bool = False
 
     @property
-    def components(self):
-        return self.boards if self.module_id is None else (*self.boards, self.module_id)
+    def chip_id(self):
+        return self.chip_ids[-1]
 
     @property
     def products(self):
-        return tuple(i for i in (self.device_id, *self.components, self.chip_id) if i is not None)
+        return tuple(i for i in (self.device_id, *self.components, *self.chip_ids) if i is not None)
 
 
 def _hardware_links(root, by_subject, *, excluded=()):
-    """只沿已安装的主板查找组件。兼容清单只属于声明它的设备。"""
+    """按安装顺序遍历各类组件。兼容关系只属于声明它的设备，不沿该关系继续安装。"""
     pending = deque([(root, (), ())])
     while pending:
-        eid, boards, facts = pending.popleft()
+        eid, via, facts = pending.popleft()
         branches = defaultdict(list)
         for link in by_subject[eid]:
             if link["id"] in excluded:
                 continue
-            if link["predicate"] == "兼容设备" and not boards:
-                yield link, boards, facts
+            if link["predicate"] == "兼容设备" and not via:
+                yield link, via, facts
                 continue
             if link["predicate"] not in atlas_details.COMPONENTS:
                 continue
-            if link["target_kind"] in BOARD_KINDS:
-                board = link["object"]
-                # 多份依据指向同一块板时只展开一次，其他路径仍可独立经过这块板。
-                if board == root or board in boards:
+            if link["target_kind"] in atlas.COMPONENTS:
+                child = link["object"]
+                # 同一分支的重复依据合并，其他分支仍可经过该组件。
+                if child == root or child in via:
                     continue
-                branches[board].append(link["id"])
-            yield link, boards, facts
-        for board, ids in branches.items():
-            pending.append((board, (*boards, board), (*facts, *ids)))
+                branches[child].append(link["id"])
+            yield link, via, facts
+        for child, ids in branches.items():
+            pending.append((child, (*via, child), (*facts, *ids)))
 
 
-def _device_paths(did, idx, module_chips, chip_keys, chip_families):
-    paths = defaultdict(set)
-    for link, boards, facts in _hardware_links(did, idx["by_subj"]):
-        target = link["object"]
-        if target in chip_keys:
-            # 核心板也是模组，它的芯片在访问模组时已有记录。
-            if not boards or boards[-1] not in module_chips:
-                paths[_HardwarePath(target, device_id=did, boards=boards)].update((*facts, link["id"]))
+def _installation_paths(root, by_subject, chip_refs, modules):
+    # 同一物理分支可用芯片、型号或系列表述。只有经证据唯一解析到同一档案才能合并。
+    direct = defaultdict(lambda: defaultdict(set))
+    carried = set()
+    device_id = None if root in modules else root
+    for link, via, facts in _hardware_links(root, by_subject):
+        ref = link["object"]
+        if ref not in chip_refs:
             continue
-        compatible = link["predicate"] == "兼容设备"
-        for chip, chip_facts in module_chips.get(target, {}).items():
-            if compatible and chip_families[chip_keys[chip]]["role_cls"] == "host":
-                continue
-            path = _HardwarePath(chip, target, did, boards, compatible)
-            paths[path].update((*facts, link["id"], *chip_facts))
+        components = (root, *via) if root in modules else via
+        chip = chip_refs[ref][-1]
+        direct[components, chip][ref].update((*facts, link["id"]))
+        if any(i in modules for i in components):
+            carried.update((components[:depth], chip) for depth in range(len(components)))
 
-    # 同一安装分支可能在整机、主板和模组上重复说明芯片。其他分支的同款芯片仍有独立依据。
-    mounted = {p.module_id for p in paths if p.module_id and not p.compatible}
-    carried = {
-        (p.chip_id, p.boards[:depth]) for p in paths if p.module_id and not p.compatible
-        for depth in range(len(p.boards) + 1)
-    }
-    return {
-        p: facts for p, facts in paths.items()
-        if not (p.compatible and p.module_id in mounted)
-        and (p.module_id or (p.chip_id, p.boards) not in carried)
-    }
+    paths = {}
+    for (components, chip), links in direct.items():
+        if (components, chip) in carried:
+            continue
+        # 上级设备对同一芯片的型号说明仍可提供软件依据，不能再计一次直载。
+        for depth in range(len(components)):
+            parent = (components[:depth], chip)
+            if parent in carried:
+                for ref, evidence in direct.get(parent, {}).items():
+                    if ref != chip:
+                        links.setdefault(ref, evidence)
+        refs = (*sorted(links.keys() - {chip}), chip)
+        module = next((i for i in reversed(components) if i in modules), None)
+        path = _HardwarePath(refs, module, device_id, components)
+        paths[path] = set().union(*links.values())
+    return paths
 
 
 def _path_hosts(paths, idx, entities, core):
-    """在主板及其上级查找主控，避免把另一块主板的架构当成本分支的架构。"""
+    """主控按所属组件分别索引。加速芯片只查询同一分支最近的主控。"""
     hosts = defaultdict(set)
     for path in paths:
         key = core["entity_to_chip_fam"][path.chip_id]
         if not path.compatible and core["chip_families"][key]["role_cls"] == "host":
-            # 核心板在自身芯片路径中是模组，在扩展板路径中是上级主板。
-            hosts[path.components].add(path.chip_id)
+            hosts[path.components].add(path.chip_ids)
 
     result = {}
     for path in paths:
-        boards = path.boards
-        parts = path.components
+        options = defaultdict(set)
+        parts = () if path.compatible else path.components
+        nearest_board = ""
+        # 在同一层先查具体主控，再查平台规格。上级设备的主控不能覆盖本层的信息。
         for depth in range(len(parts), -1, -1):
-            host_ids = hosts.get(parts[:depth])
-            if host_ids:
+            product = parts[depth - 1] if depth else path.device_id
+            platform = entities[product]
+            arches = set()
+            if platform["kind"] in BOARD_KINDS | DEVICE_KINDS:
+                arches = _host_architectures(product, idx)
+                if depth and not nearest_board:
+                    nearest_board = platform["name"]
+            refs = hosts.get(parts[:depth], set())
+            if path.chip_ids in refs:
+                refs = {path.chip_ids}
+            for chip_ids in refs:
+                own = set().union(*(_host_architectures(i, idx) for i in chip_ids))
+                for arch in own or arches or {""}:
+                    options[arch].add(entities[chip_ids[-1]]["name"])
+            if not refs:
+                for arch in arches:
+                    options[arch].add(platform["name"] if depth else "")
+            if options:
                 break
-        names = sorted(entities[i]["name"] for i in host_ids or ())
-        label = " / ".join(names) or (entities[boards[-1]]["name"] if boards else "")
-        # 优先使用当前主控的规格，未注明时再向上读取主板和整机的说明。
-        arch = _host_arch_from_specs(host_ids or (), idx["specs"], entities)
-        for product in (*reversed(boards), path.device_id):
-            if arch:
-                break
-            arch = _host_arch_from_specs((product,), idx["specs"], entities)
-        result[path] = arch, label
+        if not options and nearest_board:
+            options[""].add(nearest_board)
+        result[path] = options
     return result
 
 
@@ -827,7 +841,7 @@ def _display_groups(products, idx, links, vendor_of, paths_by_product):
         identity = (vendor, kind, frozenset(idx["model_parents"][eid]), frozenset(idx["series_parent"][eid]))
         paths = paths_by_product.get(eid, {})
         if kind in MODULE_KINDS:
-            chips = frozenset(p.chip_id for p in paths)
+            chips = frozenset(p.chip_id for p in paths if not p.compatible)
             stem = _module_generic_stem(name) if chips else ""
             key = (identity, stem or name, _module_bucket(kind, name), chips)
         else:
@@ -966,11 +980,13 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
 
     # 设备按型号或系列引用芯片时，只接受能唯一确定芯片家族且品牌一致的归属。
     parent_families = defaultdict(set)
+    parent_members = defaultdict(set)
     membership_facts = defaultdict(set)
     for cid, fk in entity_to_chip_fam.items():
         for link in idx["by_subj"][cid]:
             if link["predicate"] in {"属于型号", "属于系列"}:
                 parent_families[link["object"]].add(fk)
+                parent_members[link["object"]].add(cid)
                 membership_facts[link["object"]].add(link["id"])
 
     for eid, e in entities.items():
@@ -1035,19 +1051,32 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
     # 先保留每个原始产品的安装关系，再决定哪些档案共用一张展示卡片。
     mod_entities = {eid: e for eid, e in entities.items() if e["kind"] in MODULE_KINDS}
     dev_entities = {eid: e for eid, e in entities.items() if e["kind"] in DEVICE_KINDS}
-    module_chips = defaultdict(lambda: defaultdict(set))
-    for mid in mod_entities:
-        for f in idx["by_subj"][mid]:
-            if f["predicate"] in atlas_details.COMPONENTS and f["object"] in entity_to_chip_fam:
-                module_chips[mid][f["object"]].add(f["id"])
+    chip_refs = {eid: (eid,) for eid in entity_to_chip_fam}
+    for parent, members in parent_members.items():
+        if parent in chip_refs and len(members) == 1:
+            chip_refs[parent] = (parent, next(iter(members)))
 
+    paths_by_product = {cid: {_HardwarePath(refs): set()} for cid, refs in chip_refs.items()}
+    for root in (*mod_entities, *dev_entities):
+        paths_by_product[root] = _installation_paths(root, idx["by_subj"], chip_refs, mod_entities)
+    for paths in paths_by_product.values():
+        for path, evidence in paths.items():
+            for ref in path.chip_ids:
+                evidence.update(membership_facts.get(ref, ()))
+
+    # 兼容设备可查询模组上的加速芯片，不能据此推断主控、实际采用或下游支持。
     unlinked_devices = []
-    paths_by_product = {cid: {_HardwarePath(cid): set()} for cid in entity_to_chip_fam}
-    for mid, chips in module_chips.items():
-        paths_by_product[mid] = {_HardwarePath(cid, mid): ids for cid, ids in chips.items()}
-    for did, entity in dev_entities.items():
-        paths = _device_paths(did, idx, module_chips, entity_to_chip_fam, chip_families)
-        paths_by_product[did] = paths
+    for did, entity in (dev_entities | mod_entities).items():
+        paths = paths_by_product[did]
+        mounted = {i for path in paths for i in path.components}
+        for link in idx["by_subj"][did]:
+            target = link["object"]
+            if link["predicate"] != "兼容设备" or target in mounted:
+                continue
+            for path, evidence in paths_by_product.get(target, {}).items():
+                if chip_families[entity_to_chip_fam[path.chip_id]]["role_cls"] != "host":
+                    compat = replace(path, module_id=target, device_id=did, compatible=True)
+                    paths.setdefault(compat, set()).update((*evidence, link["id"]))
         if not paths and entity["kind"] in {"整机", "开发套件", "部署方案"} and idx["facts"][did]:
             unlinked_devices.append({
                 "id": did, "name": entity["name"], "kind": entity["kind"], "vendor": _entity_vendor(did)[1],
@@ -1061,7 +1090,7 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
         if not any(idx["facts"][i] for i in members):
             continue
         members.sort(key=lambda i: (
-            i not in module_chips,
+            not paths_by_product[i],
             bool(PART_NUMBER_PATTERN.match(entities[i]["name"])),
             bool(entities[i]["variant"]),
             -len(idx["facts"][i]),
@@ -1185,10 +1214,9 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
         support_chips[product] = defaultdict(set)
         for path, evidence in paths.items():
             key = entity_to_chip_fam[path.chip_id]
-            if path.compatible or (product != path.chip_id and chip_families[key]["role_cls"] == "host"):
+            if path.compatible or (product not in path.chip_ids and chip_families[key]["role_cls"] == "host"):
                 continue
             support_chips[product][key].update(evidence)
-            support_chips[product][key].update(membership_facts.get(path.chip_id, ()))
     sw_ecosystems = _propagate_software_ecosystems(
         entities, idx, vendor_alias_map, vendor_titles, classifications,
         entity_to_chip_fam, chip_families, entity_to_mod_key, _entity_vendor, support_chips,
@@ -1300,13 +1328,13 @@ def build_atlas(
             ck = core["entity_to_chip_fam"][path.chip_id]
             if ck not in selected_chip_keys:
                 continue
-            if path.compatible and scope not in {"all", "compat"}:
+            if path.compatible and (not did or scope not in {"all", "compat"}):
                 continue
             if not path.compatible and scope == "compat":
                 continue
             if not did and not path.module_id and not case_ids and not include_pending:
                 continue
-            host_arch, host_chip = path_hosts[path] if did else ("", "")
+            host_options = path_hosts[path] if did else {}
             products = path.products
             available = set().union(*(idx["software"][i] for i in products))
             abilities = set().union(*(_product_tasks(idx, i, software_id) for i in products))
@@ -1316,16 +1344,17 @@ def build_atlas(
                 tasks.update(cases_out[cid]["tasks"])
                 stages.add(cases_out[cid]["stage"])
             for sw in available:
-                if sw in idx["software"][path.chip_id] or (path.module_id and sw in idx["software"][path.module_id]):
+                if any(sw in idx["software"][i] for i in products if (
+                    i in core["entity_to_chip_fam"] or i in core["entity_to_mod_key"]
+                )):
                     sw_chip_map[sw].add(ck)
                 if did:
                     sw_dev_map[sw].add(dk)
             if did:
                 stages.add(own_stage)
-                if host_arch:
-                    hosts.add(host_arch)
+                hosts.update(arch for arch in host_options if arch)
 
-            if (software_id is not None and software_id not in available) or (host and host_arch != host):
+            if (software_id is not None and software_id not in available) or (host and host not in host_options):
                 continue
             task_match = not task or task in abilities
             product_match = not q_norm or any(
@@ -1341,7 +1370,7 @@ def build_atlas(
             if not matches and not (task_match and product_match and (not stage or did and own_stage == stage)):
                 continue
 
-            matched_chips[ck].add(path.chip_id)
+            matched_chips[ck].update(path.chip_ids)
             mk = core["entity_to_mod_key"].get(path.module_id)
             for cid in matches:
                 links = case_links[cid]
@@ -1361,8 +1390,11 @@ def build_atlas(
             module_link["cases"].update(matches)
             if did:
                 module_link["devices"].add(did)
+                host_arch = host or " / ".join(sorted(a for a in host_options if a))
+                names = host_options[host] if host else set().union(*host_options.values())
+                host_chip = " / ".join(sorted(n for n in names if n))
                 device_paths[dk].append({
-                    "device_id": did, "board_ids": list(path.boards), "module_id": path.module_id,
+                    "device_id": did, "component_ids": list(path.components), "module_id": path.module_id,
                     "chip_id": path.chip_id, "module_key": mk, "chip_key": ck, "compatible": path.compatible,
                     "facts": sorted(paths[path]),
                     "case_ids": sorted(matches), "host_arch": host_arch, "host_chip": host_chip,
@@ -1392,9 +1424,6 @@ def build_atlas(
     family_overview = scope == "all" and not (q_norm or software_id or host or stage or task)
     for ck, ids in matched_chips.items():
         family = chip_families[ck]
-        # 产品型号或系列只对应一款芯片时可显示这款芯片，不能在多个等级中任取其一。
-        if len(family["member_ids"]) == 1:
-            ids.update(family["member_ids"])
         chip_cards[ck] = {
             **selected_group(family, ids),
             "software": set().union(*(idx["software"][i] for i in ids)),
@@ -1829,10 +1858,8 @@ def build_topology(identifier: int) -> dict:
 
     peer_ids = {cid}
     folded_variants = []
-    direct_chips = None
     if cid in core["entity_to_dev_key"]:
         dev_fam = core["devices_by_key"][core["entity_to_dev_key"][cid]]
-        direct_chips = {(p.boards, p.chip_id) for p in core["paths_by_product"][cid] if p.module_id is None}
         peer_ids.update(dev_fam["member_ids"])
         folded_variants.extend(v for v in dev_fam["variants"] if v["id"] != cid)
     elif cid in core["entity_to_mod_key"]:
@@ -1866,62 +1893,56 @@ def build_topology(identifier: int) -> dict:
     # 同系档案参与变体导航与总数统计，具体配置、案例和适配关系只取当前档案。
     all_scope_ids = {cid}
 
-    def _record_chip(fact: dict, *, compat=False):
-        eid = fact["object"]
-        host = chip_roles[eid] == "host"
-        if host and compat:
-            return
-        nodes = host_nodes if host else npu_chips
-        node = nodes.setdefault(eid, {"id": eid, "name": entities[eid]["name"], "kind": entities[eid]["kind"],
-                                      "facts": [], "docs": set()})
-        node["facts"].append(fact["id"])
-        node["docs"].update(fact["documents"])
-        (track_a_facts if host else track_b_facts).append(fact["id"])
-        if not compat:
-            all_scope_ids.add(eid)
+    def record_hardware(nodes, eid, evidence, *, compatible=False):
+        item = entities[eid]
+        node = nodes.setdefault(eid, {
+            "id": eid, "name": item["name"], "kind": item["kind"], "compat": compatible,
+            "facts": [], "docs": set(),
+        })
+        node["facts"].extend(sorted(set(evidence).difference(node["facts"])))
+        node["docs"].update(doc for fid in evidence for doc in facts_by_id[fid]["documents"])
 
-    def _trace_module_to_chip(mid: int, *, compat=False):
-        for mf in idx["by_subj"][mid]:
-            if mf["predicate"] in atlas_details.COMPONENTS and mf["object"] in chip_roles:
-                _record_chip(mf, compat=compat)
+    def record_chip(path, evidence):
+        host = chip_roles[path.chip_id] == "host"
+        record_hardware(host_nodes if host else npu_chips, path.chip_id, evidence, compatible=path.compatible)
+        (track_a_facts if host else track_b_facts).extend(sorted(evidence))
 
+    # 与地图使用同一条安装路径。中间组件可以提供软件支持，不能替代直接承载芯片的板卡。
     hidden = {fid for fid, record in records.items() if record.get("shown_with")}
+    module_chips = defaultdict(list)
     for path, evidence in core["paths_by_product"].get(cid, {}).items():
-        if not path.compatible and not hidden.intersection(evidence):
+        if hidden.intersection(evidence):
+            continue
+        if not path.compatible:
             all_scope_ids.update(path.products)
+        if cid in path.chip_ids:
+            continue
+        carrier = path.module_id
+        if not carrier and path.components and entities[path.components[-1]]["kind"] in BOARD_KINDS:
+            carrier = path.components[-1]
+        if not carrier or carrier == cid or chip_roles[path.chip_id] == "host":
+            record_chip(path, evidence)
+        else:
+            module_chips[carrier].append((path, evidence))
+
     for f, via, via_facts in _hardware_links(cid, idx["by_subj"], excluded=hidden):
         o = f["object"]
         oe = entities[o]
-        if o in chip_roles:
-            # 板载芯片由所属主板追踪，避免将其再次归给整机。
-            if not via:
-                _record_chip(f)
-            continue
-        if oe["kind"] not in BOARD_KINDS and oe["kind"] not in {"加速模组", "加速卡", "扩展板"}:
+        if oe["kind"] not in atlas.COMPONENTS:
             continue
         compat = f["predicate"] == "兼容设备"
         if not compat:
             all_scope_ids.add(o)
+        if oe["kind"] not in BOARD_KINDS | MODULE_KINDS:
+            continue
         evidence = [*via_facts, f["id"]]
         if related := records.get(f["id"], {}).get("related_fact"):
             evidence.append(related)
         docs = {doc for fid in evidence for doc in facts_by_id[fid]["documents"]}
-        if oe["kind"] in BOARD_KINDS:
-            # 已由加速卡承载的芯片不能再把主板认作加速模组。核心板本身也可能是模组。
-            if o in core["entity_to_mod_key"]:
-                has_accel = bool(core["support_chips"].get(o))
-            else:
-                has_accel = any(
-                    mf["predicate"] in atlas_details.COMPONENTS
-                    and chip_roles.get(mf["object"]) in {"discrete", "edge_soc"}
-                    and (direct_chips is None or ((*via, o), mf["object"]) in direct_chips)
-                    for mf in idx["by_subj"][o]
-                )
-            if not has_accel:
-                _trace_module_to_chip(o)
-                host_nodes[o] = {"id": o, "name": oe["name"], "kind": oe["kind"], "facts": evidence, "docs": docs}
-                track_a_facts.extend(evidence)
-                continue
+        if oe["kind"] in BOARD_KINDS and o not in module_chips:
+            record_hardware(host_nodes, o, evidence)
+            track_a_facts.extend(evidence)
+            continue
 
         # 同款板卡既有安装依据又列于兼容清单时，只展示安装路径。
         mod = npu_modules.get(o)
@@ -1945,6 +1966,30 @@ def build_topology(identifier: int) -> dict:
             downstream_industries[o]["facts"].append(f["id"])
             downstream_industries[o]["docs"].update(f["documents"])
 
+    def record_carrier(eid, evidence):
+        kind = entities[eid]["kind"]
+        if kind in MODULE_KINDS:
+            record_hardware(downstream_modules, eid, evidence)
+        if kind in DEVICE_KINDS or kind == "核心板":
+            record_hardware(downstream_devices, eid, evidence)
+
+    # 反向查询也只经唯一归属的型号或系列寻找直接引用它的产品。
+    platform_links = {}
+    for link in idx["by_subj"][cid]:
+        if link["predicate"] not in {"属于型号", "属于系列"}:
+            continue
+        ref = link["object"]
+        for path, membership in core["paths_by_product"].get(ref, {}).items():
+            if path.chip_id != cid:
+                continue
+            for f in idx["by_obj"][ref]:
+                if f["predicate"] not in atlas_details.COMPONENTS or f["subject"] in peer_ids:
+                    continue
+                proof = membership | {f["id"]}
+                record_carrier(f["subject"], proof)
+                platform_links[f["id"]] = proof
+
+    installed_by = {f["subject"] for f in idx["by_obj"][cid] if f["predicate"] in atlas_details.COMPONENTS}
     for f in idx["by_obj"][cid]:
         p, s = f["predicate"], f["subject"]
         se = entities[s]
@@ -1961,35 +2006,22 @@ def build_topology(identifier: int) -> dict:
                     downstream_industries[ind_e["id"]]["facts"].append(cf["id"])
                     downstream_industries[ind_e["id"]]["docs"].update(cf["documents"])
         elif p in atlas_details.COMPONENTS and s not in peer_ids:
-            if se["kind"] in {"加速模组", "加速卡", "扩展板", "核心板"} and subject_role == "chip":
-                downstream_modules.setdefault(s, {"id": s, "name": se["name"], "kind": se["kind"], "facts": [], "docs": set()})
-                downstream_modules[s]["facts"].append(f["id"])
-                downstream_modules[s]["docs"].update(f["documents"])
-                if se["kind"] == "核心板":
-                    downstream_devices.setdefault(s, {"id": s, "name": se["name"], "kind": se["kind"], "facts": [], "docs": set()})
-                    downstream_devices[s]["compat"] = False
-                    downstream_devices[s]["facts"].append(f["id"])
-                    downstream_devices[s]["docs"].update(f["documents"])
-            elif se["kind"] in {"整机", "开发套件", "部署方案", "单板计算机", "核心板", "主板", "载板"}:
-                downstream_devices.setdefault(s, {"id": s, "name": se["name"], "kind": se["kind"], "facts": [], "docs": set()})
-                downstream_devices[s]["compat"] = False
-                downstream_devices[s]["facts"].append(f["id"])
-                downstream_devices[s]["docs"].update(f["documents"])
+            record_carrier(s, {f["id"]})
         elif p == "兼容设备" and subject_role == "module" and s not in peer_ids:
+            if s in installed_by or any(
+                not path.compatible and cid in path.components for path in core["paths_by_product"].get(s, ())
+            ):
+                continue
             if se["kind"] in BOARD_KINDS:
-                host_nodes.setdefault(s, {"id": s, "name": se["name"], "kind": se["kind"], "facts": [], "docs": set(), "compat": True})
-                host_nodes[s]["facts"].append(f["id"])
-                host_nodes[s]["docs"].update(f["documents"])
+                record_hardware(host_nodes, s, {f["id"]}, compatible=True)
                 track_a_facts.append(f["id"])
             elif se["kind"] in {"整机", "开发套件"}:
-                downstream_devices.setdefault(s, {"id": s, "name": se["name"], "kind": se["kind"], "facts": [], "docs": set(), "compat": True})
-                downstream_devices[s]["facts"].append(f["id"])
-                downstream_devices[s]["docs"].update(f["documents"])
+                record_hardware(downstream_devices, s, {f["id"]}, compatible=True)
     # 先选有安装依据和芯片关系的路径，避免未知板卡遮盖已知芯片。
     primary_npu_mod = min(npu_modules.values(), default=None, key=lambda m: (
-        m["compat"], not core["support_chips"].get(m["id"]), bool(m["via"]), -len(m["facts"]), m["name"], m["id"]))
+        m["compat"], m["id"] not in module_chips, bool(m["via"]), -len(m["facts"]), m["name"], m["id"]))
     if primary_npu_mod and npu_chips and (
-        primary_npu_mod["compat"] or not core["support_chips"].get(primary_npu_mod["id"])
+        primary_npu_mod["compat"] or primary_npu_mod["id"] not in module_chips
     ):
         primary_npu_mod = None
     module_edge = "芯片直载"
@@ -1997,19 +2029,17 @@ def build_topology(identifier: int) -> dict:
         if primary_npu_mod["compat"]:
             module_edge, module_role = "兼容扩展", "兼容加速模组"
         elif primary_npu_mod["via"]:
-            module_edge, module_role = "经主板装入", "中游加速模组（经主板装入）"
+            module_edge = "经主板装入" if any(entities[i]["kind"] in BOARD_KINDS for i in primary_npu_mod["via"]) else "经组件装入"
+            module_role = f"中游加速模组（{module_edge}）"
         else:
             module_edge, module_role = "模组装入", "中游加速模组（直接装入）"
         npu_chips.clear()
         track_b_facts = list(primary_npu_mod["facts"])
-        _trace_module_to_chip(primary_npu_mod["id"], compat=primary_npu_mod["compat"])
+        for path, evidence in module_chips[primary_npu_mod["id"]]:
+            record_chip(path, evidence)
 
-    dedup_hosts = {}
-    for h in sorted(host_nodes.values(), key=lambda x: (x["kind"] != "芯片", -len(x["facts"]), x["name"])):
-        k = (h["kind"], h["name"].strip().lower())
-        if k not in dedup_hosts:
-            dedup_hosts[k] = h
-    host_list = list(dedup_hosts.values())
+    host_list = sorted(host_nodes.values(), key=lambda h: (
+        h.get("compat", False), h["kind"] != "芯片", -len(h["facts"]), h["name"], h["id"]))
     primary_host = host_list[0] if host_list else None
     host_vendor = None
     if primary_host:
@@ -2277,6 +2307,17 @@ def build_topology(identifier: int) -> dict:
             upstream_rels.append(item)
         else:
             downstream_rels.append(item)
+
+    for fid, proof in platform_links.items():
+        link = facts_by_id[fid]
+        source = entities[link["subject"]]
+        downstream_rels.append({
+            "peer_id": source["id"], "peer_name": source["name"], "peer_kind": source["kind"],
+            "peer_brand": source["brand"], "predicate": link["predicate"], "label": f"经{link['target_kind']}引用",
+            "facts": sorted(proof), "sources": len({d for i in proof for d in facts_by_id[i]["documents"]}),
+            "conflict": any(facts_by_id[i]["conflict"] for i in proof),
+            "details": link["details"], "review": "",
+        })
 
     def _clean_node(node: dict | None):
         if not node:

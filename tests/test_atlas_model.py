@@ -819,6 +819,191 @@ def test_core_board_provides_the_host_for_an_attached_accelerator(client, record
     assert topology["track_b"]["module"]["name"] == card.name
 
 
+def test_board_architecture_precedes_a_different_cpu_in_the_parent(client, record):
+    box = atlas.Node(kind="整机", name="Box")
+    board = atlas.Node(kind="主板", name="Board")
+    cpu = atlas.Node(kind="芯片", name="System processor", category="主控处理器")
+    record(box, "包含组件", board)
+    record(box, "搭载芯片", cpu)
+    record(cpu, "规格", cpu, field="架构", value="x86")
+    record(board, "规格", board, field="CPU", value="ARM")
+    record(board, "搭载芯片", atlas.Node(kind="芯片", name="Unit", category="独立 AI 加速器"))
+    url = "/api/industry/atlas"
+    data = client.get(url, params={"host": "ARM"}).json()
+    assert {d["name"] for d in data["devices"]} == {box.name, board.name}
+    assert next(d for d in data["devices"] if d["name"] == box.name)["host_chip"] == board.name
+    assert not client.get(url, params={"host": "x86"}).json()["devices"]
+
+
+def test_topology_keeps_the_same_board_evidence_in_both_directions(client, record):
+    box = atlas.Node(kind="整机", name="Box")
+    board = atlas.Node(kind="主板", name="Board")
+    card = atlas.Node(kind="加速卡", name="Card")
+    inner = atlas.Node(kind="扩展板", name="Expansion")
+    links = {record(box, predicate, board) for predicate in ("包含组件", "基于平台")}
+    record(board, "兼容设备", card, level="厂商验证")
+    installed = record(board, "包含组件", card)
+    attached = record(card, "包含组件", inner)
+    record(inner, "搭载芯片", atlas.Node(kind="芯片", name="Unit", category="独立 AI 加速器"))
+
+    def topology(node):
+        return client.get(f"/api/industry/topology/{station.entity(node.kind, node.name)}").json()
+
+    system = topology(box)
+    host = system["track_a"]["host"]
+    assert set(host["facts"]) == set(system["track_a"]["facts"]) == links
+    assert host["sources"] == 2
+    assert set(system["inspector"]["kpi_cards"][1]["facts"]) == links
+    outer = topology(card)
+    assert not outer["track_a"]["host"]
+    mounted, = outer["downstream"]["devices"]
+    assert not mounted["compat"] and mounted["facts"] == [installed]
+    parent, = topology(inner)["downstream"]["modules"]
+    assert parent["name"] == card.name and parent["facts"] == [attached]
+
+
+def test_model_derived_chip_links_are_reversible_only_with_unique_membership(client, record):
+    chip = atlas.Node(kind="芯片", name="Unit", category="独立 AI 加速器")
+    model = atlas.Node(kind="产品型号", name="Platform")
+    membership = record(chip, "属于型号", model)
+    device = atlas.Node(kind="整机", name="Box")
+    base = record(device, "基于平台", model)
+    url = f"/api/industry/topology/{station.entity(chip.kind, chip.name)}"
+    result = client.get(url).json()
+    box, = result["downstream"]["devices"]
+    assert box["name"] == device.name and set(box["facts"]) == {base, membership}
+    link, = result["inspector"]["relations"]["downstream"]
+    assert link["peer_id"] == box["id"] and set(link["facts"]) == {base, membership}
+    record(atlas.Node(kind="芯片", name="Unit 2", category="独立 AI 加速器"), "属于型号", model)
+    result = client.get(url).json()
+    assert not result["downstream"]["devices"] and not result["inspector"]["relations"]["downstream"]
+
+
+def test_core_board_specs_cover_direct_and_attached_chips(client, record):
+    box = atlas.Node(kind="整机", name="Box")
+    core = atlas.Node(kind="核心板", name="Core")
+    expansion = atlas.Node(kind="扩展板", name="Expansion")
+    record(box, "包含组件", core)
+    record(core, "规格", core, field="CPU", value="ARM")
+    record(core, "包含组件", expansion)
+    for source, name in ((core, "On board"), (expansion, "Separate")):
+        record(source, "搭载芯片", atlas.Node(kind="芯片", name=name, category="独立 AI 加速器"))
+    data = client.get("/api/industry/atlas", params={"host": "ARM"}).json()
+    assert {c["name"] for c in data["chips"]} == {"On board", "Separate"}
+    device, = data["devices"]
+    assert {p["host_chip"] for p in device["paths"]} == {core.name}
+
+
+@pytest.mark.parametrize("kind", ["核心板", "加速模组", "加速卡", "开发套件"])
+def test_component_chains_support_cases_and_models_from_each_root(client, record, kind):
+    core = atlas.Node(kind=kind, name="Core")
+    card = atlas.Node(kind="扩展板", name="Expansion")
+    chip = atlas.Node(kind="芯片", name="Processor", category="独立 AI 加速器")
+    runtime = atlas.Node(kind="软件", name="Suite")
+    record(atlas.Node(kind="整机", name="Box"), "包含组件", core)
+    attach = record(core, "包含组件", card)
+    mount = record(card, "搭载芯片", chip)
+    adaptation = record(runtime, "支持设备", core)
+    direct = record(core, "支持模型", atlas.Node(kind="模型", name="Direct"))
+    via = record(runtime, "支持模型", atlas.Node(kind="模型", name="Reader", category="识别"))
+    record(atlas.Node(kind="采用案例", name="Project"), "采用产品", core)
+    for params in ({}, {"software_id": _software_id(runtime.name), "task": "识别"}):
+        data = client.get("/api/industry/atlas", params=params).json()
+        assert not data["gaps"]["unlinked_cases"]
+        assert data["cases"][0]["chip_keys"] == [data["chips"][0]["key"]]
+        assert [m["name"] for m in data["modules"]] == [card.name]
+    models = client.get("/api/industry/ecosystem").json()["models"]["rows"]
+    assert {m["name"]: set(m["support"]["processor"]["facts"]) for m in models} == {
+        "Direct": {attach, mount, direct}, "Reader": {attach, mount, via, adaptation},
+    }
+    system = client.get(f"/api/industry/topology/{station.entity('整机', 'Box')}").json()
+    assert system["track_b"]["module"]["name"] == card.name
+    assert system["track_b"]["chip"]["name"] == chip.name
+    box = next(d for d in data["devices"] if d["name"] == "Box")
+    path, = box["paths"]
+    assert path["component_ids"] == [station.entity(kind, core.name), station.entity(card.kind, card.name)]
+    assert set(path["facts"]) == set(system["track_b"]["facts"])
+
+
+def test_standalone_module_chain_keeps_its_filter_options(client, record):
+    module = atlas.Node(kind="加速模组", name="Outer")
+    child = atlas.Node(kind="扩展板", name="Inner")
+    runtime = atlas.Node(kind="软件", name="Driver")
+    record(module, "包含组件", child)
+    record(child, "搭载芯片", atlas.Node(kind="芯片", name="Unit", category="独立 AI 加速器"))
+    record(runtime, "支持设备", module)
+    record(atlas.Node(kind="采用案例", name="Project"), "采用产品", module)
+    url = "/api/industry/atlas"
+    for params in ({}, {"software_id": _software_id(runtime.name)}):
+        data = client.get(url, params=params).json()
+        assert not data["devices"] and [c["name"] for c in data["cases"]] == ["Project"]
+        driver, = data["filter_options"]["software_groups"][0]["items"]
+        assert driver["name"] == runtime.name and driver["chip_count"] == 1
+        assert driver["direct_device_count"] == 0
+
+
+def test_core_module_compatibility_stays_on_its_own_topology(client, record):
+    core = atlas.Node(kind="核心板", name="Core")
+    card = atlas.Node(kind="加速卡", name="Optional")
+    chip = atlas.Node(kind="芯片", name="Unit", category="独立 AI 加速器")
+    record(atlas.Node(kind="整机", name="Box"), "包含组件", core)
+    compatibility = record(core, "兼容设备", card, level="厂商验证")
+    installed = record(card, "搭载芯片", chip)
+    record(atlas.Node(kind="软件", name="Optional driver"), "支持设备", chip)
+    topology = client.get(f"/api/industry/topology/{station.entity(core.kind, core.name)}").json()
+    assert topology["track_b"]["module"]["compat"]
+    assert topology["track_b"]["chip"]["name"] == chip.name
+    assert set(topology["track_b"]["facts"]) == {compatibility, installed}
+    assert not topology["dock"]["software"]
+    assert not client.get("/api/industry/atlas").json()["devices"]
+
+
+def test_host_uses_architecture_evidence_and_excludes_software_requirements(client, record):
+    box = atlas.Node(kind="整机", name="System")
+    cpu = atlas.Node(kind="芯片", name="Processor", category="主控处理器")
+    record(box, "包含组件", cpu)
+    record(cpu, "采用架构", atlas.Node(kind="计算架构", name="RISC-V"), grade="厂商宣称")
+    record(box, "规格", box, field="支持软件", value="x86 build tools")
+    record(box, "规格", box, field="GPU", value="ARM graphics processor")
+    record(box, "规格", box, field="图形处理器", value="ARM")
+    params = {"chip_role": "host"}
+    url = "/api/industry/atlas"
+    assert client.get(url, params=params).json()["filter_options"]["hosts"] == ["RISC-V"]
+    verified = client.get(url, params={**params, "evidence": "verified"}).json()
+    assert verified["devices"] and not verified["filter_options"]["hosts"]
+
+
+@pytest.mark.parametrize("field,value,expected", [
+    ("CPU架构", "采用ARM架构", "ARM"),
+    ("处理器", "四核Cortex-A76", "ARM"),
+    ("架构", "64位RISC-V处理器", "RISC-V"),
+    ("CPU", "x86_64架构", "x86"),
+])
+def test_host_architecture_can_border_non_latin_text(client, record, field, value, expected):
+    device = atlas.Node(kind="整机", name="System")
+    record(device, "搭载芯片", atlas.Node(kind="芯片", name="Unit", category="独立 AI 加速器"))
+    record(device, "规格", device, field=field, value=value)
+    data = client.get("/api/industry/atlas").json()
+    assert data["filter_options"]["hosts"] == [expected]
+
+
+def test_each_host_path_uses_its_own_architecture(client, record):
+    device = atlas.Node(kind="整机", name="System")
+    record(device, "搭载芯片", atlas.Node(kind="芯片", name="Accelerator", category="独立 AI 加速器"))
+    for arch in ("ARM", "x86"):
+        cpu = atlas.Node(kind="芯片", name=f"CPU {arch}", category="主控处理器")
+        record(device, "包含组件", cpu)
+        record(cpu, "规格", cpu, field="CPU", value=arch)
+    for arch in ("ARM", "x86"):
+        data = client.get("/api/industry/atlas", params={"chip_role": "host", "host": arch}).json()
+        assert set(data["filter_options"]["hosts"]) == {"ARM", "x86"}
+        assert [c["name"] for c in data["chips"]] == [f"CPU {arch}"]
+        assert data["devices"][0]["host_chip"] == f"CPU {arch}"
+        selected = client.get("/api/industry/atlas", params={"host": arch}).json()
+        assert [c["name"] for c in selected["chips"]] == ["Accelerator"]
+        assert selected["devices"][0]["host_chip"] == f"CPU {arch}"
+
+
 def test_related_modules_keep_distinct_physical_forms_in_flows(client, record):
     chip = atlas.Node(kind="芯片", name="Accelerator", category="独立 AI 加速器")
     cards = [atlas.Node(kind="加速模组", name=f"Module {key}") for key in ("M.2", "PCIe")]
@@ -1611,6 +1796,54 @@ def test_unambiguous_model_aliases_keep_their_hardware_links(client, record):
         data = client.get("/api/industry/atlas", params={"software_id": _software_id(f"Driver {suffix}")}).json()
         assert [c["name"] for c in data["chips"]] == [chip.name]
         assert [d["name"] for d in data["devices"]] == [f"Box {suffix}"]
+
+
+@pytest.mark.parametrize("model_on_device", [False, True])
+def test_matching_chip_and_model_references_keep_one_physical_path(client, record, model_on_device):
+    device = atlas.Node(kind="整机", name="System")
+    card = atlas.Node(kind="加速卡", name="Card")
+    chip = atlas.Node(kind="芯片", name="Unit", category="独立 AI 加速器")
+    model = atlas.Node(kind="产品型号", name="Platform")
+    runtime = atlas.Node(kind="软件", name="Suite")
+    membership = record(chip, "属于型号", model)
+    install = record(device, "包含组件", card)
+    platform = record(device if model_on_device else card, "基于平台", model)
+    mount = record(card if model_on_device else device, "搭载芯片", chip)
+    record(runtime, "支持设备", model)
+    for params in ({}, {"software_id": _software_id(runtime.name)}):
+        data = client.get("/api/industry/atlas", params=params).json()
+        box, = data["devices"]
+        assert [m["name"] for m in data["modules"]] == [card.name]
+        path, = box["paths"]
+        assert path["module_id"] == station.entity(card.kind, card.name)
+        assert path["chip_id"] == station.entity(chip.kind, chip.name)
+        assert {membership, install, platform} <= set(path["facts"])
+        if model_on_device:
+            assert mount in path["facts"]
+    topology = client.get(f"/api/industry/topology/{box['id']}").json()
+    assert topology["track_b"]["chip"]["name"] == chip.name
+    assert [s["name"] for s in topology["dock"]["software"]] == [runtime.name]
+
+
+def test_one_model_resolves_its_chip_with_membership_evidence(client, record):
+    chip = atlas.Node(kind="芯片", name="Unit", category="独立 AI 加速器")
+    model = atlas.Node(kind="产品型号", name="Platform")
+    device = atlas.Node(kind="整机", name="Box")
+    runtime = atlas.Node(kind="软件", name="Suite")
+    membership = record(chip, "属于型号", model, grade="厂商宣称")
+    installed = record(device, "基于平台", model)
+    record(runtime, "支持设备", chip)
+    record(runtime, "支持模型", atlas.Node(kind="模型", name="Reader", category="识别"))
+    params = {"software_id": _software_id(runtime.name), "task": "识别"}
+    data = client.get("/api/industry/atlas", params=params).json()
+    assert [c["name"] for c in data["chips"]] == [chip.name]
+    path, = data["devices"][0]["paths"]
+    assert set(path["facts"]) == {membership, installed}
+    assert not client.get("/api/industry/atlas", params={**params, "evidence": "verified"}).json()["devices"]
+    topology = client.get(f"/api/industry/topology/{station.entity(device.kind, device.name)}").json()
+    assert [s["name"] for s in topology["dock"]["software"]] == [runtime.name]
+    record(atlas.Node(kind="芯片", name="Other", category="独立 AI 加速器"), "属于型号", model)
+    assert not client.get("/api/industry/atlas", params=params).json()["devices"]
 
 
 def test_grade_names_do_not_override_explicit_product_models(client, record):

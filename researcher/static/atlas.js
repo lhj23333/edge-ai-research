@@ -1920,7 +1920,7 @@
       $("#topo-mode-desc").textContent = "原厂芯片本体 → 直接承载模组与板卡 → 代表性下游设备与案例";
     } else if (role === "module") {
       $("#topo-mode-badge").textContent = "模组 / 板卡架构视图";
-      $("#topo-mode-desc").textContent = "上游独立芯片 → 模组本体（区分模组厂与芯片原厂）→ 下游搭载与兼容设备";
+      $("#topo-mode-desc").textContent = "上游芯片与主控平台 → 模组本体 → 下游板卡与设备";
     } else if (role === "device") {
       $("#topo-mode-badge").textContent = "设备组件";
       $("#topo-mode-desc").textContent = "分别查看主控平台、加速组件及其关联依据";
@@ -2069,8 +2069,8 @@
     const tb = data.track_b;
     const ta = data.track_a;
     const ds = data.downstream;
-
-    // Left: Upstream Chip + Compatible Host Platforms
+    // 核心板既可承载模组，也可作为主机平台，在同一列只展示一次。
+    const downstream = [...new Map([...ds.modules, ...ds.devices].map(d => [d.id, d])).values()];
     svg.append(
       svgEl("rect", { x: 18, y: 24, width: 326, height: 190, rx: 14, fill: "rgba(19,25,50,0.58)", stroke: "#324170", "stroke-dasharray": "6 4" }),
       svgEl("text", { x: 32, y: 46, fill: "#a5b4fc", "font-size": 12, "font-weight": 700 }, "上游芯片原厂与核心芯片")
@@ -2087,17 +2087,17 @@
       drawTopoCard(svg, {
         x: tb.vendor ? 178 : 42, y: 66, w: tb.vendor ? 152 : 276, h: 86, accent: "#818cf8", fill: "#161d3a", stroke: "#818cf8",
         eyebrow: `芯片 · #${tb.chip.id}`,
-        title: tb.chip.name, sub: tb.chip.specs.join(" · ") || "待补充芯片规格",
+        title: tb.chip.name, sub: tb.module?.name || tb.chip.specs.join(" · ") || "待补充芯片规格",
         onClick: () => loadTopology(tb.chip.id),
       });
-      drawTopoCurve(svg, 330, 109, 392, 198, "#818cf8", "url(#arr-in)", "搭载芯片", tb.facts);
+      drawTopoCurve(svg, 330, 109, 392, 198, "#818cf8", "url(#arr-in)", tb.module ? tb.edge_label : "搭载芯片", tb.facts);
     } else {
       svg.append(svgEl("text", { x: 181, y: 120, fill: "#64748b", "font-size": 11.5, "text-anchor": "middle" }, "暂缺显式上游芯片关联边"));
     }
 
     svg.append(
       svgEl("rect", { x: 18, y: 232, width: 326, height: 184, rx: 14, fill: "rgba(13,22,38,0.58)", stroke: "#223654", "stroke-dasharray": "6 4" }),
-      svgEl("text", { x: 32, y: 254, fill: "#38bdf8", "font-size": 12, "font-weight": 700 }, "兼容验证主机平台（SBC / 主板）")
+      svgEl("text", { x: 32, y: 254, fill: "#38bdf8", "font-size": 12, "font-weight": 700 }, "主控与兼容平台")
     );
     const allHosts = [ta.host, ...(ta.others || [])].filter(Boolean);
     if (allHosts.length) {
@@ -2108,10 +2108,10 @@
           eyebrow: h.compat ? "兼容验证主板" : h.kind, title: h.name, sub: h.specs.join(" · ") || "支持扩展接入",
           onClick: () => loadTopology(h.id),
         });
-        drawTopoCurve(svg, 330, y + 29, 392, 250, "#38bdf8", "url(#arr-cyan)", i === 0 ? "兼容接入" : "", h.facts);
+        drawTopoCurve(svg, 330, y + 29, 392, 250, "#38bdf8", "url(#arr-cyan)", h.compat ? "兼容接入" : "主控搭载", h.facts);
       });
     } else {
-      svg.append(svgEl("text", { x: 181, y: 324, fill: "#64748b", "font-size": 11.5, "text-anchor": "middle" }, "暂无单独登记的兼容主机主板"));
+      svg.append(svgEl("text", { x: 181, y: 324, fill: "#64748b", "font-size": 11.5, "text-anchor": "middle" }, "暂未收录主控与兼容平台"));
     }
 
     // Center: Focus Module Card (with actual module maker inside!)
@@ -2134,14 +2134,13 @@
     );
     svg.append(centerG);
 
-    // Right: Downstream Devices
     const rx = 660, rw = 242;
     svg.append(
       svgEl("rect", { x: rx - 10, y: 52, width: rw + 20, height: 336, rx: 14, fill: "rgba(28,22,16,0.52)", stroke: "#5c4724", "stroke-dasharray": "5 4" }),
-      svgEl("text", { x: rx + rw / 2, y: 74, fill: "#fcd34d", "font-size": 11.5, "font-weight": 700, "text-anchor": "middle" }, `下游搭载与兼容设备（${ds.devices.length}）`)
+      svgEl("text", { x: rx + rw / 2, y: 74, fill: "#fcd34d", "font-size": 11.5, "font-weight": 700, "text-anchor": "middle" }, `下游板卡与设备（${downstream.length}）`)
     );
-    if (ds.devices.length) {
-      ds.devices.slice(0, 5).forEach((dv, i) => {
+    if (downstream.length) {
+      downstream.slice(0, 5).forEach((dv, i) => {
         const y = 88 + i * 58;
         drawTopoCard(svg, {
           x: rx, y, w: rw, h: 50,
@@ -2155,7 +2154,7 @@
         drawTopoCurve(svg, cx + cw, cy + 80, rx, y + 25, dv.compat ? "#64748b" : "#fbbf24", "url(#arr-am)", "", dv.facts);
       });
     } else {
-      svg.append(svgEl("text", { x: rx + rw / 2, y: 224, fill: "#64748b", "font-size": 11.5, "text-anchor": "middle" }, "暂未收录下游搭载整机"));
+      svg.append(svgEl("text", { x: rx + rw / 2, y: 224, fill: "#64748b", "font-size": 11.5, "text-anchor": "middle" }, "暂未收录下游板卡与设备"));
     }
   }
 
