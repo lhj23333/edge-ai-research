@@ -14,6 +14,15 @@
   const initialId = Number(app.dataset.entity) || null;
   const topologyKinds = new Set(JSON.parse(app.dataset.topologyKinds));
   const ecosystemTabs = JSON.parse(app.dataset.ecosystemTabs);
+  const defaultFilters = {
+    chip_role: "discrete", scope: "all", evidence: "published", include_pending: false,
+    task: "", software_id: "", stage: "", host: "",
+  };
+  const filterControls = [
+    ["#f-chip-role", "chip_role"], ["#f-scope", "scope"], ["#f-pending", "include_pending"],
+    ["#f-task", "task"], ["#f-software", "software_id"], ["#f-stage", "stage"], ["#f-host", "host"],
+    ["#f-evidence", "evidence"], ["#eco-evidence", "evidence"],
+  ];
   const state = {
     mode: app.dataset.view,
     sankeyStage: urlParams.get("stage_view") || (app.dataset.chip ? "focus" : "macro"),
@@ -24,7 +33,7 @@
     drawerGroupBy: "type",
     drawerFilterKey: "",
     hoverDevice: null,
-    drill: { chipKey: app.dataset.chip || "", modKey: "", devKey: "" },
+    drill: { chipKey: app.dataset.chip || "", moduleId: null, deviceId: null },
     topoEntityId: app.dataset.view === "topology" ? initialId : null,
     topoTab: 0,
     topoZoom: 1,
@@ -45,6 +54,8 @@
     atlas: null,
     atlasQuery: "",
   };
+
+  state.filters.software_id = String(state.filters.software_id ?? "");
 
   // 视图共用加载状态，切换后旧请求不能覆盖当前页面或提前关闭加载提示。
   let viewReqId = 0;
@@ -126,12 +137,8 @@
     if (state.mode === "topology" && state.topoEntityId) {
       p.set("entity", String(state.topoEntityId));
     }
-    if (state.filters.chip_role !== "discrete") p.set("chip_role", state.filters.chip_role);
-    if (state.filters.scope !== "all") p.set("scope", state.filters.scope);
-    if (state.filters.evidence !== "published") p.set("evidence", state.filters.evidence);
-    if (state.filters.include_pending) p.set("include_pending", "1");
-    for (const k of ["task", "software", "stage", "host"]) {
-      if (state.filters[k]) p.set(k, state.filters[k]);
+    for (const [key, value] of Object.entries(state.filters)) {
+      if (value !== defaultFilters[key]) p.set(key, value === true ? "1" : value);
     }
     for (const id of state.basket.keys()) p.append("id", String(id));
     url.search = p;
@@ -149,15 +156,24 @@
     }
   }
 
+  function clearFocusFilters() {
+    state.focusModBucket = "";
+    state.drawerFilterKey = "";
+    state.hoverDevice = null;
+  }
+
   function setMode(mode, opts = {}) {
-    if (mode === "topology" && !opts.entityId && state.mode === "drilldown") {
+    if (mode === "topology" && !opts.entityId && ["drilldown", "sankey"].includes(state.mode)) {
       state.topoEntityId = pickDefaultTopologyEntity();
     }
     state.mode = mode;
     if (opts.chipKey) {
+      clearFocusFilters();
       state.highlightChip = opts.chipKey;
       state.focusChip = opts.chipKey;
-      state.drill.chipKey = opts.chipKey;
+      if (state.drill.chipKey !== opts.chipKey) {
+        state.drill = { chipKey: opts.chipKey, moduleId: null, deviceId: null };
+      }
     }
     if (opts.sankeyStage) state.sankeyStage = opts.sankeyStage;
     if (opts.entityId) state.topoEntityId = opts.entityId;
@@ -167,9 +183,7 @@
     if (opts.resetFocus) {
       state.sankeyStage = "macro";
       state.focusChip = "";
-      state.focusModBucket = "";
-      state.drawerFilterKey = "";
-      state.hoverDevice = null;
+      clearFocusFilters();
     }
     syncModeChrome();
     syncUrl();
@@ -185,12 +199,15 @@
   function pickDefaultTopologyEntity() {
     const data = state.atlas;
     if (!data) return null;
-    const selected = data.devices.find(d => d.key === state.drill.devKey);
-    const module = data.modules.find(m => m.key === state.drill.modKey);
-    const chip = state.focusChip || state.highlightChip;
-    return selected?.id || module?.id || data.devices.find(d => d.chip_keys.includes(chip))?.id ||
-      data.modules.find(m => m.chip_keys.includes(chip))?.id || data.chips.find(c => c.key === chip)?.id ||
-      data.devices[0]?.id || data.modules[0]?.id || data.chips[0]?.id || null;
+    if (state.mode === "drilldown") {
+      const { chipKey, moduleId, deviceId } = state.drill;
+      return deviceId || moduleId || data.chips.find(c => c.key === chipKey)?.id || null;
+    }
+    const chip = state.sankeyStage === "macro" ? state.highlightChip : state.focusChip || state.highlightChip;
+    const bucket = state.focusModBucket;
+    const device = devicesForChip(data, chip, { bucket })[0];
+    const module = modulesForChip(data, chip).find(m => !bucket || m.bucket_id === bucket);
+    return device?.id || module?.id || data.chips.find(c => c.key === chip)?.id || null;
   }
 
   function syncModeChrome() {
@@ -218,9 +235,7 @@
         el("strong", "", chip ? chip.name : "局部展开"),
         btn("← 恢复全行业桑基", () => {
           state.sankeyStage = "macro";
-          state.focusModBucket = "";
-          state.drawerFilterKey = "";
-          state.hoverDevice = null;
+          clearFocusFilters();
           syncModeChrome();
           syncUrl();
           renderSankey();
@@ -243,54 +258,41 @@
     }
   }
 
-  // ── Filter Controls (Balanced Vendor-Grouped Software + Real Evidence) ──
+  function syncFilterControls() {
+    for (const [id, key] of filterControls) {
+      const control = $(id);
+      const value = state.filters[key];
+      if (control.type === "checkbox") {
+        control.checked = value;
+      } else {
+        control.value = value;
+        // 从链接进入时，动态选项可能尚未返回或当前没有匹配记录。
+        if (value && control.value !== value) control.add(new Option(value, value, false, true));
+      }
+      control.closest(".filter-pill")?.classList.toggle("is-active", value !== defaultFilters[key]);
+    }
+    $("#f-clear").hidden = Object.keys(defaultFilters).every(key => state.filters[key] === defaultFilters[key]);
+  }
+
   function populateFilterOptions(opts) {
-    const syncSelect = (selId, items, placeholder, current) => {
-      const sel = $(selId);
+    for (const [id, items, placeholder] of [
+      ["#f-task", opts.tasks, "全部能力"],
+      ["#f-stage", opts.stages, "全部阶段"],
+      ["#f-host", opts.hosts, "全部架构"],
+    ]) {
+      const sel = $(id);
       sel.replaceChildren(new Option(placeholder, ""));
       for (const item of items || []) sel.add(new Option(item, item));
-      if (current && !(items || []).includes(current)) sel.add(new Option(current, current));
-      sel.value = current;
-      sel.closest(".filter-pill")?.classList.toggle("is-active", Boolean(current));
-    };
-
-    $("#f-chip-role").value = state.filters.chip_role;
-    $("#f-scope").value = state.filters.scope;
-    $("#f-scope").closest(".filter-pill")?.classList.toggle("is-active", state.filters.scope !== "all");
-    $("#f-evidence").value = state.filters.evidence;
-    $("#f-evidence").closest(".filter-pill")?.classList.toggle("is-active", state.filters.evidence !== "published");
-    $("#f-pending").checked = state.filters.include_pending;
-
-    syncSelect("#f-task", opts.tasks, "全部能力", state.filters.task);
-    syncSelect("#f-stage", opts.stages, "全部阶段", state.filters.stage);
-    syncSelect("#f-host", opts.hosts, "全部架构", state.filters.host);
-
-    // Populate balanced vendor-grouped software dropdown (<optgroup>)
+    }
     const swSel = $("#f-software");
     swSel.replaceChildren(new Option("全部软件", ""));
-    const seen = new Set();
     for (const grp of opts.software_groups || []) {
       const og = document.createElement("optgroup");
       og.label = grp.group;
-      for (const it of grp.items) {
-        og.append(new Option(it.label, it.value));
-        seen.add(it.value);
-      }
+      for (const it of grp.items) og.append(new Option(it.label, it.id));
       swSel.append(og);
     }
-    if (state.filters.software && !seen.has(state.filters.software)) {
-      swSel.add(new Option(state.filters.software, state.filters.software));
-    }
-    swSel.value = state.filters.software;
-    swSel.closest(".filter-pill")?.classList.toggle("is-active", Boolean(state.filters.software));
-
-    const hasFilters =
-      state.filters.chip_role !== "discrete" ||
-      state.filters.scope !== "all" ||
-      state.filters.evidence !== "published" ||
-      state.filters.include_pending ||
-      Boolean(state.filters.task || state.filters.software || state.filters.stage || state.filters.host);
-    $("#f-clear").hidden = !hasFilters;
+    syncFilterControls();
   }
 
   async function loadAtlas() {
@@ -316,11 +318,10 @@
         if (!state.focusChip) state.sankeyStage = "macro";
       }
       if (!state.drill.chipKey || !chipKeys.has(state.drill.chipKey)) {
-        state.drill.chipKey = firstActive ? firstActive.key : "";
-        state.drill.modKey = "";
-        state.drill.devKey = "";
+        state.drill = { chipKey: firstActive?.key || "", moduleId: null, deviceId: null };
       }
 
+      if (new URLSearchParams(location.search).has("chip")) syncUrl();
       syncModeChrome();
       if (state.mode === "sankey") renderSankey();
       else if (state.mode === "drilldown") renderDrilldown();
@@ -463,23 +464,41 @@
     }
   }
 
-  // 同一设备可同时装有主控和加速卡，或仅与某张卡兼容。只沿当前芯片对应的模组展示。
-  function devicesForChip(data, chipKey, moduleKey = "") {
-    const modules = new Map(data.modules.filter(m => m.chip_keys.includes(chipKey)).map(m => [m.key, m]));
-    const cases = new Set(data.cases.filter(c => c.chip_keys.includes(chipKey)).map(c => c.id));
-    const compat = data.buckets.devices.find(b => b.id === "compat");
+  // 卡片按系列归并，具体型号、关联案例与跳转目标取自当前选中的安装路径。
+  function modulesForChip(data, chipKey) {
+    const modules = [];
+    for (const m of data.modules) {
+      for (const path of m.paths) {
+        if (path.chip_key !== chipKey) continue;
+        const member = m.variants.find(v => v.id === path.module_id);
+        modules.push({ ...m, ...member, ...path });
+      }
+    }
+    return modules;
+  }
+
+  function devicesForChip(data, chipKey, { module, bucket, byVariant = false } = {}) {
+    const buckets = new Map(data.modules.map(m => [m.key, m.bucket_id]));
     const devices = [];
     for (const d of data.devices) {
-      if (!d.chip_keys.includes(chipKey)) continue;
-      const keys = d.module_keys.filter(k => modules.has(k) && (!moduleKey || moduleKey === k));
-      if (!keys.length) continue;
-      const matched = { ...d, module_keys: keys, case_ids: d.case_ids.filter(id => cases.has(id)),
-        module_bucket_ids: [...new Set(keys.map(k => modules.get(k).bucket_id))] };
-      if (!d.integrated_chip_keys.includes(chipKey) || keys.every(k => d.compat_module_keys.includes(k))) {
-        Object.assign(matched, { bucket_id: "compat", bucket_name: compat.name, integration_type: "兼容验证",
-          case_ids: [], stage: "", ai_compute: "" });
+      const matched = d.paths.filter(p => p.chip_key === chipKey &&
+        (!module || p.module_id === module.module_id) && (!bucket || buckets.get(p.module_key) === bucket));
+      // 总览按家族计数。下钻时，同一芯片也可能用于多个型号，各自显示原文记录的配置和案例。
+      for (const [, paths] of groupByOrdered(matched, p => byVariant ? p.device_id : d.key)) {
+        const primary = paths.find(p => p.case_ids.length) || paths.find(p => !p.compatible) || paths[0];
+        const member = d.variants.find(v => v.id === primary.device_id);
+        const keys = [...new Set(paths.map(p => p.module_key))];
+        devices.push({
+          ...d, ...member, paths, module_keys: keys,
+          module_bucket_ids: [...new Set(keys.map(k => buckets.get(k)))],
+          case_ids: [...new Set(paths.flatMap(p => p.case_ids))],
+          bucket_id: primary.bucket_id, bucket_name: primary.bucket_name, integration_type: primary.integration_type,
+          industry_ids: [...new Set(paths.flatMap(p => p.industry_ids))],
+          has_explicit_industry: paths.some(p => p.has_explicit_industry),
+          host_chip: primary.host_chip, host_arch: primary.host_arch,
+          stage: data.filter_options.stages.find(stage => paths.some(p => p.stage === stage)) || primary.stage,
+        });
       }
-      devices.push(matched);
     }
     return devices;
   }
@@ -577,7 +596,7 @@
     const hlDevBuckets = new Set(hlDevs.map(d => d.bucket_id));
     const hlIndBuckets = new Set([
       ...hlDevs.flatMap(d => d.industry_ids),
-      ...data.cases.filter(c => c.chip_keys.includes(hlKey)).map(c => c.industry_id),
+      ...data.cases.filter(c => c.chip_keys.includes(hlKey)).flatMap(c => c.industry_ids),
     ]);
 
     const gRibbons = svgEl("g");
@@ -842,7 +861,7 @@
       .filter(b => b.chipDevs.length > 0 || b.chipMods.length > 0);
 
     const scopedDevs = (state.focusModBucket
-      ? allChipDevs.filter(d => d.module_bucket_ids.includes(state.focusModBucket))
+      ? devicesForChip(data, chip.key, { bucket: state.focusModBucket })
       : [...allChipDevs]
     ).sort((a, b) => state.focusSort === "name" ? a.name.localeCompare(b.name) : (b.score - a.score || b.fact_count - a.fact_count));
 
@@ -855,7 +874,8 @@
       .map(b => ({
         ...b,
         chipDevs: scopedDevs.filter(d => d.industry_ids.includes(b.id)),
-        chipCases: data.cases.filter(c => c.chip_keys.includes(chip.key) && c.industry_id === b.id),
+        chipCases: data.cases.filter(c => c.industry_ids.includes(b.id) && (state.focusModBucket
+          ? scopedDevs.some(d => d.case_ids.includes(c.id)) : c.chip_keys.includes(chip.key))),
       }))
       .filter(b => b.chipDevs.length > 0 || b.chipCases.length > 0);
 
@@ -1322,8 +1342,8 @@
     fbar.append(pills, sortSel);
     drawer.append(fbar);
 
-    let listDevs = allChipDevs.filter(d => {
-      if (state.focusModBucket && !d.module_bucket_ids.includes(state.focusModBucket)) return false;
+    const scoped = state.focusModBucket ? devicesForChip(data, chip.key, { bucket: state.focusModBucket }) : allChipDevs;
+    const listDevs = scoped.filter(d => {
       if (state.drawerFilterKey) {
         if (state.drawerGroupBy === "type" && d.bucket_id !== state.drawerFilterKey) return false;
         if (state.drawerGroupBy === "vendor" && (d.vendor || "未注明厂商") !== state.drawerFilterKey) return false;
@@ -1339,7 +1359,6 @@
     }
     listDevs.forEach((d, idx) => {
       const card = el("article", "dr-card");
-      card.dataset.devKey = d.key;
       const top = el("div", "dr-card-top");
       const titleGrp = el("div", "dr-card-title");
       titleGrp.append(el("span", "dr-rank", "#" + (idx + 1)), el("span", "dr-name", d.name));
@@ -1595,21 +1614,17 @@
     const selChip = chips.find(c => c.key === state.drill.chipKey) || chips[0];
     state.drill.chipKey = selChip.key;
 
-    const chipMods = data.modules.filter(m => m.chip_keys.includes(selChip.key));
-    let selMod = chipMods.find(m => m.key === state.drill.modKey) || null;
-    if (!selMod && chipMods.length && state.drill.modKey !== "__all__") {
-      selMod = chipMods[0];
-      state.drill.modKey = selMod.key;
-    }
-
-    const chipDevs = devicesForChip(data, selChip.key, selMod?.key);
-    let selDev = chipDevs.find(d => d.key === state.drill.devKey) || chipDevs[0] || null;
-    state.drill.devKey = selDev ? selDev.key : "";
+    const chipMods = modulesForChip(data, selChip.key);
+    const selMod = chipMods.find(m => m.id === state.drill.moduleId);
+    const chipDevs = devicesForChip(data, selChip.key, { module: selMod, byVariant: true });
+    const selDev = chipDevs.find(d => d.id === state.drill.deviceId);
+    state.drill.moduleId = selMod?.id ?? null;
+    state.drill.deviceId = selDev?.id ?? null;
 
     const displayCases = data.cases.filter(cs => {
       if (!cs.chip_keys.includes(selChip.key)) return false;
       if (selDev) return selDev.case_ids.includes(cs.id);
-      return !selMod || cs.module_keys.includes(selMod.key);
+      return !selMod || selMod.case_ids.includes(cs.id);
     });
 
     const trace = $("#drill-trace");
@@ -1652,9 +1667,7 @@
       );
       card.append(foot);
       card.addEventListener("click", () => {
-        state.drill.chipKey = c.key;
-        state.drill.modKey = "";
-        state.drill.devKey = "";
+        state.drill = { chipKey: c.key, moduleId: null, deviceId: null };
         syncUrl();
         renderDrilldown();
       });
@@ -1671,11 +1684,11 @@
       const allBtn = el("button", "m-card" + (!selMod ? " is-selected" : ""));
       allBtn.type = "button";
       const allTop = el("div", "m-card-top");
-      allTop.append(el("span", "m-card-name", "全部模组与直载"), el("span", "a-badge emerald", `${selChip.device_count} 项`));
-      allBtn.append(allTop, el("div", "m-card-sub", `跨全部 ${chipMods.length} 个承载形态查看 ${selChip.name} 下游`));
+      allTop.append(el("span", "m-card-name", "全部模组与直载"), el("span", "a-badge emerald", `${selChip.device_count} 组设备`));
+      allBtn.append(allTop, el("div", "m-card-sub", `查看 ${selChip.name} 的全部 ${selChip.case_count} 项案例`));
       allBtn.addEventListener("click", () => {
-        state.drill.modKey = "__all__";
-        state.drill.devKey = "";
+        state.drill.moduleId = null;
+        state.drill.deviceId = null;
         renderDrilldown();
       });
       c2.append(allBtn);
@@ -1686,14 +1699,14 @@
         hdr.append(el("span", "", bName), el("span", "", `${items.length} 款`));
         c2.append(hdr);
         for (const m of items) {
-          const card = el("button", "m-card" + (selMod?.key === m.key ? " is-selected" : ""));
+          const card = el("button", "m-card" + (selMod?.id === m.id ? " is-selected" : ""));
           card.type = "button";
           const top = el("div", "m-card-top");
           top.append(
             el("span", "m-card-name", m.name),
             el("span", "a-badge " + (m.is_first_party ? "emerald" : "slate"), m.is_first_party ? `${m.vendor} 原厂` : (m.vendor || m.kind))
           );
-          const sub = el("div", "m-card-sub", [m.kind, m.folded_count ? `已折叠 ${m.folded_count} 个变体/料号` : ""].filter(Boolean).join(" · "));
+          const sub = el("div", "m-card-sub", [m.kind, m.variant].filter(Boolean).join(" · "));
           card.append(top, sub);
           if (m.badges.length) {
             const pills = el("div", "m-pills");
@@ -1704,8 +1717,8 @@
           foot.append(el("span", "m-rollup", `→ 关联 ${m.device_count} 项下游设备与方案`), el("span", "", "›"));
           card.append(foot);
           card.addEventListener("click", () => {
-            state.drill.modKey = m.key;
-            state.drill.devKey = "";
+            state.drill.moduleId = m.id;
+            state.drill.deviceId = null;
             renderDrilldown();
           });
           c2.append(card);
@@ -1727,7 +1740,7 @@
         hdr.append(el("span", "", bName), el("span", "", `${items.length} 项`));
         c3.append(hdr);
         for (const d of items) {
-          const card = el("button", "m-card" + (selDev?.key === d.key ? " is-selected" : ""));
+          const card = el("button", "m-card" + (selDev?.id === d.id ? " is-selected" : ""));
           card.type = "button";
           const top = el("div", "m-card-top");
           top.append(
@@ -1737,7 +1750,7 @@
           const subParts = [];
           if (d.host_chip) subParts.push("主控: " + d.host_chip);
           subParts.push(`${d.fact_count} 条事实`);
-          if (d.folded_count) subParts.push(`含 ${d.folded_count} 变体`);
+          if (d.variant) subParts.push(d.variant);
           card.append(top, el("div", "m-card-sub", subParts.join(" · ")));
           const pills = el("div", "m-pills");
           pills.append(el("span", "m-spec", d.integration_type));
@@ -1752,7 +1765,7 @@
           );
           card.append(foot);
           card.addEventListener("click", () => {
-            state.drill.devKey = d.key;
+            state.drill.deviceId = d.id;
             renderDrilldown();
           });
           c3.append(card);
@@ -1806,7 +1819,7 @@
       [activeObj.bucket_id === "compat" ? "兼容组件" : "关联组件", selMod?.name ||
         activeObj.module_bucket_ids.map(id => data.buckets.modules.find(b => b.id === id)?.name).join(" / "),
         selMod?.kind || activeObj.integration_type],
-      ["事实与原文规模", `${activeObj.fact_count} 条事实`, `${activeObj.folded_count ? `本档 ${activeObj.own_fact_count} + 变体 · ` : ""}${activeObj.source_count} 原文`],
+      ["事实与原文规模", `${activeObj.fact_count} 条事实`, `${activeObj.source_count} 份原文`],
     ] : [
       ["芯片定位", selChip.role_label, selChip.vendor || "独立加速器"],
       ["核心参数", selChip.headline_spec || "—", selChip.badges.slice(2).join(" · ") || "规格已收录"],
@@ -2067,7 +2080,7 @@
       }
       drawTopoCard(svg, {
         x: tb.vendor ? 178 : 42, y: 66, w: tb.vendor ? 152 : 276, h: 86, accent: "#818cf8", fill: "#161d3a", stroke: "#818cf8",
-        eyebrow: tb.chip.inferred ? "同系芯片（待补边）" : `芯片 · #${tb.chip.id}`,
+        eyebrow: `芯片 · #${tb.chip.id}`,
         title: tb.chip.name, sub: tb.chip.specs.join(" · ") || "待补充芯片规格",
         onClick: () => loadTopology(tb.chip.id),
       });
@@ -2225,7 +2238,7 @@
       if (tb.chip) {
         drawTopoCard(svg, {
           x: 200, y: chipY, w: 202, h: 88, accent: "#818cf8", fill: "#161d3a", stroke: "#818cf8",
-          eyebrow: tb.chip.inferred ? "同系芯片归属" : `关联芯片 · #${tb.chip.id}`, title: tb.chip.name,
+          eyebrow: `关联芯片 · #${tb.chip.id}`, title: tb.chip.name,
           sub: tb.chip.specs.join(" · ") || "暂无芯片规格",
           onClick: () => loadTopology(tb.chip.id),
         });
@@ -2823,20 +2836,23 @@
       ib.append(sec);
     };
 
-    // Versions
     if (selected.versions.length) {
-      const vwrap = el("div", "ver-chip-list");
+      const vwrap = el("div", "struct-list");
       for (const v of selected.versions) {
-        const a = el("a", "ver-chip");
+        const row = el("div", "ver-chip-list");
+        const a = el("a", "ver-chip", v.name);
         a.href = "/map/entity/" + v.id;
-        a.append(document.createTextNode(v.name));
-        if (v.role) a.append(el("small", "", v.role));
-        else if (v.fact_count) a.append(el("small", "", `${v.fact_count} 条`));
-        vwrap.append(a);
+        a.append(el("small", "", `${v.fact_count} 条`));
+        row.append(a);
+        for (const relation of v.relations) {
+          const label = [relation.predicate, relation.role].filter(Boolean).join(" · ");
+          row.append(btn(`${label} · 依据`, () => openEvidence([relation.fact_id], `${v.name} · ${label}`), "struct-ev"));
+        }
+        vwrap.append(row);
       }
-      addSec("发布版本与关联分支", `${selected.version_count} 个版本`, vwrap);
+      addSec("软件版本与用途", `${selected.version_count} 个版本`, vwrap);
     } else {
-      addSec("发布版本与关联分支", "0 个", el("div", "eco-card-sub", "暂未收录具体版本号档案"));
+      addSec("软件版本与用途", "0 个", el("div", "eco-card-sub", "暂未收录具体版本号档案"));
     }
 
     // Supported hardware
@@ -3414,12 +3430,19 @@
     }
   }
 
-  function resetFilters() {
-    state.filters = { chip_role: "discrete", scope: "all", evidence: "published", include_pending: false, task: "", software: "", stage: "", host: "" };
-    state.focusModBucket = "";
-    state.drawerFilterKey = "";
+  function updateFilters(changes) {
+    Object.assign(state.filters, changes);
+    // 搜索和跨视图跳转也会读取地图，切换条件时立即停用上次的结果。
+    state.atlas = null;
+    state.topoEntityId = null;
+    clearFocusFilters();
+    syncFilterControls();
     syncUrl();
-    loadAtlas();
+    loadView();
+  }
+
+  function resetFilters() {
+    updateFilters(defaultFilters);
   }
 
   // ── Event Wiring ────────────────────────────────────────────────────────
@@ -3434,31 +3457,12 @@
     });
   }
 
-  for (const [id, key] of [
-    ["#f-chip-role", "chip_role"],
-    ["#f-scope", "scope"],
-    ["#f-evidence", "evidence"],
-    ["#f-task", "task"],
-    ["#f-software", "software"],
-    ["#f-stage", "stage"],
-    ["#f-host", "host"],
-  ]) {
-    $(id).addEventListener("change", ev => {
-      state.filters[key] = ev.target.value;
-      syncUrl();
-      loadAtlas();
+  for (const [id, key] of filterControls) {
+    const control = $(id);
+    control.addEventListener("change", () => {
+      updateFilters({ [key]: control.type === "checkbox" ? control.checked : control.value });
     });
   }
-  $("#f-pending").addEventListener("change", ev => {
-    state.filters.include_pending = ev.target.checked;
-    syncUrl();
-    loadAtlas();
-  });
-  $("#eco-evidence").addEventListener("change", ev => {
-    state.filters.evidence = ev.target.value;
-    syncUrl();
-    loadEcosystem();
-  });
   $("#eco-filter-q").addEventListener("input", ev => {
     state.eco.q = ev.target.value;
     state.eco.selectedId = null;
@@ -3526,6 +3530,7 @@
   });
 
   syncBasketButton();
+  syncFilterControls();
   syncModeChrome();
   loadView();
   if ($("#atlas-search").value.trim()) runSearch();

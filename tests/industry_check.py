@@ -5,7 +5,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 from playwright.sync_api import expect, sync_playwright
@@ -90,6 +90,47 @@ def verify_navigation(page, ready):
     page.locator('[data-mode="sankey"]').click()
     expect(page.locator("#sankey-empty")).to_be_visible()
     expect(page.locator("#sankey-svg .sk-node")).to_have_count(0)
+
+
+def verify_drilldown_paths(page, ready):
+    data = page.request.get(URL + "/api/industry/atlas").json()
+    chip = next(c for c in data["chips"] if c["device_count"])
+    page.goto(URL + "/map?" + urlencode({"view": "drilldown", "chip": chip["key"]}))
+    expect(ready).to_be_visible()
+    cases = page.locator("#m-col-4-cases .case-title")
+    expect(cases).to_have_count(chip["case_count"])
+    records = [p for d in data["devices"] for p in d["paths"] if p["chip_key"] == chip["key"]]
+    modules = {p["module_id"] or chip["id"]: p for m in data["modules"] for p in m["paths"]
+               if p["chip_key"] == chip["key"]}
+    cards = page.locator("#m-col-2 .m-card")
+    expect(cards).to_have_count(len(modules) + 1)
+    detail = page.locator('#m-col-4-summary a[href^="/map/entity/"]')
+    for card in cards.all()[1:]:
+        card.click()
+        module = modules[int(detail.get_attribute("href").rsplit("/", 1)[-1])]
+        expect(cases).to_have_count(len(module["case_ids"]))
+        if not module["device_count"]:
+            continue
+        devices = page.locator("#m-col-3 .m-card")
+        expect(devices).to_have_count(module["device_count"])
+        devices.first.click()
+        device_id = int(detail.get_attribute("href").rsplit("/", 1)[-1])
+        paths = [p for p in records if p["device_id"] == device_id and p["module_id"] == module["module_id"]]
+        assert paths
+        expect(cases).to_have_count(len({cid for p in paths for cid in p["case_ids"]}))
+        cards.first.click()
+        expect(cases).to_have_count(chip["case_count"])
+        break
+
+    options = [i for group in data["filter_options"]["software_groups"] for i in group["items"]]
+    if options:
+        sid = str(options[0]["id"])
+        page.locator("#f-software").select_option(sid)
+        expect(ready).to_be_visible()
+        assert parse_qs(urlsplit(page.url).query)["software_id"] == [sid]
+        page.reload()
+        expect(ready).to_be_visible()
+        expect(page.locator("#f-software")).to_have_value(sid)
 
 
 def verify_evidence_and_compare(page, ready):
@@ -187,6 +228,7 @@ def verify(page):
     page.set_default_timeout(10000)
 
     ready = page.locator("#atlas-app[aria-busy=false]")
+    verify_drilldown_paths(page, ready)
     for width, height in ((1440, 900), (1024, 720), (390, 844)):
         page.set_viewport_size({"width": width, "height": height})
         for path in ("/map", "/map?view=sankey", "/map?view=drilldown", "/map?view=topology", "/map?view=ecosystem",

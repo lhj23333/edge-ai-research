@@ -597,11 +597,11 @@ def test_atlas_normalization_and_dual_track_topology(client):
     assert data["devices"][0]["has_explicit_industry"] is True
     assert data["flows"]["chip_to_module"] and data["flows"]["module_to_device"] and data["flows"]["device_to_industry"]
 
-    # Host CPU/SoC mode properly tracks devices mounted on Core i5-1345UE!
+    # 主控筛选只保留具备该处理器安装依据的具体型号。
     host_data = client.get("/api/industry/atlas", params={"chip_role": "host"}).json()
     assert [c["name"] for c in host_data["chips"]] == ["Core i5-1345UE"]
     assert host_data["chips"][0]["device_count"] == 1
-    assert host_data["devices"][0]["name"] == "AIR-150"
+    assert host_data["devices"][0]["name"] == sub_sku.name
 
     # Evidence filter recognizes verified grades (default atlas.save grade='人工核对')
     verified_data = client.get("/api/industry/atlas", params={"evidence": "verified"}).json()
@@ -611,7 +611,14 @@ def test_atlas_normalization_and_dual_track_topology(client):
     topo = client.get(f"/api/industry/topology/{dev_id}").json()
     assert topo["entity"]["vendor"] == "Advantech"
     assert topo["entity"]["subject_role"] == "device"
-    assert topo["track_a"]["host"]["name"] == "Core i5-1345UE"
+    # 主控与案例仅在具体型号上有依据，不能随卡片归并转移到通用型号。
+    assert topo["track_a"]["host"] is None
+    assert not topo["downstream"]["cases"]
+    sku, = topo["inspector"]["variants"]
+    assert sku["id"] == host_data["devices"][0]["id"]
+    specific = client.get(f"/api/industry/topology/{sku['id']}").json()
+    assert specific["track_a"]["host"]["name"] == "Core i5-1345UE"
+    assert [item["name"] for item in specific["downstream"]["cases"]] == [case.name]
     assert topo["track_b"]["vendor"]["name"] == "Hailo"
     assert topo["track_b"]["chip"]["name"] == "Hailo-8"
     assert topo["track_b"]["module"]["name"] == "Hailo-8 M.2"

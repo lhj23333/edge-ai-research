@@ -53,7 +53,7 @@ class AtlasQuery(EcosystemQuery):
     scope: Literal["all", "integrated", "hardware_and_scheme", "commercial", "compat"] = "all"
     include_pending: bool = False
     task: str = ""
-    software: str = ""
+    software_id: OptionalRecordId = None
     stage: str = ""
     host: str = ""
 
