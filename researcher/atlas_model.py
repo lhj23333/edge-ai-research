@@ -1773,6 +1773,30 @@ def build_atlas(
 # ── Mode 3: Adaptive Convergent BOM Topology & Reconstructed Inspector ───────
 
 
+def _software_link_facts(idx, fact_id, *node_ids):
+    # 显示所属软件时，只有本条关系涉及的版本能为归属提供依据。
+    facts = {fact_id}
+    for node_id in node_ids:
+        owner = idx["sw_owner_of_version"].get(node_id)
+        if owner is not None:
+            relations = idx["software_profiles"][owner]["versions"][node_id]
+            facts.update(link["fact_id"] for link in relations)
+    return facts
+
+
+def _software_dependencies(idx, node_id):
+    owners = idx["sw_owner_of_version"]
+    owner = owners.get(node_id, node_id)
+    for link in idx["by_subj"][node_id] + idx["by_obj"][node_id]:
+        if link["predicate"] != "依赖软件":
+            continue
+        outgoing = link["subject"] == node_id
+        peer = link["object"] if outgoing else link["subject"]
+        other = owners.get(peer, peer)
+        if other != owner and other in idx["software_profiles"]:
+            yield other, outgoing, _software_link_facts(idx, link["id"], node_id, peer)
+
+
 def build_topology(identifier: int) -> dict:
     cid = canonical_id(identifier, "topology")
     entities, facts, vendor_alias_map, vendor_titles, classifications, v_links, _, _ = _load_graph_snapshot("published")
@@ -2021,23 +2045,23 @@ def build_topology(identifier: int) -> dict:
     dock_software, dock_models = {}, {}
     software_nodes = set()
 
-    def add_models(source_id, hardware_fact=None):
+    def add_models(source_id, hardware_facts=()):
         for link in idx["by_subj"][source_id]:
             if link["predicate"] != "支持模型":
                 continue
             mid = link["object"]
             task = classifications.get(mid, ("", ""))[0]
             evidence = dock_models.setdefault(mid, {
-                "id": mid, "name": entities[mid]["name"], "task": "" if task == "待分类" else task, "facts": [],
+                "id": mid, "name": entities[mid]["name"], "task": "" if task == "待分类" else task, "facts": set(),
             })["facts"]
-            if hardware_fact is not None:
-                evidence.append(hardware_fact)
-            evidence.append(link["id"])
+            evidence.update(hardware_facts)
+            evidence.add(link["id"])
 
     for tid in sorted(all_scope_ids):
         add_models(tid)
         for sid, fid in idx["software_links"][tid]:
-            add_models(sid, fid)
+            link_facts = _software_link_facts(idx, fid, sid)
+            add_models(sid, link_facts)
             sw_id = idx["sw_owner_of_version"].get(sid, sid)
             if entities[sw_id]["kind"] != "软件":
                 continue
@@ -2045,26 +2069,22 @@ def build_topology(identifier: int) -> dict:
             cat = classifications.get(sw_id, ("", ""))[0]
             dock_software.setdefault(sw_id, {
                 "id": sw_id, "name": entities[sw_id]["name"], "category": "" if cat == "待分类" else cat,
-                "link_type": "direct", "facts": [],
-            })["facts"].append(fid)
-    for model in dock_models.values():
-        model["facts"] = list(dict.fromkeys(model["facts"]))
+                "link_type": "direct", "facts": set(),
+            })["facts"].update(link_facts)
 
     for sid in sorted(software_nodes):
-        for f in idx["by_subj"][sid] + idx["by_obj"][sid]:
-            if f["predicate"] != "依赖软件":
-                continue
-            other = f["object"] if f["subject"] == sid else f["subject"]
-            other = idx["sw_owner_of_version"].get(other, other)
-            if entities[other]["kind"] != "软件" or other in dock_software:
+        for other, _, link_facts in _software_dependencies(idx, sid):
+            if other in dock_software and dock_software[other]["link_type"] == "direct":
                 continue
             if _supported_category(classifications, other) == "系统依赖":
                 continue
             cat = classifications.get(other, ("", ""))[0]
-            dock_software[other] = {
+            dock_software.setdefault(other, {
                 "id": other, "name": entities[other]["name"], "category": "" if cat == "待分类" else cat,
-                "link_type": "dep", "facts": [f["id"]],
-            }
+                "link_type": "dep", "facts": set(),
+            })["facts"].update(link_facts)
+    for item in (*dock_software.values(), *dock_models.values()):
+        item["facts"] = sorted(item["facts"])
 
     all_spec_rows = _summary_specs(cid, idx, (
         row for section in organized["specifications"] for row in section["rows"]
@@ -2351,12 +2371,13 @@ def build_ecosystem(*, evidence: str = "published", q: str = "") -> dict:
         hardware = entities[hardware_id]
         for node_id, fact_id in links:
             sid = owners.get(node_id, node_id)
+            link_facts = _software_link_facts(idx, fact_id, node_id)
             if sid in profiles:
                 hardware_by_software[sid].setdefault(hardware_id, {
-                    "id": hardware_id, "name": hardware["name"], "kind": hardware["kind"], "facts": [],
-                })["facts"].append(fact_id)
+                    "id": hardware_id, "name": hardware["name"], "kind": hardware["kind"], "facts": set(),
+                })["facts"].update(link_facts)
             for key, path_facts in core["support_chips"].get(hardware_id, {}).items():
-                sw_to_chips[node_id][key].update({fact_id, *path_facts})
+                sw_to_chips[node_id][key].update(link_facts, path_facts)
 
     software_items = []
     v_sw = defaultdict(list)
@@ -2375,20 +2396,18 @@ def build_ecosystem(*, evidence: str = "published", q: str = "") -> dict:
         supp_models, dep_on, dep_by = {}, {}, {}
         for node_id in (eid, *ver_ids):
             for f in idx["by_subj"][node_id]:
+                if f["predicate"] != "支持模型":
+                    continue
                 target = f["object"]
-                if f["predicate"] == "支持模型":
-                    task = classifications.get(target, ("", ""))[0]
-                    supp_models.setdefault(target, {
-                        "id": target, "name": entities[target]["name"], "task": "" if task == "待分类" else task, "facts": [],
-                    })["facts"].append(f["id"])
-                elif f["predicate"] == "依赖软件":
-                    other = owners.get(target, target)
-                    if other in profiles and other != eid:
-                        dep_on.setdefault(other, {"id": other, "name": entities[other]["name"], "facts": []})["facts"].append(f["id"])
-            for f in idx["by_obj"][node_id]:
-                other = owners.get(f["subject"], f["subject"])
-                if f["predicate"] == "依赖软件" and other in profiles and other != eid:
-                    dep_by.setdefault(other, {"id": other, "name": entities[other]["name"], "facts": []})["facts"].append(f["id"])
+                task = classifications.get(target, ("", ""))[0]
+                supp_models.setdefault(target, {
+                    "id": target, "name": entities[target]["name"], "task": "" if task == "待分类" else task, "facts": set(),
+                })["facts"].update(_software_link_facts(idx, f["id"], node_id))
+            for other, outgoing, link_facts in _software_dependencies(idx, node_id):
+                dependencies = dep_on if outgoing else dep_by
+                dependencies.setdefault(other, {
+                    "id": other, "name": entities[other]["name"], "facts": set(),
+                })["facts"].update(link_facts)
 
         eco = core["sw_ecosystems"][eid]
         cat = classifications.get(eid, ("待分类", ""))[0]
@@ -2414,6 +2433,9 @@ def build_ecosystem(*, evidence: str = "published", q: str = "") -> dict:
         ):
             continue
 
+        for relations in (supp_hw, supp_models, dep_on, dep_by):
+            for item in relations.values():
+                item["facts"] = sorted(item["facts"])
         total_facts = set().union(*(idx["facts"][i] for i in [eid, *ver_ids]))
         total_docs = set().union(*(idx["docs"][i] for i in [eid, *ver_ids]))
         software_items.append({

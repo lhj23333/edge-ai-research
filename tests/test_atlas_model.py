@@ -395,6 +395,66 @@ def test_one_version_collects_each_usage_and_release_with_its_own_evidence(clien
         assert not {"predicate", "role", "fact_id"}.intersection(entry)
 
 
+def test_version_dependency_evidence_identifies_both_software_owners(client, record):
+    runtime = atlas.Node(kind="软件", name="Runtime")
+    compiler = atlas.Node(kind="软件", name="Compiler")
+    version = atlas.Node(kind="软件版本", name="v6.4")
+    release = record(runtime, "发布版本", version)
+    tool_release = record(compiler, "发布版本", version)
+    source = atlas.Node(kind="软件版本", name="Runtime v6.4")
+    target = atlas.Node(kind="软件版本", name="Compiler v6.4")
+    dependency = record(source, "依赖软件", target)
+    extra = record(runtime, "关联版本", version, role="测试版本", grade="厂商宣称")
+    record(runtime, "发布版本", atlas.Node(kind="软件版本", name="v7.0"))
+    next_release = record(compiler, "发布版本", atlas.Node(kind="软件版本", name="v7.0"))
+    upgrade = record(source, "依赖软件", atlas.Node(kind="软件版本", name="Compiler v7.0"), grade="厂商宣称")
+    chip = atlas.Node(kind="芯片", name="X100", category="独立 AI 加速器")
+    hardware = record(source, "支持设备", chip)
+    model = record(source, "支持模型", atlas.Node(kind="模型", name="Reader"))
+    for evidence in ("verified", "published"):
+        data = client.get("/api/industry/ecosystem", params={"evidence": evidence}).json()
+        software = {s["name"]: s for s in data["software"]["items"]}
+        runtime_facts = {release, extra} if evidence == "published" else {release}
+        dependencies = runtime_facts | {dependency, tool_release}
+        if evidence == "published":
+            dependencies.update((next_release, upgrade))
+        assert software["Runtime"]["depends_on"][0]["facts"] == sorted(dependencies)
+        assert software["Compiler"]["depended_by"][0]["facts"] == sorted(dependencies)
+        assert set(software["Runtime"]["supported_hardware"][0]["facts"]) == runtime_facts | {hardware}
+        assert set(software["Runtime"]["supported_models"][0]["facts"]) == runtime_facts | {model}
+        cell = data["models"]["rows"][0]["support"]["x100"]
+        assert cell["via"] == ["Runtime v6.4"]
+        assert set(cell["facts"]) == runtime_facts | {hardware, model}
+
+    dock = client.get(f"/api/industry/topology/{station.entity(chip.kind, chip.name)}").json()["dock"]
+    assert {s["name"]: s["facts"] for s in dock["software"]} == {
+        "Runtime": sorted([release, extra, hardware]),
+        "Compiler": sorted([release, extra, dependency, tool_release, next_release, upgrade]),
+    }
+    assert set(dock["models"][0]["facts"]) == {release, extra, hardware, model}
+
+
+def test_direct_software_evidence_does_not_include_unrelated_releases(client, record):
+    runtime = atlas.Node(kind="软件", name="Runtime")
+    compiler = atlas.Node(kind="软件", name="Compiler")
+    for software in (runtime, compiler):
+        record(software, "发布版本", atlas.Node(kind="软件版本", name="v6.4"))
+    chip = atlas.Node(kind="芯片", name="X100", category="独立 AI 加速器")
+    hardware = record(runtime, "支持设备", chip)
+    model = record(runtime, "支持模型", atlas.Node(kind="模型", name="Reader"))
+    dependency = record(runtime, "依赖软件", compiler)
+    data = client.get("/api/industry/ecosystem").json()
+    software = {s["name"]: s for s in data["software"]["items"]}
+    assert software["Runtime"]["depends_on"][0]["facts"] == [dependency]
+    assert software["Compiler"]["depended_by"][0]["facts"] == [dependency]
+    assert software["Runtime"]["supported_hardware"][0]["facts"] == [hardware]
+    assert software["Runtime"]["supported_models"][0]["facts"] == [model]
+    assert set(data["models"]["rows"][0]["support"]["x100"]["facts"]) == {hardware, model}
+    dock = client.get(f"/api/industry/topology/{station.entity(chip.kind, chip.name)}").json()["dock"]
+    assert {s["name"]: s["facts"] for s in dock["software"]} == {"Runtime": [hardware], "Compiler": [dependency]}
+    assert set(dock["models"][0]["facts"]) == {hardware, model}
+
+
 def test_verified_model_support_survives_an_unverified_version_owner(client, record):
     software = atlas.Node(kind="软件", name="Runtime")
     record(software, "发布版本", atlas.Node(kind="软件版本", name="v1.2"), grade="厂商宣称")
@@ -433,6 +493,7 @@ def test_unowned_version_has_its_own_models_without_inventing_a_software_link(cl
     assert not client.get(url, params={**params, "software_id": runtime["id"]}).json()["devices"]
     dock = client.get(f"/api/industry/topology/{device['id']}").json()["dock"]
     assert not dock["software"] and [m["name"] for m in dock["models"]] == ["Detector"]
+    assert set(dock["models"][0]["facts"]) == {dependency, support}
 
 
 def test_software_ecosystem_uses_the_same_product_vendor_as_topology(client, record):
@@ -503,18 +564,18 @@ def test_vendor_search_preserves_the_complete_software_list(client, record):
 def test_version_specific_capabilities_and_counts_keep_their_evidence(client, record):
     sw = atlas.Node(kind="软件", name="Runtime")
     for version, chip_name in (("v1.0", "X100"), ("v2.0", "Y200")):
-        record(sw, "发布版本", atlas.Node(kind="软件版本", name=version))
+        release = record(sw, "发布版本", atlas.Node(kind="软件版本", name=version))
         node = atlas.Node(kind="软件版本", name=f"Runtime {version}")
         chip = atlas.Node(kind="芯片", name=chip_name, category="独立 AI 加速器")
         hw = record(node, "支持设备", chip)
         if version == "v1.0":
-            first_hw = hw
+            first_release, first_hw = release, hw
             support = record(node, "支持模型", atlas.Node(kind="模型", name="Detector"))
     data = client.get("/api/industry/ecosystem").json()
     row = data["models"]["rows"][0]
     assert [c["name"] for c in data["models"]["chip_columns"]] == ["X100"]
     cell, = row["support"].values()
-    assert {first_hw, support} <= set(cell["facts"])
+    assert set(cell["facts"]) == {first_release, first_hw, support}
     assert cell["via"] == ["Runtime v1.0"]
     software, = data["software"]["items"]
     assert software["fact_count"] == software["source_count"] == 5
@@ -1450,7 +1511,7 @@ def test_version_support_does_not_inherit_software_models_by_record_order(client
 
 def test_version_dependency_and_support_share_model_evidence(client, record):
     software = atlas.Node(kind="软件", name="Runtime")
-    record(software, "发布版本", atlas.Node(kind="软件版本", name="v1.0"))
+    owner = record(software, "发布版本", atlas.Node(kind="软件版本", name="v1.0"))
     version = atlas.Node(kind="软件版本", name="Runtime v1.0")
     chip = atlas.Node(kind="芯片", name="X100", category="独立 AI 加速器")
     record(atlas.Node(kind="整机", name="Box"), "搭载芯片", chip)
@@ -1467,7 +1528,7 @@ def test_version_dependency_and_support_share_model_evidence(client, record):
     dock = client.get(f"/api/industry/topology/{device['id']}").json()["dock"]
     assert {s["name"]: s["link_type"] for s in dock["software"]} == {"Runtime": "direct", "Compiler": "dep"}
     model, = dock["models"]
-    assert model["name"] == "Detector" and set(model["facts"]) == {dependency, support}
+    assert model["name"] == "Detector" and set(model["facts"]) == {owner, dependency, support}
     rows = client.get("/api/industry/ecosystem").json()["models"]["rows"]
     row = next(r for r in rows if r["name"] == "Detector")
     assert set(row["support"]["x100"]["facts"]) == set(model["facts"])
