@@ -30,7 +30,7 @@ def rock():
     return doc, identifier, item
 
 
-def test_trace_and_compare_real_board(client, rock):
+def test_trace_and_compare_real_board(client, csrf, rock):
     _, identifier, item = rock
     quote = "智核 DX-M1 / DX-M1M 产品目前实测可以搭配瑞莎多款单板计算机 (SBC) 使用。\n瑞莎兼容主板（实测）\n- ROCK 5A\n- ROCK 5B"
     _, chunk = source_chunk("Radxa 兼容", quote)
@@ -52,11 +52,9 @@ def test_trace_and_compare_real_board(client, rock):
     assert db.one("SELECT count(*) n FROM fact_evidence")["n"] == 3
     assert client.get("/api/industry/overview").json()["facts"] == 3
     root = client.get("/api/industry/search?q=RK3588&kind=芯片").json()["items"][0]["id"]
-    graph = client.get(f"/api/industry/graph?center={root}&depth=2").json()
-    assert {n["name"] for n in graph["nodes"]} == {"RK3588", "ROCK 5B", "DX-M1", "DX-M1M"}
-    assert client.get(f"/api/industry/graph?center={root}&direction=out").json()["edges"] == []
-    assert client.get(f"/api/industry/graph?center={root}&depth=2&limit=1").json()["remaining"] == 2
-    ids = [n["id"] for n in graph["nodes"] if n["kind"] == "加速模组"]
+    board = client.get("/api/industry/search?q=ROCK 5B&kind=单板计算机").json()["items"][0]["id"]
+    ids = [r["id"] for r in client.get("/api/industry/search?kind=加速模组").json()["items"]]
+    assert len(ids) == 2
     assert (
         client.get("/api/industry/compare", params={"id": ids}).json()["matrix"]["兼容设备"][0][0]["source"]
         == "ROCK 5B"
@@ -65,34 +63,30 @@ def test_trace_and_compare_real_board(client, rock):
     assert "厂商验证" in client.get("/map?view=compare", params={"view": "compare", "id": ids}).text
     assert "同平台可选组件" in client.get(f"/map/entity/{ids[0]}").text
     assert item.quote in client.get(f"/map/fact/{identifier}").text
-    assert client.get(f"/api/industry/paths?center={root}").json()["items"] == []
-    assert client.get("/api/industry/adoptions").json()["total"] == 0
-    assert client.get("/api/industry/deployments?predicate=兼容设备").json()["total"] == 3
-    panorama = client.post("/api/industry/network", json={}).json()
-    assert next(n for n in panorama["nodes"] if n["kind"] == "加速模组")["count"] == 2
-    board = next(n["id"] for n in graph["nodes"] if n["name"] == "ROCK 5B")
+    radxa = station.entity("厂商", "Radxa")
+    stamp = db.one("SELECT updated_at FROM entities WHERE id=?", (radxa,))["updated_at"]
+    res_alias = client.post("/api/industry/edits", data={
+        "csrf": csrf, "action": "alias", "id": radxa, "alias": "瑞莎", "stamp": stamp,
+    })
+    assert "厂商别名已更新" in res_alias.text
     assert station.entity("单板计算机", "ROCK 5B", brand="Radxa") == board
     assert station.entity("厂商", "Radxa") == station.entity("厂商", "瑞莎")
     assert client.get("/api/industry/search?q=瑞莎&kind=厂商").json()["total"] == 1
-    assert client.get("/api/industry/branch", params={"center": board}).json()["facts"]
-    assert client.post("/api/industry/network", json={"level": 4}).status_code == 422
-    assert client.post("/api/industry/network", json={"grade": "客户确认"}).json()["nodes"] == []
-    options = {"center": board, "branches": {str(board): {"兼容组件": True}}}
-    result = client.post("/api/industry/network", json=options).json()
-    assert {n["id"] for n in result["nodes"]} == {board, root, *ids}
-    assert len(result["edges"]) == 3
-    assert all(edge["relations"] == edge["sources"] == 1 for edge in result["edges"])
-    assert client.get("/map").context["view"] == "vendor"
-    facets = client.get("/api/industry/facets", params={"q":"DX-M1"}).json()["items"]
-    assert {f["value"] for f in facets} == {f"id:{i}" for i in ids}
-    assert client.get("/api/industry/search", params={"facet": f"id:{root}"}).json()["items"][0]["id"] == board
+    assert client.get("/map").context["view"] == "sankey"
+    ranked = client.get("/api/industry/search", params={"view": "compare", "prefer_kind": "加速模组"}).json()["items"]
+    assert ranked[0]["kind"] == "加速模组"
+    atlas_all = client.get("/api/industry/atlas", params={"chip_role": "all"}).json()
+    assert atlas_all["kpis"]["chips"] >= 1
+    assert any(c["name"] == "RK3588" for c in atlas_all["chips"])
+    topo = client.get(f"/api/industry/topology/{board}").json()
+    assert topo["entity"]["name"] == "ROCK 5B"
+    assert topo["track_a"]["host"]["name"] == "RK3588"
+    assert topo["track_b"]["module"]["kind"] == "加速模组"
+    related = client.get("/api/industry/search", params={"related_id": root}).json()
+    assert [r["id"] for r in related["items"]] == [board]
+    assert not client.get("/api/industry/search", params={"related_id": root, "predicate": "兼容设备"}).json()["items"]
     assert client.get("/api/industry/search", params={"since":"2020-01-01","date_kind":"business"}).json()["total"] == 0
     assert client.get("/api/industry/search", params={"since":"2020-01-01","date_kind":"recorded"}).json()["total"] == 4
-    assert client.get("/api/industry/quality").json()["relations"] == 3
-    matches = client.get("/api/industry/common", params={"id": ids, "category": "兼容平台"}).json()
-    assert len(matches["edges"]) == 2
-    assert [m["id"] for m in matches["matches"] if m["scope"] == "共同"] == [board]
-    assert client.get("/api/industry/common", params={"id": ids, "scope": "独有"}).json()["edges"] == []
     assert db.query("PRAGMA foreign_key_check") == []
 
 
@@ -102,7 +96,7 @@ def test_revision_and_evidence_invalidation(client, csrf, rock):
     form = {"csrf": csrf, "revision": 1, "action": "pending", "reason": "核对型号"}
     client.post(path, data=form)
     assert not db.query("SELECT id FROM current_facts")
-    assert client.post("/api/industry/network", json={}).json() == {"nodes": [], "edges": []}
+    assert client.get("/api/industry/atlas").json()["chips"] == []
     assert "版本已变化" in client.post(path, data=form).text
     client.post(path, data=dict(form, revision=2, action="published", chunk=item.chunk_id))
     assert db.one("SELECT manual FROM current_facts")["manual"]
@@ -141,10 +135,11 @@ def test_manual_entry_checks_source_and_quantity(client, csrf):
         "quantity": 4,
         "interface": "M.2",
     }
-    edge = client.post("/api/industry/network", json={"view": "deployment"}).json()["edges"][0]
-    assert edge["details"] == {"quantity": 4, "interface": "M.2"}
-    assert edge["grades"] == ["人工核对"]
-    assert edge["target"] == db.one("SELECT id FROM entities WHERE name='AIBOX QUA KIT'")["id"]
+    kit_id = db.one("SELECT id FROM entities WHERE name='AIBOX QUA KIT'")["id"]
+    topo = client.get(f"/api/industry/topology/{kit_id}").json()
+    assert topo["track_b"]["module"]["name"] == "RM1828MC0"
+    assert topo["track_b"]["module"]["quantity"] == 4
+    assert topo["track_b"]["module"]["interface"] == "M.2"
     assert atlas_jobs.schedule(False) is None
 
 
@@ -166,7 +161,7 @@ def test_catalog_and_aliases(client, csrf, rock):
     assert db.one("PRAGMA integrity_check")["integrity_check"] == "ok"
 
 
-def test_paths_and_archive_restore(client, csrf):
+def test_chip_topology_and_archive_restore(client, csrf):
     quote = "The core board CORE-3588L is equipped with Rockchip's octa-core 64-bit RK3588 processor"
     _, chunk = source_chunk("Firefly", quote)
     chip = atlas.Node(kind="芯片", name="RK3588")
@@ -181,14 +176,15 @@ def test_paths_and_archive_restore(client, csrf):
                 reason="核对 Firefly 核心板产品介绍",
             )
     identifier = db.one("SELECT id FROM entities WHERE kind='芯片'")["id"]
-    url = f"/api/industry/paths?center={identifier}"
-    paths = client.get(url).json()["items"]
-    assert [n["name"] for n in paths[0]["nodes"]] == ["Rockchip", "RK3588", "CORE-3588L"]
-    assert "搭载于" in client.get(f"/map?center={identifier}").text
+    topo = client.get(f"/api/industry/topology/{identifier}").json()
+    assert topo["entity"]["vendor"] == "Rockchip"
+    assert [d["name"] for d in topo["downstream"]["devices"]] == ["CORE-3588L"]
+    assert client.get(f"/map?view=topology&entity={identifier}").status_code == 200
     for action in ("archive", "restore"):
         stamp = db.one("SELECT updated_at FROM entities WHERE id=?", (identifier,))["updated_at"]
         client.post("/api/industry/edits", data={"id": identifier, "action": action, "stamp": stamp, "csrf": csrf})
-        assert bool(client.get(url).json()["items"]) == (action == "restore")
+        chips = client.get("/api/industry/atlas", params={"chip_role": "all"}).json()["chips"]
+        assert any(c["id"] == identifier for c in chips) == (action == "restore")
 
 
 def test_queue_only_accepts_current_original(rock):
@@ -210,6 +206,20 @@ def test_queue_only_accepts_current_original(rock):
         atlas_jobs.queue_version(c, version)
     assert db.one("SELECT status FROM facts WHERE id=?", (identifier,))["status"] == "pending"
     assert db.one("SELECT count(*) n FROM document_versions WHERE document_id=?", (doc,))["n"] == 2
+
+
+def test_completed_specs_reuse_task_for_current_rules(rock):
+    _, _, item = rock
+    version = db.one("SELECT version_id FROM document_chunks WHERE id=?", (item.chunk_id,))["version_id"]
+    # 已完成的队列条目作为测试输入，重复提交必须在解析模型路由之前返回。
+    with db.transaction() as c:
+        task = c.execute("""INSERT INTO tasks(kind,status,profile_id,profile_fingerprint,provider,model,created_at)
+                            VALUES('industry','success','','','','',?)""", (db.now(),)).lastrowid
+        c.execute("""INSERT INTO industry_queue(version_id,rules,status,task_id)
+                     VALUES(?,?,'done',?)""", (version, atlas_jobs.SPEC_RULES, task))
+    assert atlas_jobs.enqueue(version=version, specs_only=True) == task
+    assert db.one("SELECT count(*) n FROM tasks")["n"] == 1
+    assert not db.query("SELECT id FROM usage")
 
 
 def test_map_identity_and_versions(client, csrf):
@@ -236,15 +246,12 @@ def test_specs_are_properties(client):
             source=board, target=board, predicate="规格", chunk_id=chunk, quote=quote,
             details=atlas.Details(field="芯片组", value="RK3588"),
         ), grade="厂商宣称")
-    result = client.post("/api/industry/network", json={"level": 3}).json()
-    assert result == {"nodes": [], "edges": []}
+    assert client.get("/api/industry/atlas").json()["chips"] == []
     center = db.one("SELECT subject FROM current_facts WHERE id=?", (identifier,))["subject"]
-    item = client.get("/api/industry/branch", params={"center": center}).json()
-    assert item["specifications"] == [{"name": "计算性能", "rows": [
-        {"fact": identifier, "facts":[identifier], "sources":1, "conflict":0, "field":"芯片组", "value":"RK3588"}
+    topo = client.get(f"/api/industry/topology/{center}").json()
+    assert topo["inspector"]["specifications"] == [{"name": "计算性能", "rows": [
+        {"facts": [identifier], "sources": 1, "conflict": 0, "field": "芯片组", "value": "RK3588"}
     ]}]
-    graph = client.get("/api/industry/graph", params={"center": center}).json()
-    assert graph["edges"] == [] and graph["nodes"][0]["specs"][0]["id"] == identifier
 
 
 def test_spec_evidence_and_manual_revisions():
@@ -425,11 +432,9 @@ def test_release_capabilities_and_classification(client, csrf):
                 predicate="支持设备", target=atlas.Node(kind="芯片", name=chip, brand="Hailo"),
                 chunk_id=chunk, quote=quote))
     owner = db.one("SELECT * FROM entities WHERE kind='软件'")
-    versions = client.get("/api/industry/releases", params={"center":owner["id"]}).json()
-    assert len(versions) == 1
-    result = client.post("/api/industry/network", json={"view":"software","center":versions[0]["id"]}).json()
-    assert len(result["edges"]) == 3
-    assert {n["name"] for n in result["nodes"] if n["kind"]=="芯片"} == {"Hailo-8", "Hailo-8L"}
+    chip = db.one("SELECT id FROM entities WHERE name='Hailo-8'")["id"]
+    topo = client.get(f"/api/industry/topology/{chip}").json()
+    assert any(s["name"] == "Hailo Model Zoo" for s in topo["dock"]["software"])
     assert client.get("/api/industry/search", params={"classification":"模型库"}).json()["total"] == 2
     form = {"csrf":csrf, "id":owner["id"], "stamp":owner["updated_at"], "action":"classify",
             "category":"模型库", "reason":"Hailo Model Zoo 发布说明"}
@@ -449,23 +454,26 @@ def test_variant_overlap_keeps_both_sources(client, csrf):
             module = atlas.Node(kind="加速模组", name="DX-M1 M.2 Module", brand="DeepX", variant=variant)
             atlas.save(c, atlas.Assertion(source=device, predicate="包含组件", target=module, chunk_id=chunk, quote=quote))
     center = db.one("SELECT id FROM entities WHERE kind='整机'")["id"]
-    response = client.post("/api/industry/network", json={"view":"vendor","center":center}).json()
-    assert len(response["edges"]) == 1 and len(response["edges"][0]["facts"]) == 2
-    assert client.get("/api/industry/search", params={"facet":module.name}).status_code == 422
+    assert client.get("/api/industry/search", params={"related_id": module.name}).status_code == 422
+    for row in db.query("SELECT id FROM entities WHERE kind='加速模组'"):
+        records = client.get("/api/industry/search", params={"related_id": row["id"]}).json()
+        assert [result["id"] for result in records["items"]] == [center]
     case = client.get("/map?view=review").context["cases"][0]
     form = dict(csrf=csrf, action="review_case", case_key=case["key"], id=center)
     client.post("/api/industry/edits", data=dict(form,decision="confirmed",previous="open",reason="原文明确同一组件的内存配置"))
     assert client.get("/map?view=review").context["case_count"] == 0
     assert client.get("/map?view=review&issue=confirmed").context["cases"][0]["key"] == case["key"]
-    result = client.post("/api/industry/network", json={"view":"deployment"}).json()
-    assert len(result["edges"]) == 1
-    edge = result["edges"][0]
-    assert sorted(edge["facts"]) == sorted(case["facts"]) == sorted(edge["conditions"][0]["facts"])
-    assert "待核对" not in edge["label"]
+    topo = client.get(f"/api/industry/topology/{center}").json()
+    assert topo["track_b"]["module"]["name"] == "DX-M1 M.2 Module"
+    relation, = topo["inspector"]["relations"]["upstream"]
+    assert sorted(relation["facts"]) == sorted(case["facts"])
+    assert "已确认" in relation["review"]
     client.post("/api/industry/edits", data=dict(form,decision="open",previous="confirmed",reason="再次核对原文"))
     client.post("/api/industry/edits", data=dict(form,decision="dismissed",previous="open",reason="保留两项独立关系供核查"))
-    assert len(client.get("/api/industry/branch",params={"center":center}).json()["components"]) == 2
     assert len(db.query("SELECT id FROM current_facts")) == 2
+    relations = client.get(f"/api/industry/topology/{center}").json()["inspector"]["relations"]["upstream"]
+    assert len(relations) == 2
+    assert all(len(r["facts"]) == 1 and not r["review"] for r in relations)
 
 
 def test_confirm_release_from_review_keeps_original_version(client, csrf):
@@ -515,14 +523,9 @@ def test_software_branch_is_not_a_public_release(client):
         with pytest.raises(ValueError, match="所属软件"):
             station.entity("软件版本", "master", connection=c)
     owner = db.one("SELECT id FROM entities WHERE kind='软件'")["id"]
-    assert client.get("/api/industry/releases", params={"center":owner}).json() == []
+    assert db.query("SELECT * FROM software_releases WHERE software_id=?", (owner,)) == []
     assert client.get("/map?view=review").context["case_count"] == 0
     assert client.get("/api/industry/search", params={"classification":"模型库"}).json()["total"] == 3
-    options = {"view":"software", "predicate":"关联版本"}
-    summary = client.post("/api/industry/network", json=options).json()
-    assert len(summary["nodes"]) == 2 and len(summary["edges"][0]["facts"]) == 2
-    expanded = client.post("/api/industry/network", json=dict(options,kinds={"软件版本":True})).json()
-    assert {n["name"] for n in expanded["nodes"]} == {"Hailo Model Zoo","v2.x","master"}
 
 
 def test_shared_accelerator_does_not_join_different_device_rows(client):
@@ -544,31 +547,274 @@ def test_shared_accelerator_does_not_join_different_device_rows(client):
         (f"{brand} {device}", device) for brand,device in rows}
 
 
-def test_software_overview_pages_only_show_related_objects(client):
-    url = "https://github.com/hailo-ai/hailo_model_zoo/releases/tag/v2.20.0"
-    models = ["SPAN","SPANF","DDRNet","PP-LiteSeg","BiSeNetV2","ByteTrack","ViT-GPT2","YOLO26-sem",
-              "YOLO26-seg","YOLOv11-obb","PaddleOCR-v6","YamNet","MiVOLO","STARK-Lightning"]
-    quote = ("v2.20.0\nModels-only update on top of v2.19.0 for Hailo-8 and Hailo-8L.\n"
-             "Software stack unchanged: Dataflow Compiler v3.34.0 and HailoRT v4.24.0.\nNew Models:\n- "
-             + "\n- ".join(models))
-    library = atlas.Node(kind="软件", name="Hailo Model Zoo")
-    release = atlas.Node(kind="软件版本", name="v2.20.0")
-    _, version = station.save_document(Source(library.name, url, quote, "网页原文"), None)
+def test_atlas_normalization_and_dual_track_topology(client):
+    quote = (
+        "Advantech AIR-150 industrial PC pairs an Intel Core i5-1345UE host processor with "
+        "Hailo-8 M.2 acceleration module powered by Hailo-8 (26 TOPS) and 8852BE Wi-Fi, "
+        "running HailoRT and YOLOv8 for industrial visual inspection."
+    )
+    _, version = station.save_document(Source("Advantech AIR-150", "https://www.advantech.com/air-150", quote, "网页原文"), None)
     with db.transaction() as c:
-        station.save_document_chunk(c,version,0,0,None,library.name,quote)
+        station.save_document_chunk(c, version, 0, 0, None, "Advantech AIR-150", quote)
         chunk = c.execute("SELECT id FROM document_chunks WHERE version_id=?", (version,)).fetchone()[0]
-        atlas.save(c,atlas.Assertion(source=library,predicate="发布版本",target=release,chunk_id=chunk,quote=quote))
-        source = atlas.Node(kind="软件版本",name="Hailo Model Zoo v2.20.0")
-        for name in models:
-            atlas.save(c,atlas.Assertion(source=source,predicate="支持模型",target=atlas.Node(kind="模型",name=name),
-                                         chunk_id=chunk,quote=quote))
-    network = "/api/industry/network"
-    initial = client.post(network,json={"view":"software"}).json()
-    assert len(initial["nodes"]) == 3 and len(initial["edges"]) == 2
-    assert sum(len(e["facts"]) for e in initial["edges"]) == 15
-    for index,names in enumerate([models[:12],models[12:]]):
-        page = client.post(network,json={"view":"software","kinds":{"模型":True},"pages":{"分类:模型":index}}).json()
-        assert {n["name"] for n in page["nodes"] if n["kind"]=="模型"} == set(names)
-        assert [n["software_name"] for n in page["nodes"] if n["kind"]=="软件版本"] == [library.name]
-        assert {e["predicate"] for e in page["edges"]} == {"支持模型"}
-        assert len(page["edges"]) == len(names)
+        hailo = atlas.Node(kind="厂商", name="Hailo")
+        advantech = atlas.Node(kind="厂商", name="Advantech")
+        chip = atlas.Node(kind="芯片", name="Hailo-8", brand="Hailo")
+        cpu = atlas.Node(kind="芯片", name="Core i5-1345UE", brand="Intel")
+        wifi = atlas.Node(kind="芯片", name="8852BE", brand="Realtek")
+        mod = atlas.Node(kind="加速模组", name="Hailo-8 M.2", brand="Hailo")
+        dev = atlas.Node(kind="整机", name="AIR-150", brand="Advantech")
+        sub_sku = atlas.Node(kind="整机", name="AIR-150-S44A1", brand="Advantech")
+        sw = atlas.Node(kind="软件", name="HailoRT")
+        model = atlas.Node(kind="模型", name="YOLOv8")
+        case = atlas.Node(kind="采用案例", name="AIR-150 产线视觉质检")
+        ind = atlas.Node(kind="行业领域", name="工业制造")
+        for a, verb, b, details in [
+            (hailo, "承担角色", atlas.Node(kind="产业角色", name="加速器厂商"), {}),
+            (hailo, "提供产品", chip, {}),
+            (advantech, "提供产品", dev, {}),
+            (mod, "搭载芯片", chip, {}),
+            (dev, "包含组件", mod, {"interface": "M.2"}),
+            (sub_sku, "包含组件", mod, {}),
+            (sub_sku, "搭载芯片", cpu, {}),
+            (dev, "包含组件", wifi, {"role": "板载WiFi"}),
+            (sw, "支持设备", chip, {}),
+            (sw, "支持模型", model, {}),
+            (case, "案例设备", sub_sku, {}),
+            (case, "所属行业", ind, {}),
+            (chip, "规格", chip, {"field": "AI 算力", "value": "26 TOPS"}),
+            (dev, "规格", dev, {"field": "AI 算力", "value": "26 TOPS"}),
+            (dev, "规格", dev, {"field": "算力", "value": "26 TOPS"}),
+        ]:
+            atlas.save(c, atlas.Assertion(source=a, predicate=verb, target=b, details=atlas.Details(**details), chunk_id=chunk, quote=quote))
+
+    data = client.get("/api/industry/atlas").json()
+    # Discrete NPU filter keeps Hailo-8 and excludes host Intel CPU and Realtek Wi-Fi peripheral
+    assert [c["name"] for c in data["chips"]] == ["Hailo-8"]
+    assert data["kpis"]["devices"] == 1
+    assert data["devices"][0]["name"] == "AIR-150"
+    assert data["devices"][0]["folded_count"] == 1
+    assert data["devices"][0]["has_explicit_industry"] is True
+    assert data["flows"]["chip_to_module"] and data["flows"]["module_to_device"] and data["flows"]["device_to_industry"]
+
+    # 主控筛选只保留具备该处理器安装依据的具体型号。
+    host_data = client.get("/api/industry/atlas", params={"chip_role": "host"}).json()
+    assert [c["name"] for c in host_data["chips"]] == ["Core i5-1345UE"]
+    assert host_data["chips"][0]["device_count"] == 1
+    assert host_data["devices"][0]["name"] == sub_sku.name
+
+    # Evidence filter recognizes verified grades (default atlas.save grade='人工核对')
+    verified_data = client.get("/api/industry/atlas", params={"evidence": "verified"}).json()
+    assert verified_data["kpis"]["devices"] == 1
+
+    dev_id = data["devices"][0]["id"]
+    topo = client.get(f"/api/industry/topology/{dev_id}").json()
+    assert topo["entity"]["vendor"] == "Advantech"
+    assert topo["entity"]["subject_role"] == "device"
+    # 主控与案例仅在具体型号上有依据，不能随卡片归并转移到通用型号。
+    assert topo["track_a"]["host"] is None
+    assert not topo["downstream"]["cases"]
+    sku, = topo["inspector"]["variants"]
+    assert sku["id"] == host_data["devices"][0]["id"]
+    specific = client.get(f"/api/industry/topology/{sku['id']}").json()
+    assert specific["track_a"]["host"]["name"] == "Core i5-1345UE"
+    assert [item["name"] for item in specific["downstream"]["cases"]] == [case.name]
+    assert topo["track_b"]["vendor"]["name"] == "Hailo"
+    assert topo["track_b"]["chip"]["name"] == "Hailo-8"
+    assert topo["track_b"]["module"]["name"] == "Hailo-8 M.2"
+    assert [s["name"] for s in topo["dock"]["software"]] == ["HailoRT"]
+    assert [m["name"] for m in topo["dock"]["models"]] == ["YOLOv8"]
+    # Duplicate synonymous compute specs deduplicated
+    compute_rows = [r for sec in topo["inspector"]["specifications"] for r in sec["rows"] if r.get("value") == "26 TOPS"]
+    assert len(compute_rows) == 1
+    assert [v["name"] for v in topo["inspector"]["variants"]] == ["AIR-150-S44A1"]
+
+    # Mode 4 Ecosystem Matrix exposes software, models, and vendors cleanly
+    eco = client.get("/api/industry/ecosystem").json()
+    assert eco["kpis"]["software_count"] == 1
+    assert eco["kpis"]["model_count"] == 1
+    assert eco["kpis"]["vendor_count"] == 2
+    assert eco["models"]["rows"][0]["name"] == "YOLOv8"
+    assert eco["models"]["rows"][0]["chip_count"] == 1
+
+
+def test_honest_industry_scope_and_series_platform_promotion(client):
+    quote = (
+        "HP Engage One Pro supports HP AI Accelerator M.2 Card based on Hailo-10H. "
+        "Seeed reComputer Industrial J3011 is based on Orin Nano. "
+        "Hyundai Robotics LAB and DeepX collaborate on DAL-e Delivery robot."
+    )
+    _, version = station.save_document(Source("Multi-platform brief", "https://example.com/brief", quote, "网页原文"), None)
+    with db.transaction() as c:
+        station.save_document_chunk(c, version, 0, 0, None, "Multi-platform brief", quote)
+        chunk = c.execute("SELECT id FROM document_chunks WHERE version_id=?", (version,)).fetchone()[0]
+        hailo10 = atlas.Node(kind="芯片", name="Hailo-10H", brand="Hailo")
+        hp_mod = atlas.Node(kind="加速模组", name="AI Accelerator M.2 Card", brand="HP")
+        hp_pos = atlas.Node(kind="整机", name="Engage One Pro", brand="HP")
+        orin = atlas.Node(kind="产品系列", name="Orin Nano", brand="NVIDIA")
+        seeed = atlas.Node(kind="整机", name="reComputer Industrial J3011", brand="Seeed Studio")
+        deepx = atlas.Node(kind="厂商", name="DeepX")
+        dale = atlas.Node(kind="采用案例", name="DAL-e Delivery")
+        for a, verb, b, details, manual in [
+            (hp_mod, "搭载芯片", hailo10, {}, True),
+            (hp_pos, "兼容设备", hp_mod, {"level": "厂商声明"}, False),
+            (seeed, "基于平台", orin, {}, True),
+            (dale, "参与方", deepx, {"role": "芯片合作方"}, True),
+        ]:
+            atlas.save(
+                c,
+                atlas.Assertion(source=a, predicate=verb, target=b, details=atlas.Details(**details), chunk_id=chunk, quote=quote),
+                grade="人工核对" if manual else "厂商宣称",
+                manual=manual,
+            )
+
+    full = client.get("/api/industry/atlas").json()
+    # Orin Nano promoted from 产品系列; HP Engage One Pro is in 'compat' and 'unclassified' (ZERO fake industrial classification!)
+    chip_names = {c["name"] for c in full["chips"]}
+    assert {"Hailo-10H", "Orin Nano"} <= chip_names
+    pos_dev = next(d for d in full["devices"] if d["name"] == "Engage One Pro")
+    assert pos_dev["bucket_id"] == "compat"
+    assert pos_dev["industry_ids"] == ["unclassified"]
+    assert pos_dev["has_explicit_industry"] is False
+    # Scope=integrated excludes compat-only HP POS while keeping integrated Orin Nano IPC
+    integrated = client.get("/api/industry/atlas", params={"scope": "integrated"}).json()
+    assert [d["name"] for d in integrated["devices"]] == ["reComputer Industrial J3011"]
+    # Evidence=verified filters out vendor-claimed HP compat edge while keeping manually confirmed Orin Nano link
+    verified = client.get("/api/industry/atlas", params={"evidence": "verified"}).json()
+    assert [d["name"] for d in verified["devices"]] == ["reComputer Industrial J3011"]
+    # Unlinked vendor-only case DAL-e Delivery is transparently surfaced in gaps (NOT silently dropped!)
+    assert [cs["name"] for cs in full["gaps"]["unlinked_cases"]] == ["DAL-e Delivery"]
+    # Topology for HP Engage One Pro attributes NPU vendor to Hailo (NOT HP!) and module vendor to HP
+    topo = client.get(f"/api/industry/topology/{pos_dev['id']}").json()
+    assert topo["track_b"]["vendor"]["name"] == "Hailo"
+    assert topo["track_b"]["module"]["vendor"] == "HP"
+
+
+def test_zero_hardcode_unknown_vendor_end_to_end(client, csrf):
+    """Verify a completely unseen vendor/chip/module/host/system/SDK/model works end-to-end with zero code/JSON edits."""
+    quote = (
+        "NovaSilicon (诺瓦芯) unveils NS-900 discrete NPU (48 TOPS INT8) on NS-900 M.2 module. "
+        "Helios IPC NovaBox X1 integrates SkyCore S5 (RISC-V host CPU) with NS-900 M.2 and RF-9000 Wi-Fi, "
+        "running NovaRT v1.0.0 (depends on NovaCompiler) and NovaDet for industrial defect inspection."
+    )
+    _, version = station.save_document(Source("NovaSilicon Launch", "https://example.invalid/novasilicon", quote, "网页原文"), None)
+    with db.transaction() as c:
+        station.save_document_chunk(c, version, 0, 0, None, "NovaSilicon Launch", quote)
+        chunk = c.execute("SELECT id FROM document_chunks WHERE version_id=?", (version,)).fetchone()[0]
+        nova = atlas.Node(kind="厂商", name="NovaSilicon")
+        nova_dup = atlas.Node(kind="厂商", name="NovaSilicon Ltd.")
+        helios = atlas.Node(kind="厂商", name="Helios IPC")
+        npu = atlas.Node(kind="芯片", name="NS-900", brand="NovaSilicon", category="独立 AI 加速器")
+        npu_bin = atlas.Node(kind="芯片", name="NS-900L", brand="NovaSilicon", category="独立 AI 加速器")
+        cpu = atlas.Node(kind="芯片", name="SkyCore S5", brand="SkyCore", category="主控处理器")
+        wifi = atlas.Node(kind="芯片", name="RF-9000", brand="RadioCorp", category="外设与连接芯片")
+        mod = atlas.Node(kind="加速模组", name="NS-900 M.2", brand="NovaSilicon")
+        box = atlas.Node(kind="整机", name="NovaBox X1", brand="Helios IPC")
+        sw = atlas.Node(kind="软件", name="NovaRT", category="运行时")
+        sw_ver = atlas.Node(kind="软件版本", name="v1.0.0")
+        compiler = atlas.Node(kind="软件", name="NovaCompiler", category="编译器")
+        model = atlas.Node(kind="模型", name="NovaDet", category="目标检测")
+        case = atlas.Node(kind="采用案例", name="NovaBox 光学质检产线")
+        for a, verb, b, details in [
+            (nova, "提供产品", npu, {}),
+            (nova, "提供产品", npu_bin, {}),
+            (helios, "提供产品", box, {}),
+            (mod, "搭载芯片", npu, {}),
+            (box, "包含组件", mod, {"interface": "M.2"}),
+            (box, "搭载芯片", cpu, {}),
+            (box, "包含组件", wifi, {"role": "板载WiFi"}),
+            (box, "设备类型", atlas.Node(kind="终端类型", name="工业计算机"), {}),
+            (cpu, "采用架构", atlas.Node(kind="计算架构", name="CPU"), {}),
+            (cpu, "规格", cpu, {"field": "架构", "value": "RISC-V 64-bit"}),
+            (npu, "规格", npu, {"field": "AI 算力", "value": "48 TOPS INT8"}),
+            (sw, "发布版本", sw_ver, {}),
+            (sw, "支持设备", npu, {}),
+            (sw, "依赖软件", compiler, {}),
+            (sw, "支持模型", model, {}),
+            (case, "案例设备", box, {}),
+            (case, "所属行业", atlas.Node(kind="行业领域", name="工业制造"), {}),
+        ]:
+            atlas.save(c, atlas.Assertion(source=a, predicate=verb, target=b, details=atlas.Details(**details), chunk_id=chunk, quote=quote))
+        # Also create an unmerged legal-suffix duplicate vendor to verify zero-hardcode duplicate detection
+        station.entity(nova_dup.kind, nova_dup.name, connection=c)
+
+    # 1. Duplicate vendor detection automatically proposes merging NovaSilicon <-> NovaSilicon Ltd.
+    review_cases = client.get("/map?view=review").context["cases"]
+    assert any(cs["issue"] == "疑似重复厂商待核对合并" and {cs["node"]["name"], cs["other"]["name"]} == {"NovaSilicon", "NovaSilicon Ltd."} for cs in review_cases)
+
+    # 2. Register bilingual + legal-suffix aliases dynamically via UI endpoint
+    nova_id = db.one("SELECT id FROM entities WHERE kind='厂商' AND name='NovaSilicon'")["id"]
+    for alias_txt in ("诺瓦芯", "NovaSilicon Ltd."):
+        stamp = client.get(f"/api/industry/entities/{nova_id}").json()["updated_at"]
+        resp = client.post("/api/industry/edits", data={
+            "csrf": csrf, "action": "alias", "id": nova_id, "alias": alias_txt, "stamp": stamp,
+        })
+        assert "厂商别名已更新" in resp.text
+    assert station.entity("厂商", "诺瓦芯") == nova_id
+    assert station.entity("厂商", "NovaSilicon Ltd.") == nova_id
+    assert "诺瓦芯" in client.get(f"/map/entity/{nova_id}").text
+
+    # 3. Mode 1/2 Sankey & Drilldown: exact original casing, NS-900 / 900L folded, RF-9000 excluded, RISC-V host filter detected!
+    atlas_disc = client.get("/api/industry/atlas").json()
+    assert [c["name"] for c in atlas_disc["chips"]] == ["NS-900 / 900L"]
+    assert atlas_disc["chips"][0]["vendor"] == "NovaSilicon"
+    assert atlas_disc["devices"][0]["name"] == "NovaBox X1"
+    assert atlas_disc["devices"][0]["vendor"] == "Helios IPC"
+    assert atlas_disc["devices"][0]["bucket_id"] == "ipc"
+    assert atlas_disc["devices"][0]["host_arch"] == "RISC-V"
+    assert atlas_disc["filter_options"]["hosts"] == ["RISC-V"]
+    assert any(g["group"] == "NovaSilicon 生态" for g in atlas_disc["filter_options"]["software_groups"])
+
+    # 4. Host mode cleanly isolates SkyCore S5
+    atlas_host = client.get("/api/industry/atlas", params={"chip_role": "host"}).json()
+    assert [c["name"] for c in atlas_host["chips"]] == ["SkyCore S5"]
+    assert atlas_host["chips"][0]["vendor"] == "Skycore" or atlas_host["chips"][0]["vendor"] == "SkyCore"
+
+    # 5. Mode 3 Topology separates Track A (SkyCore S5) & Track B (NovaSilicon -> NS-900 -> NS-900 M.2) + Software Dock
+    box_id = atlas_disc["devices"][0]["id"]
+    topo = client.get(f"/api/industry/topology/{box_id}").json()
+    assert topo["entity"]["vendor"] == "Helios IPC"
+    assert topo["track_a"]["host"]["name"] == "SkyCore S5"
+    assert topo["track_b"]["vendor"]["name"] == "NovaSilicon"
+    assert topo["track_b"]["chip"]["name"] == "NS-900"
+    assert topo["track_b"]["module"]["name"] == "NS-900 M.2"
+    assert {"NovaRT", "NovaCompiler"} <= {s["name"] for s in topo["dock"]["software"]}
+    assert [m["name"] for m in topo["dock"]["models"]] == ["NovaDet"]
+
+    # 6. Mode 4 Ecosystem propagates BOTH NovaRT AND its dependency NovaCompiler into NovaSilicon ecosystem!
+    eco = client.get("/api/industry/ecosystem").json()
+    sw_ecos = {s["name"]: s["ecosystem"] for s in eco["software"]["items"]}
+    assert sw_ecos["NovaRT"] == "NovaSilicon"
+    assert sw_ecos["NovaCompiler"] == "NovaSilicon"
+    assert eco["kpis"]["duplicate_vendor_groups"] == 0
+
+    # 7. Removing an alias works cleanly
+    stamp = client.get(f"/api/industry/entities/{nova_id}").json()["updated_at"]
+    rm_resp = client.post("/api/industry/edits", data={
+        "csrf": csrf, "action": "remove_alias", "id": nova_id, "alias": "诺瓦芯", "stamp": stamp,
+    })
+    assert "厂商别名已更新" in rm_resp.text
+
+
+def test_no_open_world_hardcoding_guardrail():
+    """Architectural guardrail: zero hardcoded vendor aliases, chip names, product names, or SDK prefixes in runtime code."""
+    from pathlib import Path
+    from researcher import atlas_catalog
+
+    assert "vendor_aliases" not in atlas.CATALOG
+    model_src = (Path(atlas.__file__).resolve().parent / "atlas_model.py").read_text(encoding="utf-8")
+    low_src = model_src.lower()
+    forbidden = (
+        "brand_display_fix", "chip_brand_prefixes", "host_chip_patterns", "edge_soc_patterns",
+        "discrete_npu_patterns", "non_chip_series_hints", "hailo", "deepx", "dx-m1",
+        "rk3588", "automower", "poweredge", "nvidia", "broadcom", "advantech", "supermicro",
+    )
+    found = [tok for tok in forbidden if tok in low_src]
+    assert found == [], f"atlas_model.py must not hardcode open-world instances: {found}"
+    for path in ("static/atlas.js", "templates/atlas.html"):
+        source = (Path(atlas.__file__).parent / path).read_text().lower()
+        assert not any(token in source for token in ("air-150", "ax8850", "ara240"))
+
+    sw_patterns = " ".join(pat.lower() for _, pat in atlas_catalog.SOFTWARE_RULES)
+    for tok in ("hailort", "dx_com", "dx_engine", "allsuite", "boto3"):
+        assert tok not in sw_patterns, f"atlas_catalog.SOFTWARE_RULES must not hardcode {tok}"

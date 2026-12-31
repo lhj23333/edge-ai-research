@@ -5,8 +5,6 @@ from . import atlas, db, station
 
 
 def upgrade(c):
-    c.executemany("INSERT OR IGNORE INTO taxonomy_terms(category,term) VALUES(?,?)",
-                  [(k, v) for k, values in atlas.CATALOG["terms"].items() for v in values])
     # 只追溯旧迁移实际改写过的发布关系。以原档案为单位核对所有发布方。
     grouped = defaultdict(set)
     for r in c.execute("""
@@ -79,16 +77,16 @@ def upgrade(c):
 
 SOFTWARE_RULES = (
     ("模型库", r"model[ _-]?zoo|model library|模型库"),
-    ("驱动", r"driver|dkms|驱动|^i915$|^xe$"),
+    ("驱动", r"driver|dkms|驱动"),
     ("固件", r"firmware|(?:^|[_-])fw$|固件"),
-    ("编译器", r"compil|编译|^dx[-_]com$"),
+    ("编译器", r"compil|编译"),
     ("量化工具", r"quantiz|量化"),
     ("BSP", r"\bbsp\b"),
-    ("SDK", r"\bsdk\b|allsuite|toolkit"),
-    ("运行时", r"runtime|[-_]rt$|hailort|dx_engine"),
-    ("推理框架", r"tensorflow|pytorch|openvino|tensorrt"),
+    ("SDK", r"\bsdk\b|suite|toolkit"),
+    ("运行时", r"runtime|(?:^|[_-])rt$"),
+    ("推理框架", r"tensorflow|pytorch|openvino|tensorrt|onnx"),
     ("开发工具", r"studio|monitor|composer|plugin|debug"),
-    ("系统依赖", r"^lib|^python|^glibc|^numpy|^opencv|^boto3|^gstreamer|^pygobject|^ubuntu|^linux"),
+    ("系统依赖", r"^lib|^python|^glibc|^numpy|^opencv|^gstreamer|^ubuntu|^linux|^debian"),
 )
 MODEL_RULES = (
     ("目标检测", r"yolo|detect|ssd[-_]"),
@@ -98,13 +96,21 @@ MODEL_RULES = (
     ("多模态推理", r"^clip\b|llava|[-_]vl"),
     ("语言模型", r"llama|gemma|qwen|gpt"),
 )
-STAGES = {"批量量产": "商业采用", "正式销售": "商业采用", "规模部署": "商业采用",
-          "技术验证": "技术验证", "客户试点": "技术验证", "产品集成": "集成项目",
-          "联合开发": "集成项目", "目标市场": "目标市场"}
+VENDOR_SUFFIX_RE = re.compile(
+    r"(?i)(?:[\s,.-]+(?:inc\.?|ltd\.?|llc\.?|corp\.?|corporation|co\.?,?\s*ltd\.?|gmbh|"
+    r"technologies|technology|semiconductors?|electronics|systems?|robotics|ai))+$"
+)
+# 同一案例有多条进展时，档案与地图按同一优先顺序选择阶段。
+STAGES = {
+    "批量量产": "商业采用", "正式销售": "商业采用", "规模部署": "商业采用",
+    "产品集成": "集成项目", "联合开发": "集成项目",
+    "技术验证": "技术验证", "客户试点": "技术验证", "合作意向": "技术验证",
+    "开发套件": "开发示例", "目标市场": "目标市场",
+}
 
 
 def label_versions(rows):
-    versions = {n["id"]: n for n in rows if n["kind"] == "软件版本" and not n.get("count")}
+    versions = {n["id"]: n for n in rows if n["kind"] == "软件版本"}
     if not versions:
         return
     for row in db.query(f"""SELECT v.version_id,min(s.name) name FROM ({station.VERSION_OWNERS}) v
@@ -113,18 +119,29 @@ def label_versions(rows):
         versions[row["version_id"]]["software_name"] = row["name"]
 
 
-def classifications():
+def _evidence_params(fact_ids, grades):
+    return {
+        "ids": station.encode(sorted(fact_ids)) if fact_ids is not None else None,
+        "grades": station.encode(sorted(grades)) if grades is not None else None,
+    }
+
+
+def classifications(fact_ids=None, *, grades=None):
     """人工分类优先，其余结果随有效证据变化，不作为新事实发布。"""
+    params = _evidence_params(fact_ids, grades)
     result = {r["entity_id"]: (r["category"], "人工分类") for r in db.query("SELECT * FROM entity_classifications")}
     for row in db.query("""SELECT CASE m.side WHEN 'subject' THEN f.subject ELSE f.object END node,
         min(category) category FROM entity_mentions m JOIN current_facts f ON f.id=m.fact_id
         JOIN live_evidence v USING(fact_id,claim_id,chunk_id) WHERE category!=''
-        GROUP BY node HAVING count(DISTINCT category)=1"""):
+        AND (:ids IS NULL OR f.id IN (SELECT value FROM json_each(:ids)))
+        AND (:grades IS NULL OR v.grade IN (SELECT value FROM json_each(:grades)))
+        GROUP BY node HAVING count(DISTINCT category)=1""", params):
         result.setdefault(row["node"], (row["category"], "原文提取"))
     stages = defaultdict(set)
-    for row in db.query("""SELECT subject,predicate,target FROM current_facts WHERE
+    for row in db.query("""SELECT subject,predicate,target FROM current_facts
+            WHERE (:ids IS NULL OR id IN (SELECT value FROM json_each(:ids))) AND (
             (source_kind='采用案例' AND predicate='商业进展') OR
-            (source_kind='模型' AND predicate='执行任务')"""):
+            (source_kind='模型' AND predicate='执行任务'))""", params):
         if row["predicate"] == "执行任务":
             result.setdefault(row["subject"], (row["target"], "执行任务"))
         else:
@@ -136,9 +153,11 @@ def classifications():
                 break
     for row in db.query("""SELECT f.subject FROM current_facts f JOIN live_evidence v ON f.id=v.fact_id
             JOIN documents d ON d.id=v.document_id WHERE f.source_kind='采用案例'
-            GROUP BY f.subject HAVING min(lower(d.title) LIKE '%manual%' OR d.title LIKE '%教程%')"""):
+            AND (:ids IS NULL OR f.id IN (SELECT value FROM json_each(:ids)))
+            AND (:grades IS NULL OR v.grade IN (SELECT value FROM json_each(:grades)))
+            GROUP BY f.subject HAVING min(lower(d.title) LIKE '%manual%' OR d.title LIKE '%教程%')""", params):
         result.setdefault(row["subject"], ("开发示例", "手册来源推断"))
-    for row in db.query("""SELECT id,kind,name FROM entities WHERE state='active' AND kind IN ('软件','模型','采用案例')"""):
+    for row in db.query("""SELECT id,kind,name FROM entities WHERE state='active' AND kind IN ('软件','模型','采用案例','芯片','产品系列')"""):
         rules = {"软件": SOFTWARE_RULES, "模型": MODEL_RULES}.get(row["kind"], ())
         for label, pattern in rules:
             if re.search(pattern, row["name"], re.I):
@@ -146,30 +165,26 @@ def classifications():
                 break
         result.setdefault(row["id"], ("待分类", "缺少分类依据"))
     for row in db.query(f"""SELECT version_id,min(software_id) owner FROM ({station.VERSION_OWNERS})
-            GROUP BY version_id HAVING count(DISTINCT software_id)=1"""):
-        result[row["version_id"]] = (result[row["owner"]][0], f"所属软件 #{row['owner']}")
+            WHERE :ids IS NULL OR fact_id IN (SELECT value FROM json_each(:ids))
+            GROUP BY version_id HAVING count(DISTINCT software_id)=1""", params):
+        if row["owner"] in result:
+            result[row["version_id"]] = (result[row["owner"]][0], f"所属软件 #{row['owner']}")
     for r in db.query("SELECT entity_id FROM entity_identifiers WHERE kind='软件版本'"):
         result.setdefault(r["entity_id"], ("待分类","所属软件待核实"))
     return result
 
 
-def products():
-    rows = db.query("""SELECT e.*,e.entity_id id FROM entity_identifiers e WHERE
-        kind IN (SELECT value FROM json_each(?)) AND entity_id IN (
-            SELECT subject FROM current_facts UNION SELECT object FROM current_facts)""",
-        (station.encode(sorted(atlas.PRODUCTS | {"产品型号", "产品系列"})),))
-    return {n["id"]: n for n in rows}
-
-
-def model_key(node):
+def model_key(node, vendor_map):
     brand = node["brand"]
-    return atlas.VENDORS.get(brand, brand), node["kind"], node["normalized_name"]
+    return vendor_map.get(brand, brand), node["kind"], node["normalized_name"]
 
 
-def variant_links(nodes):
+def variant_links(nodes, vendor_map, *, fact_ids=None, grades=None):
     """目录关联保留双方证据，与明确发布的关系分开。"""
     links = {}
-    for r in db.query("SELECT * FROM product_variants"):
+    params = _evidence_params(fact_ids, grades)
+    for r in db.query("""SELECT * FROM product_variants
+            WHERE :ids IS NULL OR fact_id IN (SELECT value FROM json_each(:ids))""", params):
         links[r["parent_id"], r["child_id"]] = (r["predicate"], [r["fact_id"]], "已发布")
     sizes = defaultdict(dict)
     parts = defaultdict(list)
@@ -177,7 +192,9 @@ def variant_links(nodes):
             json_extract(details,'$.value') value,v.chunk_id,v.excerpt,v.version_id
             FROM current_facts f JOIN live_evidence v ON f.id=v.fact_id
             WHERE f.predicate='规格' AND json_extract(details,'$.field') IN
-            ('模组规格','板长','外形规格','内存容量','内存','可订购料号')"""):
+            ('模组规格','板长','外形规格','内存容量','内存','可订购料号')
+            AND (:ids IS NULL OR f.id IN (SELECT value FROM json_each(:ids)))
+            AND (:grades IS NULL OR v.grade IN (SELECT value FROM json_each(:grades)))""", params):
         n = nodes.get(r["subject"])
         if not n or not n["brand"]:
             continue
@@ -193,12 +210,12 @@ def variant_links(nodes):
         for size, evidence in entries.items():
             if not parent["variant"] and len(entries) > 1:
                 for j, child in nodes.items():
-                    if model_key(parent) == model_key(child) and child["variant"] == size and size in sizes.get(j, {}):
+                    if model_key(parent, vendor_map) == model_key(child, vendor_map) and child["variant"] == size and size in sizes.get(j, {}):
                         links.setdefault((i,j), ("具有变体", [evidence[0]["id"], sizes[j][size][0]["id"]], "规格对应"))
             if parent["variant"] != size:
                 continue
             for j, part in parts.items():
-                if i == j or model_key(parent)[:2] != model_key(nodes[j])[:2]:
+                if i == j or model_key(parent, vendor_map)[:2] != model_key(nodes[j], vendor_map)[:2]:
                     continue
                 for board in evidence:
                     for sku in sizes.get(j, {}).get(size, []):
@@ -213,51 +230,29 @@ def variant_links(nodes):
     return links
 
 
-def directory(center):
-    nodes = products()
-    links = variant_links(nodes)
-    node = nodes.get(center)
-    vendor = db.one("SELECT * FROM entities WHERE id=? AND kind='厂商'", (center,))
-    if vendor:
-        with db.open_database() as c:
-            names = atlas.vendor_names(c)
-        key = names.get(vendor["normalized_name"], vendor["normalized_name"])
-        members = {i for i, n in nodes.items() if names.get(n["brand"], n["brand"]) == key}
-        supplied = {r["object"] for r in db.query(
-            "SELECT object FROM current_facts WHERE subject=? AND predicate='提供产品'", (center,))}
-        members.update(supplied.intersection(nodes))
-        members.update(r["subject"] for r in db.query(
-            "SELECT subject FROM current_facts WHERE object=? AND predicate='品牌归属'", (center,))
-            if r["subject"] in nodes)
-    elif node:
-        supplied = set()
-        members = {i for i,n in nodes.items() if model_key(n) == model_key(node)} if node["brand"] else {center}
-        # 展示同一产品下的全部板长和料号，不跨系列引入其他型号。
-        while True:
-            prior = len(members)
-            for (a,b), (verb, _, _) in links.items():
-                if verb != "属于系列" and (a in members or b in members):
-                    members.update((a,b))
-            if len(members) == prior:
-                break
-        members.update(i for pair in links if center in pair for i in pair)
-    else:
+def variant_ids(center, nodes, links, vendor_map):
+    # 目录与拓扑复用已筛选的档案和关联。直接相邻的系列只列一次，不继续追溯同系列其他型号。
+    if center not in nodes:
         return []
-    groups = defaultdict(list)
-    for i in sorted(members):
-        n = nodes[i]
-        n["supply"] = i in supplied
-        n["related"] = []
-        for (a,b), (verb, facts, basis) in links.items():
-            if i in (a,b):
-                other = nodes[b if i == a else a]
-                n["related"].append(dict(id=other["id"], name=other["name"], variant=other["variant"],
-                                         basis=basis, predicate=verb, outgoing=i==a, facts=facts))
-        groups[model_key(n) if n["brand"] else (i,)].append(n)
-    return sorted(groups.values(), key=lambda g: (not any(n["supply"] for n in g),g[0]["kind"],g[0]["name"]))
+    node = nodes[center]
+    key = model_key(node, vendor_map)
+    members = {i for i, n in nodes.items() if model_key(n, vendor_map) == key} if node["brand"] else {center}
+    neighbors = defaultdict(set)
+    for (a, b), (verb, _, _) in links.items():
+        if verb != "属于系列":
+            neighbors[a].add(b)
+            neighbors[b].add(a)
+    pending = list(members)
+    while pending:
+        for other in neighbors[pending.pop()] - members:
+            members.add(other)
+            pending.append(other)
+    members.update(i for pair in links if center in pair for i in pair)
+    return sorted((members & nodes.keys()) - {center})
 
 
 OVERLAP = "同一设备同时引用通用型号和明确变体"
+VENDOR_REVIEW = "疑似重复厂商待核对合并"
 
 
 def decide(c, case, decision, reason):
@@ -275,10 +270,12 @@ def decide(c, case, decision, reason):
 def component_overlaps():
     """只有同一设备、同一片段且原文明示变体时才合并展示。"""
     groups = defaultdict(list)
+    with db.open_database() as c:
+        names = atlas.vendor_names(c)
     for r in db.query("""SELECT f.id,f.subject,f.object,e.brand,e.kind,e.normalized_name,e.variant,
             v.chunk_id,v.excerpt,f.details FROM current_facts f JOIN entities e ON f.object=e.id
             JOIN live_evidence v ON v.fact_id=f.id WHERE f.predicate='包含组件' AND e.brand!=''"""):
-        groups[r["subject"], model_key(r), r["chunk_id"], r["details"]].append(r)
+        groups[r["subject"], model_key(r, names), r["chunk_id"], r["details"]].append(r)
     seen = set()
     decisions = {r["case_key"]: r["decision"] for r in db.query("SELECT case_key,decision FROM review_cases")}
     for records in groups.values():
@@ -337,10 +334,11 @@ def cases():
             LEFT JOIN ({station.VERSION_OWNERS}) s ON s.version_id=e.id
             WHERE e.kind='软件版本' GROUP BY e.id HAVING owners!=1"""):
         record("版本存在多个所属软件" if r["owners"] else "缺少所属软件", r["id"], predicate="" if r["owners"] else "发布版本")
-    for r in db.query("""WITH used AS (SELECT subject id FROM current_facts UNION SELECT object FROM current_facts)
-            SELECT DISTINCT a.id series,b.id other FROM entities a JOIN entities b
+    for r in db.query(f"""WITH used AS (SELECT subject id FROM current_facts UNION SELECT object FROM current_facts),
+            candidates AS ({atlas.REVIEW_ENTITIES})
+            SELECT DISTINCT a.id series,b.id other FROM candidates a JOIN candidates b
             ON b.normalized_name=a.normalized_name AND a.id!=b.id AND b.kind IN ('芯片','加速卡','加速模组')
-            AND (a.brand=b.brand OR a.brand='' OR b.brand='') AND b.state='active'
+            AND (a.vendor=b.vendor OR a.vendor='' OR b.vendor='') AND b.state='active'
             WHERE a.kind='产品系列' AND a.state='active'
             AND a.id IN (SELECT id FROM used) AND b.id IN (SELECT id FROM used)
             AND NOT EXISTS (SELECT 1 FROM facts f WHERE f.predicate='属于系列' AND f.object=a.id AND f.subject=b.id
@@ -349,16 +347,18 @@ def cases():
             (SELECT 1 FROM current_facts f WHERE f.predicate='属于系列' AND f.object=a.id AND f.subject=b.id)
             AND NOT EXISTS (SELECT 1 FROM fact_revisions WHERE entity_id=a.id AND action IN ('distinct','separate'))"""):
         record("同名系列与具体产品的归属待核实", r["series"], r["other"], predicate="属于系列")
+    # 名称相似只提示复核，不能据此自动合并。
+    vendor_stems = defaultdict(list)
+    distinct = {row["entity_id"] for row in db.query(
+        "SELECT DISTINCT entity_id FROM fact_revisions WHERE action IN ('distinct','separate')")}
+    for n in nodes.values():
+        if n["kind"] == "厂商" and n["entity_id"] not in distinct:
+            stem = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", VENDOR_SUFFIX_RE.sub("", n["name"]).lower())
+            if len(stem) >= 2:
+                vendor_stems[stem].append(n["entity_id"])
+    for vids in vendor_stems.values():
+        if len(vids) > 1:
+            vids.sort()
+            for other in vids[1:]:
+                record(VENDOR_REVIEW, vids[0], other)
     return result
-
-
-def quality():
-    counts = defaultdict(int)
-    for r in cases():
-        if r["decision"] == "open":
-            counts[r["issue"]] += 1
-    stats = db.one("""SELECT count(*) relations,sum(fact_count) facts,
-            count(*) FILTER (WHERE fact_count>1) multiple,
-            count(*) FILTER (WHERE condition_count>1) qualified FROM canonical_relations""")
-    stats["reviews"] = counts
-    return stats

@@ -67,10 +67,10 @@
   </section>
 {% else %}
   <section class="panel stack">
-    <div class="panel-head"><h2>{{ options.group or views[view] }} · {{ data.total }}</h2><a href="?view={{ view }}">清除筛选</a></div>
+    <div class="panel-head"><h2>{{ views[view] }} · {{ data.total }}</h2><a href="?view={{ view }}">清除筛选</a></div>
     <form class="industry-fields">
       {% if view=='compare' %}{% for row in comparison['items'] %}<input type="hidden" name="id" value="{{ row.id }}">{% endfor %}{% endif %}
-      <input type="hidden" name="view" value="{{ view }}"><input type="hidden" name="group" value="{{ options.group }}">
+      <input type="hidden" name="view" value="{{ view }}">
       <label>搜索档案与关联<input name="q" value="{{ options.q }}" placeholder="厂商、型号、场景或参数"></label>
       {% for key,title,values in [('kind','类别',kinds),('predicate','关系',catalog.relations),('grade','证据来源',['人工核对','厂商宣称','客户确认','合作方确认','独立实测','媒体转述'])] %}
       <label>{{ title }}<select name="{{ key }}"><option value="">全部</option>{% for v in values %}<option {{ 'selected' if options[key]==v }}>{{ v }}</option>{% endfor %}</select></label>
@@ -83,7 +83,7 @@
     {% set selected=comparison['items']|map(attribute='id')|list %}
     <form class="panel stack" data-compare-picker>
       <input type="hidden" name="view" value="compare">
-      <div class="panel-head"><h2>选择产品、部署方案或厂商</h2><span data-compare-count></span><button class="button primary">对比</button></div>
+      <div class="panel-head"><h2>选择产品、软件、部署方案或厂商</h2><span data-compare-count></span><button class="button primary">对比</button></div>
       <div class="product-options">
       {% for n in comparison['items'] + data['items'] %}
         {% if loop.index<=selected|length or n.id not in selected %}
@@ -98,7 +98,7 @@
     <tbody>{% for key,cells in comparison.matrix.items() %}<tr><th>{{ key }}{% if key in comparison.comparable %}<small>{{ "条件一致" if comparison.comparable[key] else comparison.reasons[key] }}</small>{% endif %}</th>{% for cell in cells %}{% set node_id=selected[loop.index0] %}<td>
       {% for f in cell %}<div class="compare-value">{{ f.source if f.object==node_id and f.predicate!='规格' else f.target if f.predicate!='规格' }} {{ detail(f.details) }}
         {% if f.conflict %}<strong>存在冲突</strong>{% endif %}
-        {% for fid in f.facts or [f.id] %}<a href="/map/fact/{{ fid }}">依据 #{{ fid }}</a>{% endfor %}</div>{% else %}—{% endfor %}
+        {% for fid in f.facts %}<a href="/map/fact/{{ fid }}">依据 #{{ fid }}</a>{% endfor %}</div>{% else %}—{% endfor %}
     </td>{% endfor %}</tr>{% endfor %}</tbody></table></div></section>
     {% endif %}
   {% else %}

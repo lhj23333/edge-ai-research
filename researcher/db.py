@@ -64,13 +64,14 @@ def verify(connection, *, versions=(SCHEMA_VERSION,)):
 
 
 def migrate(connection):
-    from .atlas import initialize_catalog, reconcile_vendors
+    from .atlas import ensure_catalog_terms, initialize_catalog, reconcile_vendors
     from .specs import ensure_policy
     from .station import repair_catalog
 
     version = connection.execute("PRAGMA user_version").fetchone()[0]
     if version == SCHEMA_VERSION:
         with connection:
+            ensure_catalog_terms(connection)
             ensure_policy(connection)
         return
     if version and version not in SUPPORTED_VERSIONS:
@@ -87,7 +88,9 @@ def migrate(connection):
         connection.executescript("BEGIN IMMEDIATE;\n" + "\n".join(scripts))
         if not version:
             initialize_catalog(connection)
-        elif version == 15:
+        else:
+            ensure_catalog_terms(connection)
+        if version == 15:
             repair_catalog(connection)
             reconcile_vendors(connection)
         if version in (15, 16):

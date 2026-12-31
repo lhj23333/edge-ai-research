@@ -14,7 +14,9 @@ from playwright.sync_api import expect, sync_playwright
 ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / ".work"
 URL = "http://127.0.0.1:18765"
-PAGES = ("/", "/updates", "/map", "/map?view=vendor", "/map?view=compare", "/map?view=sources", "/map?view=review", "/map?view=market", "/map?view=deployment", "/evidence", "/questions", "/research",
+PAGES = ("/", "/updates", "/map", "/map?view=sankey", "/map?view=drilldown", "/map?view=topology",
+         "/map?view=ecosystem", "/map?view=compare", "/map?view=sources", "/map?view=review", "/map?view=missing",
+         "/evidence", "/questions", "/research",
          "/briefings", "/evidence?view=documents", "/personal", "/watchlist", "/settings", "/tasks", "/topics", "/library",
          "/admin/sources", "/admin/funnel", "/admin/eval")
 
@@ -71,7 +73,9 @@ def check_browser(arguments, environment):
                         assert active_page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), (width, path)
                         if path == "/map":
                             assert page.request.get(base_url + "/api/industry/overview").ok
-                            assert page.locator(".industry-groups a").count() == 6
+                            assert page.request.get(base_url + "/api/industry/atlas").ok
+                            assert page.request.get(base_url + "/api/industry/ecosystem").ok
+                            assert page.locator("#mode-tabs .mode-tab").count() == 4
                         if path.startswith("/questions?") and "action=" in path:
                             assert page.locator("textarea[name='main_question']").input_value()
                             assert page.locator("input[name='note_id']:checked").count() == 0
@@ -90,6 +94,7 @@ def check_browser(arguments, environment):
             page.get_by_role("button", name="加入关注").click()
             assert page.get_by_text("专题 · 独立 AI 加速器领域概览").count() >= 1
             page.goto(URL + "/map")
+            page.locator("#atlas-manage summary").click()
             page.locator("a[href^='/knowledge/']").first.click()
             page.get_by_text("写个人批注").click()
             page.locator("form[action='/annotations'] textarea[name='body']").fill("希望持续核查软件迁移对产品竞争力的影响。")
@@ -168,7 +173,7 @@ def check_event_and_map(page):
     assert submitted.value.status == 303
     expect(page.get_by_role("alert")).to_have_text("请在设置中添加并选择模型配置")
 
-    page.goto(URL + "/map?view=vendor")
+    page.goto(URL + "/map?view=missing")
     page.get_by_role("link", name="Hailo", exact=True).click()
     expect(page.get_by_role("heading", name="Hailo", exact=True)).to_be_visible()
 

@@ -1,6 +1,6 @@
 from collections import defaultdict
 
-from . import atlas, atlas_catalog, db, station
+from . import atlas_catalog, db, station
 
 SECTIONS = {
     "测试条件": ("测试", "批量", "batch", "benchmark", "测试环境"),
@@ -44,51 +44,18 @@ def section(field):
     return next((name for name, words in SECTIONS.items() if any(w in field.casefold() for w in words)), "其他参数")
 
 
-def key_specs(kind, specs):
-    # 概览优先覆盖该形态的主要参数，完整数值与条件保留在规格表。
-    priority = ["算力", "性能", "CPU", "GPU", "内存", "存储", "接口", "功耗", "尺寸"]
-    if kind in atlas.COMPONENTS:
-        priority = ["整机", "算力", "性能", "接口要求", "内存", "M.2", "USB", "HDMI", "以太网", "功耗", "输入电压", "尺寸"]
-    elif kind in {"软件", "软件版本", "模型"}:
-        priority = ["类型", "类别", "版本", "操作系统", "支持", "依赖"]
-    rows = [r for name in ORDER for r in specs[name] if "field" in r]
-    chosen = {}
-    for word in priority:
-        match = next((r for r in rows if word in r["field"] and r["field"] not in chosen), None)
-        if match:
-            chosen[match["field"]] = match
-    for row in rows:
-        chosen.setdefault(row["field"], row)
-    return list(chosen.values())[:7]
-
-
-def aliases(item):
-    names = [a["name"] for a in item["aliases"]]
-    names.extend(r["name"] for r in db.query("""SELECT a.name FROM entity_aliases a JOIN entities e ON e.id=a.entity_id
-        WHERE coalesce(e.canonical_entity_id,e.id)=?""", (item["id"],)))
-    if item["kind"] == "厂商":
-        for brand, others in atlas.CATALOG.get("vendor_aliases", {}).items():
-            if item["normalized_name"] in {station.entity_key(n) for n in [brand, *others]}:
-                names.extend([brand, *others])
-    return list(dict.fromkeys(n for n in names if n != item["name"]))
-
-
 def organize(item):
     identifier = item["id"]
-    groups = defaultdict(dict)
-    attributes, components, overview = [], [], []
+    relations = []
     specs = defaultdict(list)
-    peers = {r["id"]: r for r in db.query("""SELECT id,name,kind,brand,variant,
-        count(*) OVER (PARTITION BY kind,normalized_name)>1 distinguish FROM entities
-        WHERE id IN (SELECT value FROM json_each(?))""",
-        (station.encode(sorted({i for f in item["facts"] for i in (f["subject"], f["object"])})),))}
-    atlas_catalog.label_versions([item, *(p for p in peers.values() if p["id"] != identifier)])
+    peer_ids = {i for f in item["facts"] for i in (f["subject"], f["object"])}
+    peers = {r["id"]: r for r in db.query("""SELECT id,name,kind,brand,variant FROM entities
+        WHERE id IN (SELECT value FROM json_each(?))""", (station.encode(sorted(peer_ids)),))}
+    atlas_catalog.label_versions(peers.values())
     aggregated = {}
     documents = defaultdict(set)
-    for row in db.query("""SELECT ev.fact_id,v.document_id FROM fact_evidence ev JOIN claims c ON ev.claim_id=c.id
-            JOIN document_versions v ON v.id=c.document_version_id JOIN documents d ON d.id=v.document_id
-            WHERE ev.verdict='支持' AND v.content_hash=d.content_hash AND c.verification!='人工核对发现不符'
-            AND ev.fact_id IN (SELECT value FROM json_each(?))""",(station.encode([f["id"] for f in item["facts"]]),)):
+    for row in db.query("""SELECT fact_id,document_id FROM live_evidence
+            WHERE fact_id IN (SELECT value FROM json_each(?))""", (station.encode([f["id"] for f in item["facts"]]),)):
         documents[row["fact_id"]].add(row["document_id"])
     for f in item["facts"]:
         if f.get("shown_with"):
@@ -97,7 +64,7 @@ def organize(item):
         other = peers[f["object"] if outgoing else f["subject"]]
         verb, detail = f["predicate"], f["details"]
         if verb == "规格":
-            specs[section(detail["field"])].append(dict(fact=f["id"], facts=f["facts"], sources=f["sources"],
+            specs[section(detail["field"])].append(dict(facts=f["facts"], sources=f["sources"],
                                                         conflict=f["conflict"], **detail))
             continue
         if verb == "包含组件":
@@ -106,9 +73,7 @@ def organize(item):
                 label = "加速组件" if other["kind"] in {"加速卡", "加速模组"} else other["kind"]
         else:
             label = LABELS[verb][0 if outgoing else 1]
-        if other["kind"] == "采用案例" and f.get("case_category"):
-            label = f["case_category"]
-        entry = {"fact": f["id"], "label": label, "peer": other, "predicate": verb, "details": detail, "outgoing": outgoing}
+        entry = {"label": label, "peer": other, "predicate": verb, "details": detail, "outgoing": outgoing}
         key = verb, other["id"], outgoing, station.encode(detail), f.get("related_fact")
         if key in aggregated:
             prior = aggregated[key]
@@ -123,32 +88,15 @@ def organize(item):
             entry["review"] = ("已确认同一组件，合并显示两条依据" if f.get("variant_confirmed")
                                else "同一片段也引用通用型号，变体待核对")
         aggregated[key] = entry
-        overview.append(entry)
-        if atlas.on_canvas(f) or "软件版本" in (f["source_kind"], f["target_kind"]):
-            member = groups[f["branch"]].setdefault(other["id"], dict(**other, relations=[]))
-            member["relations"].append(entry)
-        else:
-            attributes.append(entry)
-        if outgoing and verb in COMPONENTS:
-            components.append(entry)
+        if verb not in {"承担角色", "采用架构", "设备类型", "执行任务", "商业进展"}:
+            relations.append(entry)
         if verb in SOFTWARE:
             specs["软件支持"].append(entry)
         elif verb == "兼容设备" or verb in COMPONENTS or verb == "采用方案" or detail.get("interface"):
             specs["兼容与部署"].append(entry)
         elif verb == "采用架构":
             specs["计算性能"].append(entry)
-    if components:
-        # 仅沿已经确认的组件关系展示其芯片，保留中间组件的名称。
-        parts = {c["peer"]["id"]: c for c in components if c["predicate"] == "包含组件"}
-        for chip in db.query("""SELECT subject,id AS fact,object AS id,target AS name,target_kind AS kind
-                FROM current_facts WHERE predicate='搭载芯片' AND subject IN (SELECT value FROM json_each(?))""",
-                (station.encode(list(parts)),)):
-            parts[chip["subject"]].setdefault("chips", []).append(chip)
-    # 同一字段在不同条件下分别列出，始终保留可核对的事实编号。
-    priority = ["产业角色", "所属系列", "计算架构", "核心板", "核心芯片", "加速组件", "参与厂商",
-                "采用产品", "软件版本", "相关产品", "软件产品", "商业阶段", "应用方向", "兼容平台", "兼容组件"]
-    overview.sort(key=lambda e: priority.index(e["label"]) if e["label"] in priority else len(priority))
-    return dict(item, alias_names=aliases(item), attributes=attributes, components=components, overview=overview,
-                key_specs=key_specs(item["kind"], specs),
-                specifications=[{"name": name, "rows": specs[name]} for name in ORDER if specs[name]],
-                groups=[{"name": k, "count": len(v), "members": list(v.values())} for k, v in groups.items()])
+    return {
+        "relations": relations,
+        "specifications": [{"name": name, "rows": specs[name]} for name in ORDER if specs[name]],
+    }

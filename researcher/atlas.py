@@ -1,6 +1,7 @@
 import datetime
 import json
 import re
+from contextlib import nullcontext
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -14,16 +15,10 @@ from .industry import INDUSTRY
 CATALOG = json.loads((INDUSTRY / "taxonomy.json").read_text())
 GROUPS = CATALOG["groups"]
 KINDS = {kind for group in GROUPS.values() for kind in group}
-ATTRIBUTE_KINDS = {"产业角色", "计算架构", "软件版本", "终端类型", "AI任务", "商业阶段"}
-ATTRIBUTE_RELATIONS = {"规格", "承担角色", "采用架构", "设备类型", "执行任务", "商业进展"} | station.VERSION_RELATIONS
 Kind = Literal[tuple(sorted(KINDS))]
 COMPONENTS = set(GROUPS["模组与板卡"]) | {"整机", "开发套件"}
 PRODUCTS = COMPONENTS | {"芯片"}
-VENDORS = {
-    station.entity_key(name): station.entity_key(vendor)
-    for vendor, aliases in CATALOG.get("vendor_aliases", {}).items()
-    for name in [vendor, *aliases]
-}
+COMPARABLE_KINDS = PRODUCTS | {"部署方案", "厂商", "软件"}
 
 
 def metric_key(field):
@@ -37,30 +32,37 @@ def metric(field):
     return METRICS.get(metric_key(field), field.strip())
 
 
-def on_canvas(fact):
-    return (fact["predicate"] not in ATTRIBUTE_RELATIONS
-            and fact["source_kind"] not in ATTRIBUTE_KINDS and fact["target_kind"] not in ATTRIBUTE_KINDS)
+def can_compare(kind, has_facts):
+    return kind in COMPARABLE_KINDS and bool(has_facts)
+
+
+# 只有能唯一确定主厂商的名称才参与身份匹配。查询与写入共用这份映射。
+VENDOR_NAMES = """
+    SELECT alias,min(canonical) canonical FROM (
+        SELECT e.normalized_name alias,m.normalized_name canonical
+        FROM entities e JOIN entities m ON m.id=e.canonical_entity_id
+        WHERE e.kind='厂商'
+        UNION ALL SELECT a.normalized_name,m.normalized_name FROM entity_aliases a JOIN entities e ON e.id=a.entity_id
+        JOIN entities m ON m.id=coalesce(e.canonical_entity_id,e.id) WHERE e.kind='厂商'
+    ) GROUP BY alias HAVING count(DISTINCT canonical)=1"""
+REVIEW_ENTITIES = f"""
+    SELECT e.id,e.kind,e.name,e.normalized_name,e.brand,e.variant,e.state,e.updated_at,
+        coalesce(v.canonical,e.brand) vendor
+    FROM entities e LEFT JOIN ({VENDOR_NAMES}) v ON v.alias=e.brand
+    WHERE e.state!='archived' AND e.canonical_entity_id IS NULL"""
 
 
 def vendor_names(connection):
-    # 人工合并的厂商和已登记的别名也适用于产品品牌。
-    names = VENDORS.copy()
-    aliases = {}
-    for name, canonical in connection.execute("""
-        SELECT e.normalized_name,m.normalized_name FROM entities e JOIN entities m ON m.id=e.canonical_entity_id
-        WHERE e.kind='厂商'
-        UNION SELECT a.normalized_name,m.normalized_name FROM entity_aliases a JOIN entities e ON e.id=a.entity_id
-        JOIN entities m ON m.id=coalesce(e.canonical_entity_id,e.id) WHERE e.kind='厂商'
-    """):
-        aliases.setdefault(name, set()).add(VENDORS.get(canonical, canonical))
-    for name, candidates in aliases.items():
-        if name in names:
-            candidates.add(names[name])
-        if len(candidates) == 1:
-            names[name] = next(iter(candidates))
-        else:
-            names.pop(name, None)
-    return names
+    return dict(connection.execute(VENDOR_NAMES))
+
+
+def brand_conflict(first, second, connection):
+    first, second = map(station.entity_key, (first, second))
+    if not first or not second or first == second:
+        return False
+    with (db.open_database() if connection is None else nullcontext(connection)) as c:
+        names = vendor_names(c)
+    return names.get(first, first) != names.get(second, second)
 
 
 def merge_entity(c, row, target):
@@ -82,29 +84,80 @@ def can_merge(c, identifier, target):
     """, (identifier, target, identifier, target, identifier)).fetchone()
 
 
-def reconcile_vendors(c):
+def reconcile_vendors(c, *, vendor=None):
     # 只合并已知厂商别名及其同类别、同型号、同版本产品。人工分离优先。
     names = vendor_names(c)
     groups = {}
     for row in c.execute("""
         SELECT * FROM entities WHERE state!='archived' AND canonical_entity_id IS NULL
-        AND (kind='厂商' OR brand!='') AND id NOT IN
+        AND ((? IS NULL AND kind='厂商') OR brand!='') AND id NOT IN
         (SELECT entity_id FROM fact_revisions WHERE action IN ('separate','distinct') AND entity_id IS NOT NULL)
-        ORDER BY id
-    """).fetchall():
-        vendor = row["normalized_name"] if row["kind"] == "厂商" else row["brand"]
-        key = (row["kind"], names.get(vendor, vendor), row["variant"],
+        ORDER BY CASE WHEN brand=? THEN 0 ELSE 1 END,id
+    """, (vendor, vendor)).fetchall():
+        brand = row["normalized_name"] if row["kind"] == "厂商" else row["brand"]
+        canonical = names.get(brand, brand)
+        if vendor is not None and canonical != vendor:
+            continue
+        key = (row["kind"], canonical, row["variant"],
                "" if row["kind"] == "厂商" else row["normalized_name"])
         target = groups.setdefault(key, row["id"])
         if row["id"] != target and can_merge(c, row["id"], target):
             merge_entity(c, row, target)
 
 
+def edit_vendor_alias(c, identifier, alias, *, stamp, remove=False):
+    owner = c.execute("""SELECT * FROM entities WHERE id=? AND kind='厂商'
+                         AND state='active' AND canonical_entity_id IS NULL""", (identifier,)).fetchone()
+    if not owner:
+        raise ValueError("只能为活跃主厂商登记别名")
+    if stamp != owner["updated_at"]:
+        raise ValueError("对象已更新，请重新读取")
+    key = station.entity_key(alias)
+    if not key or key == owner["normalized_name"]:
+        raise ValueError("别名无效或与主名称相同")
+    if remove:
+        if not c.execute("""DELETE FROM entity_aliases WHERE normalized_name=? AND origin='' AND entity_id IN
+                (SELECT id FROM entities WHERE coalesce(canonical_entity_id,id)=?)""", (key, identifier)).rowcount:
+            raise ValueError("别名不存在或已移除")
+    else:
+        owners = {row[0] for row in c.execute("""
+            SELECT coalesce(e.canonical_entity_id,e.id) FROM entity_aliases a JOIN entities e ON e.id=a.entity_id
+            WHERE e.kind='厂商' AND a.normalized_name=?""", (key,))}
+        if owners - {identifier}:
+            raise ValueError("别名已属于其他厂商")
+        if owners:
+            raise ValueError("别名已登记")
+        source = c.execute("SELECT * FROM entities WHERE kind='厂商' AND normalized_name=?", (key,)).fetchone()
+        if source:
+            if source["canonical_entity_id"] == identifier:
+                raise ValueError("该厂商已归入当前档案")
+            if source["canonical_entity_id"] or source["state"] == "archived":
+                raise ValueError("别名已属于其他厂商或已归档")
+            if c.execute("""SELECT 1 FROM fact_revisions WHERE entity_id=?
+                            AND action IN ('separate','distinct')""", (source["id"],)).fetchone():
+                raise ValueError("该档案已人工分离或确认独立，请核对后使用档案合并功能")
+            if not can_merge(c, source["id"], identifier):
+                raise ValueError("请先分离已有别名并核对两个档案间的关系")
+            # 源档案自身即为别名，另存同名记录会使分离后仍然指向主档案。
+            merge_entity(c, source, identifier)
+        else:
+            c.execute("""INSERT INTO entity_aliases(normalized_name,name,entity_id,brand,origin)
+                         VALUES(?,?,?,'','')""", (key, alias, identifier))
+        reconcile_vendors(c, vendor=owner["normalized_name"])
+    c.execute("UPDATE entities SET updated_at=? WHERE id=?", (db.now(timespec="microseconds"), identifier))
+    audit(c, f"{'移除' if remove else '登记'}厂商别名 · {alias}", entity=identifier)
+
+
+def ensure_catalog_terms(connection):
+    # 词表随应用更新，已有数据库即使不需要结构迁移也可能缺少新分类。
+    known = {tuple(row) for row in connection.execute("SELECT category,term FROM taxonomy_terms")}
+    missing = [(key, term) for key, terms in CATALOG["terms"].items() for term in terms if (key, term) not in known]
+    if missing:
+        connection.executemany("INSERT OR IGNORE INTO taxonomy_terms(category,term) VALUES(?,?)", missing)
+
+
 def initialize_catalog(connection):
-    connection.executemany(
-        "INSERT INTO taxonomy_terms(category,term) VALUES(?,?)",
-        [(key, term) for key, terms in CATALOG["terms"].items() for term in terms],
-    )
+    ensure_catalog_terms(connection)
     connection.executemany(
         "INSERT INTO industry_sources(name,url) VALUES(?,?)",
         json.loads((INDUSTRY / "references.json").read_text()).items(),
@@ -162,10 +215,10 @@ def visible_text(content):
     return html.fragment_fromstring(rendered, create_parent="div").text_content()
 
 
-CATEGORIES = {"软件": "软件类别", "模型": "AI任务", "采用案例": "案例类别"}
+CATEGORIES = {"软件": "软件类别", "模型": "AI任务", "采用案例": "案例类别", "芯片": "芯片定位", "产品系列": "系列类别"}
 
 
-def validate(item, chunk, terms):
+def validate(item, chunk, terms, *, connection=None):
     a, b, verb, detail = item.source, item.target, item.predicate, item.details
     if not chunk or not any(
         station.normalized(item.quote) in station.normalized(value)
@@ -179,7 +232,7 @@ def validate(item, chunk, terms):
             raise ValueError("对象的分类无效")
     if verb in {"具有变体", "对应料号"} and (
         (a.kind != "产品型号" and a.kind != b.kind) or
-        (a.brand and b.brand and station.entity_key(a.brand) != station.entity_key(b.brand))
+        brand_conflict(a.brand, b.brand, connection)
     ):
         raise ValueError("变体与料号需要同一产品形态及品牌")
     left, right = CATALOG["relations"][verb]
@@ -319,7 +372,7 @@ def save(connection, item, *, task_id=None, grade="人工核对", supported=True
     terms = {}
     for category, term in connection.execute("SELECT category,term FROM taxonomy_terms"):
         terms.setdefault(category, []).append(term)
-    validate(item, chunk, terms)
+    validate(item, chunk, terms, connection=connection)
     if not manual and (issue := ambiguity(item)):
         supported, reason = False, issue
     if not manual and panel_conflict(item, chunk["content"]):
@@ -362,11 +415,9 @@ def save(connection, item, *, task_id=None, grade="人工核对", supported=True
     verb = item.predicate
     proposed = item.details.model_dump(mode="json", exclude_defaults=True)
     existing, proposed, conflicts = match_facts(connection, a, verb, b, proposed)
-    if verb in {"提供产品", "提供软件"}:
-        names = vendor_names(connection)
+    if not manual and verb in {"提供产品", "提供软件"}:
         brand = connection.execute("SELECT brand FROM entities WHERE id=?",(b,)).fetchone()[0]
-        maker = station.entity_key(item.source.name)
-        if brand and names.get(brand,brand) != names.get(maker,maker) and not manual:
+        if brand_conflict(brand, item.source.name, connection):
             supported, reason = False,"厂商与产品品牌冲突，需要复核"
     detail = json.dumps(
         proposed, sort_keys=True, ensure_ascii=False
