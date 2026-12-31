@@ -281,6 +281,99 @@ def test_nested_board_chips_reach_the_device_and_its_case(client, record, board_
     assert topology["track_b"]["chip"]["name"] == "NPU-X"
 
 
+@pytest.mark.parametrize("board_kind,module_kind,predicate", [
+    ("主板", "加速卡", "包含组件"), ("单板计算机", "扩展板", "基于平台"), ("载板", "加速模组", "包含组件"),
+])
+def test_device_inherits_the_installed_module_on_its_board(client, record, board_kind, module_kind, predicate):
+    box = atlas.Node(kind="整机", name="Box")
+    board = atlas.Node(kind=board_kind, name="Board")
+    card = atlas.Node(kind=module_kind, name="Card")
+    project = atlas.Node(kind="采用案例", name="Project")
+    board_link = record(box, "包含组件", board)
+    card_link = record(board, predicate, card, interface="PCIe", grade="厂商宣称")
+    chip_link = record(card, "搭载芯片", atlas.Node(kind="芯片", name="X100", category="独立 AI 加速器"))
+    record(project, "案例设备", box)
+    record(atlas.Node(kind="软件", name="Driver"), "支持设备", card)
+    for params in ({}, {"scope": "integrated", "software": "Driver"}):
+        data = client.get("/api/industry/atlas", params=params).json()
+        devices = {d["name"]: d for d in data["devices"]}
+        assert set(devices) == {board.name, box.name}
+        module, = data["modules"]
+        assert module["name"] == card.name and module["device_count"] == 2
+        assert devices[box.name]["module_keys"] == [module["key"]]
+        assert devices[box.name]["integrated_chip_keys"] == ["x100"]
+        case, = data["cases"]
+        assert case["device_keys"] == [devices[box.name]["key"]]
+        assert case["module_keys"] == [module["key"]] and case["chip_keys"] == ["x100"]
+        assert data["chips"][0]["case_count"] == 1
+        assert not data["gaps"]["unlinked_devices"] and not data["gaps"]["unlinked_cases"]
+
+    topology = client.get(f"/api/industry/topology/{devices[box.name]['id']}").json()
+    assert topology["track_b"]["module"]["name"] == card.name
+    assert topology["track_b"]["chip"]["name"] == "X100"
+    assert topology["track_b"]["edge_label"] == "经主板装入"
+    assert topology["track_b"]["module"]["interface"] == "PCIe"
+    assert {board_link, card_link, chip_link} <= set(topology["track_b"]["facts"])
+    assert any(row["role"] == "中游加速模组（经主板装入）" for row in topology["inspector"]["structure"])
+    assert [sw["name"] for sw in topology["dock"]["software"]] == ["Driver"]
+
+    verified = client.get("/api/industry/atlas", params={"evidence": "verified"}).json()
+    assert [m["name"] for m in verified["modules"]] == [card.name]
+    assert not verified["devices"] and not verified["cases"]
+    assert [d["name"] for d in verified["gaps"]["unlinked_devices"]] == [box.name]
+    assert [c["name"] for c in verified["gaps"]["unlinked_cases"]] == [project.name]
+
+
+def test_nested_boards_follow_installation_once_and_never_promote_compatibility(client, record):
+    box = atlas.Node(kind="整机", name="Box")
+    board = atlas.Node(kind="主板", name="Board")
+    carrier = atlas.Node(kind="载板", name="Carrier")
+    card = atlas.Node(kind="加速卡", name="Installed")
+    optional = atlas.Node(kind="加速卡", name="Optional")
+    chip = atlas.Node(kind="芯片", name="X100", category="独立 AI 加速器")
+    record(box, "包含组件", board)
+    record(board, "包含组件", carrier)
+    record(carrier, "基于平台", board)
+    record(carrier, "包含组件", card)
+    record(carrier, "兼容设备", optional, level="厂商验证")
+    record(optional, "搭载芯片", atlas.Node(kind="芯片", name="Y200", category="独立 AI 加速器"))
+    record(card, "搭载芯片", chip)
+    record(box, "搭载芯片", chip)
+    record(atlas.Node(kind="采用案例", name="Project"), "案例设备", box)
+    data = client.get("/api/industry/atlas").json()
+    device = next(d for d in data["devices"] if d["name"] == box.name)
+    module = next(m for m in data["modules"] if m["name"] == card.name)
+    assert device["module_keys"] == [module["key"]]
+    assert device["integrated_chip_keys"] == ["x100"] and not device["compat_module_keys"]
+    assert not any(m["is_virtual_direct"] for m in data["modules"])
+    assert {c["name"]: c["case_count"] for c in data["chips"]} == {"X100": 1, "Y200": 0}
+    topology = client.get(f"/api/industry/topology/{device['id']}").json()
+    assert topology["track_b"]["module"]["name"] == card.name
+    assert topology["track_b"]["chip"]["name"] == chip.name
+
+
+def test_board_and_card_referencing_one_chip_keep_the_physical_card_and_host(client, record):
+    box = atlas.Node(kind="整机", name="Box")
+    board = atlas.Node(kind="主板", name="Motherboard")
+    card = atlas.Node(kind="加速卡", name="Card")
+    chip = atlas.Node(kind="芯片", name="X100", category="独立 AI 加速器")
+    record(box, "兼容设备", card, level="厂商验证")
+    board_link = record(box, "包含组件", board)
+    record(board, "包含组件", atlas.Node(kind="芯片", name="CPU", category="主控处理器"))
+    record(board, "搭载芯片", chip)
+    card_link = record(board, "包含组件", card)
+    chip_link = record(card, "搭载芯片", chip)
+    data = client.get("/api/industry/atlas").json()
+    module, = data["modules"]
+    device = next(d for d in data["devices"] if d["name"] == box.name)
+    assert device["module_keys"] == [module["key"]] and not device["compat_module_keys"]
+    topology = client.get(f"/api/industry/topology/{device['id']}").json()
+    assert topology["track_b"]["module"]["name"] == card.name
+    assert not topology["track_b"]["module"]["compat"]
+    assert set(topology["track_b"]["facts"]) == {board_link, card_link, chip_link}
+    assert topology["track_a"]["host"]["name"] == "CPU"
+
+
 @pytest.mark.parametrize("params", [{"software": "Test Runtime"}, {"host": "ARM"}, {"task": "目标检测"}])
 def test_case_keeps_only_the_selected_devices_and_their_installed_components(client, record, params):
     project = atlas.Node(kind="采用案例", name="Shared project")
