@@ -29,10 +29,9 @@
     highlightChip: app.dataset.chip || "",
     focusChip: app.dataset.chip || "",
     focusModBucket: "",
-    focusSort: "score",
+    focusSort: "integrated",
     drawerGroupBy: "type",
     drawerFilterKey: "",
-    hoverDevice: null,
     drill: { chipKey: app.dataset.chip || "", moduleId: null, deviceId: null },
     topoEntityId: app.dataset.view === "topology" ? initialId : null,
     topoTab: 0,
@@ -158,7 +157,6 @@
   function clearFocusFilters() {
     state.focusModBucket = "";
     state.drawerFilterKey = "";
-    state.hoverDevice = null;
   }
 
   function setMode(mode, opts = {}) {
@@ -204,7 +202,11 @@
     }
     const chip = state.sankeyStage === "macro" ? state.highlightChip : state.focusChip || state.highlightChip;
     const bucket = state.focusModBucket;
-    const device = devicesForChip(data, chip, { bucket })[0];
+    const devices = devicesForChip(data, chip, { bucket });
+    const selected = state.sankeyStage === "drawer" && state.drawerFilterKey
+      ? computeBreakdown(devices, state.drawerGroupBy).find(g => g.key === state.drawerFilterKey)?.devices || []
+      : devices;
+    const device = selected.sort(compareDevices)[0];
     const module = modulesForChip(data, chip).find(m => !bucket || m.bucket_id === bucket);
     return device?.id || module?.id || data.chips.find(c => c.key === chip)?.id || null;
   }
@@ -474,7 +476,7 @@
     }
   }
 
-  // 卡片按系列归并，具体型号、关联案例与跳转目标取自当前选中的安装路径。
+  // 总览按家族计数，展开后的卡片、案例与跳转目标按具体型号及其路径展示。
   function modulesForChip(data, chipKey) {
     const modules = [];
     for (const m of data.modules) {
@@ -487,30 +489,55 @@
     return modules;
   }
 
-  function devicesForChip(data, chipKey, { module, bucket, byVariant = false } = {}) {
-    const buckets = new Map(data.modules.map(m => [m.key, m.bucket_id]));
+  function deviceForPaths(device, paths) {
+    const distinct = values => [...new Set(values.filter(Boolean))];
+    const components = groupByOrdered(paths, p => p.integration_type).map(([status, links]) => ({
+      label: `${status} · ${distinct(links.map(p => p.module.name)).join(" / ")}`,
+      compatible: links[0].compatible,
+    }));
+    return {
+      ...device, paths, components,
+      integrated: device.kind === "整机" && paths.some(p => !p.compatible),
+      module_bucket_ids: distinct(paths.map(p => p.module.bucket_id)),
+      case_ids: distinct(paths.flatMap(p => p.case_ids)),
+      industry_ids: distinct(paths.flatMap(p => p.industry_ids)),
+      has_explicit_industry: paths.some(p => p.has_explicit_industry),
+      bucket_name: distinct(paths.map(p => p.bucket_name)).join(" / "),
+      integration_type: distinct(paths.map(p => p.integration_type)).join(" / "),
+      host_chip: distinct(paths.map(p => p.host_chip)).join(" / "),
+      host_arch: distinct(paths.map(p => p.host_arch)).join(" / "),
+      stage: distinct(paths.map(p => p.stage)).join(" / "),
+    };
+  }
+
+  function devicesForChip(data, chipKey, { module, bucket } = {}) {
+    const modules = new Map(modulesForChip(data, chipKey).map(m => [m.module_id, m]));
     const devices = [];
     for (const d of data.devices) {
-      const matched = d.paths.filter(p => p.chip_key === chipKey &&
-        (!module || p.module_id === module.module_id) && (!bucket || buckets.get(p.module_key) === bucket));
-      // 总览按家族计数。下钻时，同一芯片也可能用于多个型号，各自显示原文记录的配置和案例。
-      for (const [, paths] of groupByOrdered(matched, p => byVariant ? p.device_id : d.key)) {
-        const primary = paths.find(p => p.case_ids.length) || paths.find(p => !p.compatible) || paths[0];
-        const member = d.variants.find(v => v.id === primary.device_id);
-        const keys = [...new Set(paths.map(p => p.module_key))];
-        devices.push({
-          ...d, ...member, paths, module_keys: keys,
-          module_bucket_ids: [...new Set(keys.map(k => buckets.get(k)))],
-          case_ids: [...new Set(paths.flatMap(p => p.case_ids))],
-          bucket_id: primary.bucket_id, bucket_name: primary.bucket_name, integration_type: primary.integration_type,
-          industry_ids: [...new Set(paths.flatMap(p => p.industry_ids))],
-          has_explicit_industry: paths.some(p => p.has_explicit_industry),
-          host_chip: primary.host_chip, host_arch: primary.host_arch,
-          stage: data.filter_options.stages.find(stage => paths.some(p => p.stage === stage)) || primary.stage,
-        });
+      const matched = d.paths.filter(p => p.chip_key === chipKey && (!module || p.module_id === module.module_id))
+        .map(p => ({ ...p, module: modules.get(p.module_id) }))
+        .filter(p => !bucket || p.module.bucket_id === bucket);
+      for (const [id, paths] of groupByOrdered(matched, p => p.device_id)) {
+        const member = d.variants.find(v => v.id === id);
+        devices.push(deviceForPaths({ ...member, variants: d.variants }, paths));
       }
     }
     return devices;
+  }
+
+  function compareDevices(a, b) {
+    if (state.focusSort === "name") return a.name.localeCompare(b.name);
+    return Number(b.integrated) - Number(a.integrated) || b.case_ids.length - a.case_ids.length ||
+      b.source_count - a.source_count || b.fact_count - a.fact_count;
+  }
+
+  function moduleBucketsForChip(data, chipKey, devices) {
+    const modules = modulesForChip(data, chipKey);
+    return data.buckets.modules.map(b => ({
+      ...b,
+      chipDevs: devices.filter(d => d.module_bucket_ids.includes(b.id)),
+      chipMods: modules.filter(m => m.bucket_id === b.id),
+    })).filter(b => b.chipMods.length);
   }
 
   // 产业格局总览。
@@ -524,8 +551,8 @@
     const k = data.kpis;
     kpiBox.replaceChildren(
       kpiCard("t1", state.filters.chip_role === "host" ? "主控芯片平台" : "上游芯片平台", "本体归并变体", k.chips, "活跃芯片家族", k.chips_sub),
-      kpiCard("t2", "中游模组与板卡", "按封装形态归拢", k.modules, "款标准形态产品", k.modules_sub),
-      kpiCard("t3", "下游关联设备与方案", "区分集成/方案/兼容", k.devices, "项下游收录", k.devices_sub),
+      kpiCard("t2", "中游模组与板卡", "按封装形态分组", k.modules, "个模组家族", k.modules_sub),
+      kpiCard("t3", "下游关联设备与方案", "区分集成/方案/兼容", k.devices, "个设备与方案家族", k.devices_sub),
       kpiCard("t4", "已关联行业案例", "仅统计实证依据", k.cases, "项链上采用案例", k.cases_sub)
     );
 
@@ -556,7 +583,7 @@
         el("span", "", hlChip.vendor ? `${hlChip.vendor} · ${hlChip.headline_spec}` : hlChip.headline_spec),
         el("span", "", "|"),
         el("span", "", `关联 ${hlChip.module_bucket_count} 种承载形态`),
-        el("span", "hb-hl", `${hlChip.integrated_device_count} 集成硬件 / 共 ${hlChip.device_count} 项 · ${hlChip.case_count} 案例`)
+        el("span", "hb-hl", `设备家族 ${hlChip.device_count} 个 · 已集成 ${hlChip.integrated_device_count} 个 · ${hlChip.case_count} 案例`)
       );
       const right = el("div", "hb-right");
       right.append(
@@ -573,8 +600,8 @@
     colHdrs.className = "sankey-col-headers";
     colHdrs.replaceChildren(
       colHeader("c1", "01", state.filters.chip_role === "host" ? "主控 CPU / SoC" : "上游芯片平台", "含产品系列平台 · 本体去重"),
-      colHeader("c2", "02", "中游模组与板卡", "按封装形态吸收 SKU 发散"),
-      colHeader("c3", "03", "下游整机与方案", "严格区隔集成整机 / 方案 / 兼容清单"),
+      colHeader("c2", "02", "中游模组与板卡", "按封装形态统计模组家族"),
+      colHeader("c3", "03", "下游整机与方案", "按家族统计集成整机、方案和兼容记录"),
       colHeader("c4", "04", "终端行业应用", "缺少依据的行业标为待补充")
     );
 
@@ -601,11 +628,15 @@
     const map4 = new Map(c4Boxes.map(b => [b.item.id, { ...b, x: colsX[3], w: W, y: b.y + yOff }]));
 
     const hlKey = hlChip?.key || "";
-    const hlDevs = devicesForChip(data, hlKey);
-    const hlModBuckets = new Set(data.flows.chip_to_module.filter(e => e.source === hlKey).map(e => e.target));
-    const hlDevBuckets = new Set(hlDevs.map(d => d.bucket_id));
+    const hlModBuckets = new Map(data.flows.chip_to_module.filter(e => e.source === hlKey)
+      .map(e => [e.target, e.device_count]));
+    const hlDevBuckets = new Map();
+    for (const d of data.devices) {
+      const buckets = new Set(d.paths.filter(p => p.chip_key === hlKey).map(p => p.bucket_id));
+      for (const id of buckets) hlDevBuckets.set(id, (hlDevBuckets.get(id) || 0) + 1);
+    }
     const hlIndBuckets = new Set([
-      ...hlDevs.flatMap(d => d.industry_ids),
+      ...data.flows.device_to_industry.filter(e => e.chips.includes(hlKey)).map(e => e.target),
       ...data.cases.filter(c => c.chip_keys.includes(hlKey)).flatMap(c => c.industry_ids),
     ]);
 
@@ -618,7 +649,7 @@
       return {
         fill: lit ? "url(#g-hi-1)" : "url(#g-c1-c2)",
         cls: hlKey ? (lit ? "is-lit" : "is-dim") : "",
-        title: `${e.device_count} 项下游 · ${e.module_count} 类模组`,
+        title: `${e.device_count} 个设备与方案家族 · ${e.target === "direct" ? "芯片直载" : `${e.module_count} 个模组家族`}`,
       };
     });
     drawRibbonLayer(gRibbons, data.flows.module_to_device, map2, map3, e => {
@@ -626,7 +657,7 @@
       return {
         fill: lit ? "url(#g-hi-2)" : "url(#g-c2-c3)",
         cls: hlKey ? (lit ? "is-lit" : "is-dim") : "",
-        title: `${e.device_count} 项下游设备/方案`,
+        title: `${e.device_count} 个设备与方案家族`,
       };
     });
     drawRibbonLayer(gRibbons, data.flows.device_to_industry, map3, map4, e => {
@@ -635,7 +666,7 @@
       return {
         fill: isUncl ? (lit ? "url(#g-uncl-hi)" : "url(#g-uncl)") : (lit ? "url(#g-hi-3)" : "url(#g-c3-c4)"),
         cls: hlKey ? (lit ? "is-lit" : "is-dim") : "",
-        title: isUncl ? `${e.device_count} 项尚无显式行业依据` : `${e.device_count} 款设备 · ${e.case_count} 项案例`,
+        title: isUncl ? `${e.device_count} 个家族含待标注行业的记录` : `${e.device_count} 个设备与方案家族 · ${e.case_count} 项案例`,
       };
     });
 
@@ -668,7 +699,7 @@
       }
       if (box.h >= 66 && !c.is_pending) {
         g.append(svgEl("text", { x: box.x + 13, y: box.y + box.h - 10, fill: isHl ? "#7dd3fc" : "#64748b", "font-size": 10.5, "font-weight": isHl ? 600 : 400 },
-          `${c.module_bucket_count} 形态 · 集成 ${c.integrated_device_count} / 共 ${c.device_count} · ${c.case_count} 案例`));
+          `${c.module_bucket_count} 形态 · 集成 ${c.integrated_device_count} / ${c.device_count} 家族 · ${c.case_count} 案例`));
       }
       g.addEventListener("click", () => {
         if (state.highlightChip === c.key && !c.is_pending) {
@@ -699,7 +730,7 @@
     for (const box of map2.values()) {
       const b = box.item;
       const isLit = !hlKey || hlModBuckets.has(b.id);
-      const chipDevsInBucket = hlDevs.filter(d => d.module_bucket_ids.includes(b.id)).length;
+      const chipDevsInBucket = hlModBuckets.get(b.id) || 0;
       const g = svgEl("g", { class: "sk-node" + (!isLit ? " is-dim" : ""), tabindex: 0, role: "button", "data-bucket": b.id });
       g.append(
         svgEl("rect", {
@@ -728,7 +759,7 @@
         g.append(svgEl("text", { x: box.x + 13, y: box.y + box.h - 10, fill: "#64748b", "font-size": 10 }, `已折叠 ${b.folded_skus} 个同系变体/料号`));
       }
       g.addEventListener("click", () => {
-        if (hlChip && !hlChip.is_pending && chipDevsInBucket > 0) openSankeyFocus(hlChip.key, b.id);
+        if (hlChip && !hlChip.is_pending && hlModBuckets.has(b.id)) openSankeyFocus(hlChip.key, b.id);
         else if (hlChip && !hlChip.is_pending) openSankeyFocus(hlChip.key);
       });
       gNodes.append(g);
@@ -738,7 +769,7 @@
     for (const box of map3.values()) {
       const b = box.item;
       const isLit = !hlKey || hlDevBuckets.has(b.id);
-      const chipDevsHere = hlDevs.filter(d => d.bucket_id === b.id).length;
+      const chipDevsHere = hlDevBuckets.get(b.id) || 0;
       const isRef = Boolean(b.is_reference);
       const g = svgEl("g", { class: "sk-node" + (!isLit ? " is-dim" : ""), tabindex: 0, role: "button", "data-dev-bucket": b.id });
       g.append(
@@ -833,7 +864,6 @@
     state.highlightChip = chipKey;
     state.focusModBucket = modBucket;
     state.drawerFilterKey = "";
-    state.hoverDevice = null;
     state.sankeyStage = "focus";
     syncModeChrome();
     syncUrl();
@@ -862,30 +892,27 @@
     state.focusChip = chip.key;
 
     const allChipDevs = devicesForChip(data, chip.key);
-    const modBucketsPresent = data.buckets.modules
-      .map(b => {
-        const bDevs = allChipDevs.filter(d => d.module_bucket_ids.includes(b.id));
-        const bMods = data.modules.filter(m => m.chip_keys.includes(chip.key) && m.bucket_id === b.id && !m.is_virtual_direct);
-        return { ...b, chipDevs: bDevs, chipMods: bMods };
-      })
-      .filter(b => b.chipDevs.length > 0 || b.chipMods.length > 0);
+    const modBucketsPresent = moduleBucketsForChip(data, chip.key, allChipDevs);
 
     const scopedDevs = (state.focusModBucket
       ? devicesForChip(data, chip.key, { bucket: state.focusModBucket })
       : [...allChipDevs]
-    ).sort((a, b) => state.focusSort === "name" ? a.name.localeCompare(b.name) : (b.score - a.score || b.fact_count - a.fact_count));
+    ).sort(compareDevices);
 
     const TOP_K = 5;
     const topDevs = scopedDevs.slice(0, TOP_K);
     const tailDevs = scopedDevs.slice(TOP_K);
     const otherChips = data.chips.filter(c => c.key !== chip.key);
 
+    // 采用案例可以直接关联模组，无须先有关联整机。
+    const focusedModules = modBucketsPresent.find(b => b.id === state.focusModBucket);
+    const moduleCases = new Set(focusedModules?.chipMods.flatMap(m => m.case_ids));
+    const scopedCases = data.cases.filter(c => focusedModules ? moduleCases.has(c.id) : c.chip_keys.includes(chip.key));
     const indPresent = data.buckets.industries
       .map(b => ({
         ...b,
         chipDevs: scopedDevs.filter(d => d.industry_ids.includes(b.id)),
-        chipCases: data.cases.filter(c => c.industry_ids.includes(b.id) && (state.focusModBucket
-          ? scopedDevs.some(d => d.case_ids.includes(c.id)) : c.chip_keys.includes(chip.key))),
+        chipCases: scopedCases.filter(c => c.industry_ids.includes(b.id)),
       }))
       .filter(b => b.chipDevs.length > 0 || b.chipCases.length > 0);
 
@@ -898,9 +925,8 @@
       el("span", "trace-sep", "›"),
       el("span", "fs-chip c-amber", `已展开：下游设备（Top ${Math.min(TOP_K, scopedDevs.length)}${tailDevs.length ? " + 长尾桶" : ""}）`)
     );
-    if (state.focusModBucket) {
-      const mb = modBucketsPresent.find(x => x.id === state.focusModBucket);
-      left.append(btn(`模组筛选：${mb ? mb.name : state.focusModBucket} ×`, () => {
+    if (focusedModules) {
+      left.append(btn(`模组筛选：${focusedModules.name} ×`, () => {
         state.focusModBucket = "";
         renderSankeyFocus(data);
       }, "fs-chip c-emerald"));
@@ -911,7 +937,7 @@
     const sortWrap = el("label", "fs-pill");
     sortWrap.append(document.createTextNode("排序："));
     const sortSel = el("select");
-    sortSel.add(new Option("集成整机与依据优先", "score"));
+    sortSel.add(new Option("集成整机与依据优先", "integrated"));
     sortSel.add(new Option("名称 A–Z", "name"));
     sortSel.value = state.focusSort;
     sortSel.addEventListener("change", () => { state.focusSort = sortSel.value; renderSankeyFocus(data); });
@@ -922,7 +948,7 @@
     right.append(
       sortWrap,
       capPill,
-      btn(`打开全部 ${allChipDevs.length} 项明细抽屉 →`, () => openSankeyDrawer(chip.key, state.focusModBucket), "atlas-btn solid")
+      btn(`查看 ${scopedDevs.length} 个型号的明细 →`, () => openSankeyDrawer(chip.key, state.focusModBucket), "atlas-btn solid")
     );
     bar.replaceChildren(left, right);
 
@@ -930,8 +956,8 @@
     colHdrs.className = "sankey-col-headers";
     colHdrs.replaceChildren(
       colHeader("c1", "01", "聚焦芯片", `其他 ${otherChips.length} 个家族压缩至底部锚点`, "背景已收拢"),
-      colHeader("c2", "02", `${chip.name} 模组`, `按物理形态 ${modBucketsPresent.length} 块收口 · 吸收 SKU`, "保持归拢"),
-      colHeader("c3", "03", "下游搭载设备（已展开）", tailDevs.length ? `集成整机优先 · 其余 ${tailDevs.length} 项收口` : `共 ${scopedDevs.length} 项下游设备与方案`, `Top ${Math.min(TOP_K, scopedDevs.length)} + 长尾桶`, true),
+      colHeader("c2", "02", `${chip.name} 模组`, `共 ${modBucketsPresent.length} 种承载形态`, "按形态分组"),
+      colHeader("c3", "03", "下游设备与方案", `共 ${scopedDevs.length} 个型号`, `前 ${topDevs.length} 项`, true),
       colHeader("c4", "04", "关联行业", "缺少行业依据的设备单独列出")
     );
 
@@ -951,7 +977,7 @@
     const c2Boxes = stackColumn(modBucketsPresent, 548, 12, 86, b => Math.max(1, b.chipDevs.length));
     const map2 = new Map(c2Boxes.map(b => [b.item.id, { ...b, x: x2, w: w2, y: b.y + 6 }]));
 
-    const devSlots = [...topDevs.map((d, i) => ({ type: "device", rank: i + 1, item: d, key: d.key }))];
+    const devSlots = topDevs.map((d, i) => ({ type: "device", rank: i + 1, item: d, key: d.id }));
     if (tailDevs.length) devSlots.push({ type: "tail", key: "__tail__", items: tailDevs });
     const c3Boxes = stackColumn(devSlots, 548, 10, 72, s => s.type === "tail" ? 1.35 : 1);
     const map3 = new Map(c3Boxes.map(b => [b.item.key, { ...b, x: x3, w: w3, y: b.y + 6 }]));
@@ -1045,12 +1071,12 @@
       cg.append(
         svgEl("rect", { x: cBox.x + 14, y: noteY, width: cBox.w - 28, height: 64, rx: 8, fill: "#0c1a2a", stroke: "#1d3852" }),
         svgEl("text", { x: cBox.x + 24, y: noteY + 20, fill: "#7dd3fc", "font-size": 11, "font-weight": 700 }, "口径透视"),
-        svgEl("text", { x: cBox.x + 24, y: noteY + 38, fill: "#94a3b8", "font-size": 10.5 }, `集成硬件 ${chip.integrated_device_count} 款 / 全部 ${allChipDevs.length} 项`),
+        svgEl("text", { x: cBox.x + 24, y: noteY + 38, fill: "#94a3b8", "font-size": 10.5 }, `设备家族 ${chip.device_count} 个 · 已集成 ${chip.integrated_device_count} 个`),
         svgEl("text", { x: cBox.x + 24, y: noteY + 54, fill: "#94a3b8", "font-size": 10.5 }, `含方案与兼容列表均明确标注`)
       );
     }
     cg.append(svgEl("text", { x: cBox.x + 14, y: cBox.y + cBox.h - 14, fill: "#64748b", "font-size": 10.5 },
-      `共 ${allChipDevs.length} 项 · ${chip.industry_count} 实证行业 · ${chip.fact_count} 事实`));
+      `${allChipDevs.length} 个型号 · ${chip.industry_count} 实证行业 · ${chip.fact_count} 事实`));
     const detailBtn = svgEl("g", { class: "sk-action-hit", tabindex: 0, role: "button" });
     detailBtn.append(
       svgEl("rect", { x: cBox.x + cBox.w - 86, y: cBox.y + 15, width: 72, height: 22, rx: 5, fill: "#13233b", stroke: "#2d4c73" }),
@@ -1130,7 +1156,7 @@
           svgEl("text", { x: box.x + 42, y: box.y + 23, fill: "#f8fafc", "font-size": 13, "font-weight": 700 }, truncate(d.name, 26))
         );
         if (box.h >= 62) {
-          const meta = [d.vendor || d.kind, d.bucket_name, d.host_chip ? "主控 " + d.host_chip : "", d.stage || d.integration_type].filter(Boolean).join(" · ");
+          const meta = [d.integration_type, d.stage, d.vendor || d.kind, d.bucket_name, d.host_chip ? "主控 " + d.host_chip : ""].filter(Boolean).join(" · ");
           g.append(svgEl("text", { x: box.x + 12, y: box.y + 44, fill: "#94a3b8", "font-size": 11 }, truncate(meta, 38)));
         }
         if (box.h >= 76) {
@@ -1164,7 +1190,8 @@
       const b = box.item;
       const isUncl = Boolean(b.is_unclassified);
       const pct = Math.round((b.chipDevs.length * 100) / Math.max(1, scopedDevs.length));
-      const g = svgEl("g", { class: "sk-node", tabindex: 0, role: "button" });
+      const counts = `占 ${pct}% · ${b.chipDevs.length} 项${b.chipCases.length ? ` · ${b.chipCases.length} 案例` : ""}`;
+      const g = svgEl("g", { class: "sk-node", tabindex: 0, role: "button", "aria-label": `${b.name} · ${counts}` });
       g.append(
         svgEl("rect", {
           x: box.x, y: box.y, width: box.w, height: box.h, rx: 10,
@@ -1176,7 +1203,7 @@
         }),
         svgEl("rect", { x: box.x, y: box.y + 8, width: 3.5, height: Math.max(12, box.h - 16), rx: 2, fill: isUncl ? "#64748b" : "#f472b6" }),
         svgEl("text", { x: box.x + 14, y: box.y + 23, fill: isUncl ? "#cbd5e1" : "#f8fafc", "font-size": 13, "font-weight": 700 }, truncate(b.name, 16)),
-        svgEl("text", { x: box.x + 14, y: box.y + 42, fill: isUncl ? "#94a3b8" : "#f9a8d4", "font-size": 11, "font-weight": 600 }, `占 ${pct}% · ${b.chipDevs.length} 项${b.chipCases.length ? ` · ${b.chipCases.length} 案例` : ""}`)
+        svgEl("text", { x: box.x + 14, y: box.y + 42, fill: isUncl ? "#94a3b8" : "#f9a8d4", "font-size": 11, "font-weight": 600 }, counts)
       );
       if (box.h >= 74) {
         const rep = isUncl ? "库内无显式行业标注" : (b.chipCases.length ? b.chipCases[0].name : (b.chipDevs[0]?.name || ""));
@@ -1209,7 +1236,7 @@
       item.type = "button";
       item.append(
         el("span", "", `${c.name}${c.vendor ? " · " + c.vendor : ""}`),
-        el("small", "", c.is_pending ? "待补充" : `${c.device_count} 项`)
+        el("small", "", c.is_pending ? "待补充" : `${c.device_count} 个设备家族`)
       );
       item.addEventListener("click", () => {
         pop.hidden = true;
@@ -1217,7 +1244,6 @@
         state.highlightChip = c.key;
         state.focusModBucket = "";
         state.drawerFilterKey = "";
-        state.hoverDevice = null;
         syncModeChrome();
         syncUrl();
         renderSankey();
@@ -1246,12 +1272,19 @@
     cleft.append(el("span", "csb-tag", "设备明细"), document.createTextNode("选择模组或设备类别可筛选清单"));
     cbar.replaceChildren(cleft, btn("返回 4 列聚焦展开", () => openSankeyFocus(chip.key, state.focusModBucket), "link-btn"));
 
-    const modBucketsPresent = data.buckets.modules
-      .map(b => ({ ...b, chipDevs: allChipDevs.filter(d => d.module_bucket_ids.includes(b.id)) }))
-      .filter(b => b.chipDevs.length > 0);
+    const modBucketsPresent = moduleBucketsForChip(data, chip.key, allChipDevs);
     const devBucketsPresent = data.buckets.devices
-      .map(b => ({ ...b, chipDevs: allChipDevs.filter(d => d.bucket_id === b.id) }))
+      .map(b => ({ ...b, chipDevs: allChipDevs.filter(d => d.paths.some(p => p.bucket_id === b.id)) }))
       .filter(b => b.chipDevs.length > 0);
+    const scoped = state.focusModBucket ? devicesForChip(data, chip.key, { bucket: state.focusModBucket }) : allChipDevs;
+    const groups = computeBreakdown(scoped, state.drawerGroupBy);
+    const selectedGroup = groups.find(g => g.key === state.drawerFilterKey);
+    const listDevs = state.drawerFilterKey ? selectedGroup?.devices || [] : [...scoped];
+    const selectModule = id => {
+      state.focusModBucket = state.focusModBucket === id ? "" : id;
+      state.drawerFilterKey = "";
+      renderSankeyDrawer(data);
+    };
 
     const colHdrs = $("#sankey-col-headers");
     colHdrs.className = "sankey-col-headers cols-3";
@@ -1261,7 +1294,10 @@
       colHeader("c3", "03", "下游形态与口径", "与右侧全量清单实时联动")
     );
 
-    renderCompactSankeySvg(data, chip, otherChips, allChipDevs, modBucketsPresent, devBucketsPresent);
+    const drawDiagram = hovered => renderCompactSankeySvg(data, chip, {
+      otherChips, allChipDevs, modBucketsPresent, devBucketsPresent, listDevs, selectModule, hovered,
+    });
+    drawDiagram();
 
     $("#sankey-footer").replaceChildren(
       el("span", "", "● 悬停右侧任意卡片，左侧实时点亮「芯片 → 模组 → 形态」归属流带"),
@@ -1277,19 +1313,19 @@
     const eyebrow = el("div", "dr-eyebrow");
     eyebrow.append(
       el("span", "dr-badge", "下游收录全览"),
-      document.createTextNode(`${chip.name} · 集成硬件 ${chip.integrated_device_count} 款 / 全部 ${allChipDevs.length} 项`)
+      document.createTextNode(`${chip.name} · ${chip.device_count} 个设备家族 · ${allChipDevs.length} 个型号`)
     );
     dHeadLeft.append(
       eyebrow,
       el("div", "dr-title", `${chip.name} 下游搭载与兼容分布`),
-      el("div", "dr-sub", "清晰区隔商业集成整机、评估套件、参考方案与兼容验证清单")
+      el("div", "dr-sub", "按型号计数。同一型号可以集成一种模组，同时兼容其他模组。")
     );
     dHead.append(dHeadLeft, btn("× 收起抽屉", () => openSankeyFocus(chip.key, state.focusModBucket), "atlas-btn"));
     drawer.append(dHead);
 
     const dist = el("section", "dist-section");
     const distHead = el("div", "dist-head");
-    distHead.append(el("span", "dist-title", `分布排行（共 ${allChipDevs.length} 项）`));
+    distHead.append(el("span", "dist-title", `分布排行（${scoped.length} 个型号）`));
     const seg = el("div", "seg-group");
     for (const [key, label] of [["type", "按形态口径"], ["vendor", "按合作厂商"], ["stage", "按商业阶段"]]) {
       const sb = btn(label, () => {
@@ -1303,20 +1339,20 @@
     distHead.append(seg);
     dist.append(distHead);
 
-    const groups = computeBreakdown(allChipDevs, state.drawerGroupBy);
     const barsWrap = el("div", "dist-bars");
-    const maxCnt = Math.max(1, groups[0]?.count || 1);
+    const maxCnt = groups[0]?.devices.length || 1;
     groups.slice(0, 6).forEach((grp, idx) => {
-      const pct = Math.round((grp.count * 100) / Math.max(1, allChipDevs.length));
+      const count = grp.devices.length;
+      const pct = Math.round((count * 100) / scoped.length);
       const row = el("button", "dist-row" + (state.drawerFilterKey === grp.key ? " is-selected" : ""));
       row.type = "button";
       const svgBar = svgEl("svg", { class: "dist-svg", viewBox: "0 0 100 9", preserveAspectRatio: "none" });
       svgBar.append(
         svgEl("rect", { class: "dist-track", x: 0, y: 0, width: 100, height: 9, rx: 4.5 }),
-        svgEl("rect", { class: "dist-fill-" + (idx % 5), x: 0, y: 0, width: Math.max(4, Math.round((grp.count * 100) / maxCnt)), height: 9, rx: 4.5 })
+        svgEl("rect", { class: "dist-fill-" + (idx % 5), x: 0, y: 0, width: Math.max(4, Math.round((count * 100) / maxCnt)), height: 9, rx: 4.5 })
       );
       const valSpan = el("span", "dist-val");
-      valSpan.append(el("strong", "", `${grp.count} 项`), document.createTextNode(` · ${pct}%`));
+      valSpan.append(el("strong", "", `${count} 项`), document.createTextNode(` · ${pct}%`));
       row.append(el("span", "dist-lbl", grp.label), svgBar, valSpan);
       row.addEventListener("click", () => {
         state.drawerFilterKey = state.drawerFilterKey === grp.key ? "" : grp.key;
@@ -1329,46 +1365,32 @@
 
     const fbar = el("div", "dr-filter-bar");
     const pills = el("div", "dr-pills");
-    const allPill = btn(`全部 (${allChipDevs.length})`, () => {
-      state.focusModBucket = "";
-      renderSankeyDrawer(data);
-    }, "dr-pill");
+    const allPill = btn(`全部 (${allChipDevs.length})`, () => selectModule(""), "dr-pill");
     allPill.setAttribute("aria-pressed", String(!state.focusModBucket));
     pills.append(allPill);
     for (const mb of modBucketsPresent) {
-      const p = btn(`${mb.name.split(" ")[0]} (${mb.chipDevs.length})`, () => {
-        state.focusModBucket = state.focusModBucket === mb.id ? "" : mb.id;
-        renderSankeyDrawer(data);
-      }, "dr-pill");
+      const p = btn(`${mb.name.split(" ")[0]} (${mb.chipDevs.length})`, () => selectModule(mb.id), "dr-pill");
       p.setAttribute("aria-pressed", String(state.focusModBucket === mb.id));
       pills.append(p);
     }
     const sortSel = el("select", "dr-sort");
     sortSel.setAttribute("aria-label", "设备列表排序");
-    sortSel.add(new Option("集成整机优先", "score"));
+    sortSel.add(new Option("集成整机与依据优先", "integrated"));
     sortSel.add(new Option("按名称 A–Z", "name"));
     sortSel.value = state.focusSort;
     sortSel.addEventListener("change", () => { state.focusSort = sortSel.value; renderSankeyDrawer(data); });
     fbar.append(pills, sortSel);
     drawer.append(fbar);
 
-    const scoped = state.focusModBucket ? devicesForChip(data, chip.key, { bucket: state.focusModBucket }) : allChipDevs;
-    const listDevs = scoped.filter(d => {
-      if (state.drawerFilterKey) {
-        if (state.drawerGroupBy === "type" && d.bucket_id !== state.drawerFilterKey) return false;
-        if (state.drawerGroupBy === "vendor" && (d.vendor || "未注明厂商") !== state.drawerFilterKey) return false;
-        if (state.drawerGroupBy === "stage" && (d.stage || d.integration_type) !== state.drawerFilterKey) return false;
-      }
-      return true;
-    });
-    listDevs.sort((a, b) => state.focusSort === "name" ? a.name.localeCompare(b.name) : (b.score - a.score || b.fact_count - a.fact_count));
+    listDevs.sort(compareDevices);
 
     const listEl = el("div", "dr-list");
     if (!listDevs.length) {
-      listEl.append(el("div", "m-empty", "当前组合筛选下没有记录，请点击清除筛选。"));
+      listEl.append(el("div", "m-empty", "当前路径暂未收录下游设备与方案。"));
     }
     listDevs.forEach((d, idx) => {
       const card = el("article", "dr-card");
+      card.dataset.deviceId = d.id;
       const top = el("div", "dr-card-top");
       const titleGrp = el("div", "dr-card-title");
       titleGrp.append(el("span", "dr-rank", "#" + (idx + 1)), el("span", "dr-name", d.name));
@@ -1376,12 +1398,11 @@
       if (d.vendor) top.append(el("span", "dr-vendor", d.vendor));
 
       const tags = el("div", "dr-tags");
-      const modLabel = d.module_bucket_ids.map(id => data.buckets.modules.find(b => b.id === id)?.name.split(" ")[0] || id).join(" / ");
-      tags.append(
-        el("span", "a-badge emerald", modLabel),
-        el("span", "a-badge " + (d.bucket_id === "compat" || d.bucket_id === "scheme" ? "slate" : "amber"), d.bucket_name),
-        el("span", "a-badge " + (d.integration_type === "已集成" ? "cyan" : "warn"), d.stage || d.integration_type)
-      );
+      for (const component of d.components) {
+        tags.append(el("span", "a-badge " + (component.compatible ? "amber" : "emerald"), component.label));
+      }
+      tags.append(el("span", "a-badge slate", d.bucket_name));
+      if (d.stage) tags.append(el("span", "a-badge cyan", d.stage));
       if (d.host_chip) tags.append(el("span", "", "主控 " + d.host_chip));
       if (!d.has_explicit_industry) tags.append(el("span", "", "行业待标注"));
 
@@ -1396,14 +1417,12 @@
       card.append(top, tags, foot);
 
       card.addEventListener("mouseenter", () => {
-        state.hoverDevice = d;
         card.classList.add("is-hovered");
-        renderCompactSankeySvg(data, chip, otherChips, allChipDevs, modBucketsPresent, devBucketsPresent);
+        drawDiagram(d);
       });
       card.addEventListener("mouseleave", () => {
-        state.hoverDevice = null;
         card.classList.remove("is-hovered");
-        renderCompactSankeySvg(data, chip, otherChips, allChipDevs, modBucketsPresent, devBucketsPresent);
+        drawDiagram();
       });
       listEl.append(card);
     });
@@ -1411,7 +1430,7 @@
 
     const dFoot = el("footer", "dr-foot");
     dFoot.append(
-      el("span", "", `当前显示：${listDevs.length} / ${allChipDevs.length} 项（可独立滚动）`),
+      el("span", "", `当前显示 ${listDevs.length} / ${allChipDevs.length} 个型号`),
       btn("进入生态级联分栏 →", () => setMode("drilldown", { chipKey: chip.key }), "link-btn")
     );
     drawer.append(dFoot);
@@ -1420,23 +1439,24 @@
   function computeBreakdown(devs, groupBy) {
     const map = new Map();
     for (const d of devs) {
-      let key, label;
-      if (groupBy === "vendor") {
-        key = label = d.vendor || "未注明厂商";
-      } else if (groupBy === "stage") {
-        key = label = d.stage || d.integration_type;
-      } else {
-        key = d.bucket_id;
-        label = d.bucket_name;
+      const keyFor = p => {
+        if (groupBy === "vendor") return d.vendor || "未注明厂商";
+        if (groupBy === "stage") return p.stage || "未标注阶段";
+        return p.bucket_id;
+      };
+      // 同一型号可属于多个类别，每个类别仅保留对应的安装或兼容路径。
+      for (const [key, paths] of groupByOrdered(d.paths, keyFor)) {
+        const label = groupBy === "type" ? paths[0].bucket_name : key;
+        if (!map.has(key)) map.set(key, { key, label, devices: [] });
+        map.get(key).devices.push(deviceForPaths(d, paths));
       }
-      const prev = map.get(key) || { key, label, count: 0 };
-      prev.count += 1;
-      map.set(key, prev);
     }
-    return [...map.values()].sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+    return [...map.values()].sort((a, b) => b.devices.length - a.devices.length || a.label.localeCompare(b.label));
   }
 
-  function renderCompactSankeySvg(data, chip, otherChips, allChipDevs, modBucketsPresent, devBucketsPresent) {
+  function renderCompactSankeySvg(data, chip, {
+    otherChips, allChipDevs, modBucketsPresent, devBucketsPresent, listDevs, selectModule, hovered: hd,
+  }) {
     const svg = $("#sankey-svg");
     svg.setAttribute("viewBox", "0 0 720 536");
     svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
@@ -1454,17 +1474,19 @@
     const c3Boxes = stackColumn(devBucketsPresent, 524, 10, 56, b => Math.max(1, b.chipDevs.length));
     const map3 = new Map(c3Boxes.map(b => [b.item.id, { ...b, x: x3, w: w3, y: b.y + 6 }]));
 
-    const hd = state.hoverDevice;
-    const litMbs = hd ? new Set(hd.module_bucket_ids) : (state.focusModBucket ? new Set([state.focusModBucket]) : null);
-    const litDb = hd ? hd.bucket_id : (state.drawerGroupBy === "type" && state.drawerFilterKey ? state.drawerFilterKey : "");
+    const litPaths = hd ? hd.paths : (state.focusModBucket || state.drawerFilterKey ? listDevs.flatMap(d => d.paths) : null);
+    const litMbs = litPaths && new Set(litPaths.map(p => p.module.bucket_id));
+    if (state.focusModBucket) litMbs.add(state.focusModBucket);
+    const litDbs = litPaths && new Set(litPaths.map(p => p.bucket_id));
+    const selectedType = state.drawerGroupBy === "type" && state.drawerFilterKey;
 
     const edges12 = modBucketsPresent.map(b => ({ source: chip.key, target: b.id, weight: Math.max(1, b.chipDevs.length) }));
     const pair23 = new Map();
     for (const d of allChipDevs) {
-      for (const mb of d.module_bucket_ids) {
-        if (!map2.has(mb) || !map3.has(d.bucket_id)) continue;
-        const k = mb + "|" + d.bucket_id;
-        pair23.set(k, { source: mb, target: d.bucket_id, weight: (pair23.get(k)?.weight || 0) + 1 });
+      for (const [key, paths] of groupByOrdered(d.paths, p => p.module.bucket_id + "|" + p.bucket_id)) {
+        const { module, bucket_id } = paths[0];
+        if (!pair23.has(key)) pair23.set(key, { source: module.bucket_id, target: bucket_id, weight: 0 });
+        pair23.get(key).weight++;
       }
     }
     const edges23 = [...pair23.values()];
@@ -1478,7 +1500,7 @@
       return { fill: hd && lit ? "url(#g-cyan)" : "url(#g-hi-1)", cls: lit ? "is-lit" : "is-dim" };
     });
     drawRibbonLayer(gRibbons, edges23, map2, map3, e => {
-      const lit = (!litMbs || litMbs.has(e.source)) && (!litDb || e.target === litDb);
+      const lit = !litPaths || litPaths.some(p => p.module.bucket_id === e.source && p.bucket_id === e.target);
       return { fill: hd && lit ? "url(#g-cyan)" : "url(#g-hi-2)", cls: lit ? "is-lit" : "is-dim" };
     });
 
@@ -1493,7 +1515,7 @@
       svgEl("line", { x1: cBox.x + 12, y1: cBox.y + 112, x2: cBox.x + cBox.w - 12, y2: cBox.y + 112, stroke: "#1f2e47" }),
       svgEl("text", { x: cBox.x + 12, y: cBox.y + 136, fill: "#64748b", "font-size": 11 }, "全生态汇总"),
       svgEl("text", { x: cBox.x + 12, y: cBox.y + 162, fill: "#6ee7b7", "font-size": 13, "font-weight": 700 }, `${modBucketsPresent.length} 类模组形态`),
-      svgEl("text", { x: cBox.x + 12, y: cBox.y + 186, fill: "#fcd34d", "font-size": 13, "font-weight": 700 }, `集成 ${chip.integrated_device_count} / 共 ${allChipDevs.length}`),
+      svgEl("text", { x: cBox.x + 12, y: cBox.y + 186, fill: "#fcd34d", "font-size": 13, "font-weight": 700 }, `${chip.device_count} 个家族 · ${allChipDevs.length} 个型号`),
       svgEl("text", { x: cBox.x + 12, y: cBox.y + 210, fill: "#f9a8d4", "font-size": 13, "font-weight": 700 }, `${chip.industry_count} 实证行业`)
     );
     if (hd) {
@@ -1539,17 +1561,14 @@
       if (box.h >= 82 && isGlow) {
         g.append(svgEl("text", { x: box.x + 12, y: box.y + box.h - 14, fill: "#7dd3fc", "font-size": 10.5, "font-weight": 600 }, "联动路径经过此形态"));
       }
-      g.addEventListener("click", () => {
-        state.focusModBucket = state.focusModBucket === b.id ? "" : b.id;
-        renderSankeyDrawer(data);
-      });
+      g.addEventListener("click", () => selectModule(b.id));
       gNodes.append(g);
     }
 
     for (const box of map3.values()) {
       const b = box.item;
-      const isLit = !litDb || litDb === b.id;
-      const isGlow = hd && hd.bucket_id === b.id;
+      const isLit = !litDbs || litDbs.has(b.id);
+      const isGlow = hd && isLit;
       const isRef = Boolean(b.is_reference);
       const pct = Math.round((b.chipDevs.length * 100) / totalDevs);
       const g = svgEl("g", { class: "sk-node" + (!isLit ? " is-dim" : ""), tabindex: 0, role: "button" });
@@ -1557,8 +1576,8 @@
         svgEl("rect", {
           x: box.x, y: box.y, width: box.w, height: box.h, rx: 10,
           fill: isGlow ? "#0f2c3a" : (isRef ? "#0e1522" : "#1c1814"),
-          stroke: isGlow ? "#38bdf8" : (litDb === b.id ? "#fbbf24" : (isRef ? "#33425c" : "#3a3222")),
-          "stroke-width": isGlow || litDb === b.id ? 2 : 1.2,
+          stroke: isGlow ? "#38bdf8" : (selectedType === b.id ? "#fbbf24" : (isRef ? "#33425c" : "#3a3222")),
+          "stroke-width": isGlow || selectedType === b.id ? 2 : 1.2,
           "stroke-dasharray": isRef ? "5 3" : null,
           class: "sk-card-bg",
         }),
@@ -1626,7 +1645,7 @@
 
     const chipMods = modulesForChip(data, selChip.key);
     const selMod = chipMods.find(m => m.id === state.drill.moduleId);
-    const chipDevs = devicesForChip(data, selChip.key, { module: selMod, byVariant: true });
+    const chipDevs = devicesForChip(data, selChip.key, { module: selMod });
     const selDev = chipDevs.find(d => d.id === state.drill.deviceId);
     state.drill.moduleId = selMod?.id ?? null;
     state.drill.deviceId = selDev?.id ?? null;
@@ -1672,7 +1691,7 @@
       const foot = el("div", "m-card-foot");
       foot.append(
         el("span", c.is_pending ? "" : "m-rollup",
-          c.is_pending ? "待补充下游整机与案例" : `${c.module_bucket_count} 形态 · 集成 ${c.integrated_device_count} / 共 ${c.device_count} · ${c.case_count} 案例`),
+          c.is_pending ? "待补充下游整机与案例" : `${c.module_bucket_count} 形态 · 集成 ${c.integrated_device_count} / ${c.device_count} 家族 · ${c.case_count} 案例`),
         el("span", "", "›")
       );
       card.append(foot);
@@ -1694,7 +1713,7 @@
       const allBtn = el("button", "m-card" + (!selMod ? " is-selected" : ""));
       allBtn.type = "button";
       const allTop = el("div", "m-card-top");
-      allTop.append(el("span", "m-card-name", "全部模组与直载"), el("span", "a-badge emerald", `${selChip.device_count} 组设备`));
+      allTop.append(el("span", "m-card-name", "全部模组与直载"), el("span", "a-badge emerald", `${selChip.device_count} 个设备家族`));
       allBtn.append(allTop, el("div", "m-card-sub", `查看 ${selChip.name} 的全部 ${selChip.case_count} 项案例`));
       allBtn.addEventListener("click", () => {
         state.drill.moduleId = null;
@@ -1724,7 +1743,7 @@
             card.append(pills);
           }
           const foot = el("div", "m-card-foot");
-          foot.append(el("span", "m-rollup", `→ 关联 ${m.device_count} 项下游设备与方案`), el("span", "", "›"));
+          foot.append(el("span", "m-rollup", `→ 关联 ${m.device_variant_count} 个下游型号`), el("span", "", "›"));
           card.append(foot);
           card.addEventListener("click", () => {
             state.drill.moduleId = m.id;
@@ -1806,7 +1825,7 @@
       });
     }
 
-    // Col 4 Bottom: Researcher 1-Page Summary (reconciled counts!)
+    // 当前选中档案的规格与统计。
     const sum = $("#m-col-4-summary");
     sum.replaceChildren();
     const activeObj = selDev || selMod || selChip;
@@ -1823,22 +1842,25 @@
     sum.append(head);
 
     const kpi2 = el("div", "kpi-2x2");
+    const badges = selMod && !selMod.is_virtual_direct ? selMod.badges : selChip.badges;
+    const specs = ["核心参数", badges[0] || "暂无规格依据", badges.slice(1).join(" · ")];
     const kpis = isDev ? [
       ["设备 AI 算力", activeObj.ai_compute || "—", activeObj.ai_compute ? "设备规格" : "暂无设备算力依据"],
       ["主控计算平台", activeObj.host_chip || "暂未收录", activeObj.host_arch || "待核对原文"],
-      [activeObj.bucket_id === "compat" ? "兼容组件" : "关联组件", selMod?.name ||
-        activeObj.module_bucket_ids.map(id => data.buckets.modules.find(b => b.id === id)?.name).join(" / "),
-        selMod?.kind || activeObj.integration_type],
-      ["事实与原文规模", `${activeObj.fact_count} 条事实`, `${activeObj.source_count} 份原文`],
+      ["关联组件", activeObj.components[0].label, activeObj.components[1]?.label || ""],
+    ] : selMod ? [
+      ["承载形态", selMod.bucket_name, selChip.name],
+      specs,
+      ["下游设备与方案", `${selMod.device_variant_count} 个型号`, `${displayCases.length} 项案例`],
     ] : [
-      ["芯片定位", selChip.role_label, selChip.vendor || "独立加速器"],
-      ["核心参数", selChip.headline_spec || "—", selChip.badges.slice(2).join(" · ") || "规格已收录"],
-      ["下游生态", `集成 ${selChip.integrated_device_count} / 共 ${selChip.device_count}`, `${selChip.module_count} 类模组 · ${selChip.case_count} 案例`],
-      ["事实与原文规模", `${activeObj.fact_count} 条事实`, `${activeObj.source_count} 份原文 · 核对 ${activeObj.verified_fact_count || 0}`],
+      ["芯片定位", selChip.role_label, selChip.vendor],
+      specs,
+      ["下游设备家族", `集成 ${selChip.integrated_device_count} / 共 ${selChip.device_count}`, `${selChip.module_count} 个模组家族 · ${selChip.case_count} 项案例`],
     ];
+    kpis.push(["事实与原文规模", `${activeObj.fact_count} 条事实`, `${activeObj.source_count} 份原文`]);
     for (const [l, v, s] of kpis) {
       const kb = el("div", "kbox");
-      kb.append(el("div", "kbox-lbl", l), el("div", "kbox-val", truncate(v, 22)), el("div", "kbox-sub", truncate(s, 26)));
+      kb.append(el("div", "kbox-lbl", l), el("div", "kbox-val", v), el("div", "kbox-sub", s));
       kpi2.append(kb);
     }
     sum.append(kpi2);

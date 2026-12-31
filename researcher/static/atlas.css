@@ -952,6 +952,7 @@
   flex-shrink: 0;
 }
 .dr-tags { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; font-size: 11px; color: var(--a-text-2); }
+.dr-tags .a-badge { white-space: normal; overflow-wrap: anywhere; }
 .dr-card-foot {
   display: flex;
   align-items: center;

@@ -1414,7 +1414,7 @@ def build_atlas(
         return {
             **group, "id": eid, "name": name, "kind": primary["kind"], "variants": variants,
             "vendor_id": vendor_id, "vendor": vendor,
-            "specs": [r for v in variants for r in _summary_specs(v["id"], idx)],
+            "specs": _summary_specs(eid, idx),
             "fact_ids": set().union(*(idx["facts"][i] for i in ids)),
             "verified_fact_ids": set().union(*(idx["verified_facts"][i] for i in ids)),
             "doc_ids": set().union(*(idx["docs"][i] for i in ids)),
@@ -1592,7 +1592,7 @@ def build_atlas(
                     "chip_key": ck, "module_id": mid,
                     "is_first_party": bool(mid and chip_families[ck]["vk"]
                                            and core["entity_vendor"](mid)[2] == chip_families[ck]["vk"]),
-                    "case_ids": sorted(link["cases"]), "device_count": len(link["devices"]),
+                    "case_ids": sorted(link["cases"]), "device_variant_count": len(link["devices"]),
                 }
                 for ck, members in matched_modules[mk].items() for mid, link in members.items()
             ],
@@ -1614,8 +1614,6 @@ def build_atlas(
         m_buckets = sorted({mod_by_key[mk]["bucket_id"] for mk in m_keys})
         pills = _spec_summary_pills(d["specs"], limit=3)
         ai_compute = next((p for p in pills if "tops" in p.lower()), "")
-        tier_bonus = 240 if d["bucket_id"] in {"ipc", "vision", "server", "robot", "general"} else (140 if d["bucket_id"] == "kit" else (40 if d["bucket_id"] == "scheme" else 0))
-        score = tier_bonus + len(d["case_ids"]) * 18 + len(d["doc_ids"]) * 4 + len(d["fact_ids"])
         devices_list.append({
             "key": dk,
             "id": d["id"],
@@ -1648,9 +1646,11 @@ def build_atlas(
             "verified_fact_count": len(d["verified_fact_ids"]),
             "source_count": len(d["doc_ids"]),
             "conflict_count": d["conflicts"],
-            "score": score,
         })
-    devices_list.sort(key=lambda d: (-d["score"], -d["fact_count"], d["name"]))
+    devices_list.sort(key=lambda d: (
+        not d["integrated_chip_keys"], d["kind"] != "整机", d["kind"] == "部署方案",
+        -len(d["case_ids"]), -d["source_count"], -d["fact_count"], d["name"], d["id"],
+    ))
 
     cases_list.sort(key=lambda c: (-c["fact_count"], c["name"]))
 
@@ -1668,9 +1668,18 @@ def build_atlas(
             "representatives": [m["name"] for m in b_mods if not m["is_virtual_direct"]][:2],
         })
 
+    def bucket_devices(matches):
+        # 每个家族计一次，代表档案必须实际属于该类别。
+        result = []
+        for d in devices_list:
+            ids = {p["device_id"] for p in d["paths"] if matches(p)}
+            if ids:
+                result.append(next(v for v in d["variants"] if v["id"] in ids))
+        return result
+
     dev_bucket_cards = []
     for bk, bname, bdesc, bshort in DEVICE_BUCKETS:
-        b_devs = [d for d in devices_list if any(p["bucket_id"] == bk for p in d["paths"])]
+        b_devs = bucket_devices(lambda p: p["bucket_id"] == bk)
         if not b_devs:
             continue
         dev_bucket_cards.append({
@@ -1684,7 +1693,7 @@ def build_atlas(
     ind_bucket_cards = []
     for ik, iname, _ in INDUSTRY_BUCKETS:
         i_cases = [c for c in cases_list if ik in c["industry_ids"]]
-        i_devs = [d for d in devices_list if any(ik in p["industry_ids"] for p in d["paths"])]
+        i_devs = bucket_devices(lambda p: ik in p["industry_ids"])
         if not i_cases and not i_devs:
             continue
         ind_bucket_cards.append({

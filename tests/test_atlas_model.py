@@ -1122,6 +1122,42 @@ def test_task_from_another_runtime_cannot_satisfy_a_software_filter(client, reco
     assert client.get(url, params=params).json()["cases"]
 
 
+def test_bucket_representatives_belong_to_the_matching_device_variant(client, record):
+    card = atlas.Node(kind="加速卡", name="Card")
+    first = atlas.Node(kind="整机", name="First")
+    second = atlas.Node(kind="整机", name="Second")
+    record(first, "具有变体", second)
+    record(card, "搭载芯片", atlas.Node(kind="芯片", name="Processor", category="独立 AI 加速器"))
+    record(first, "包含组件", card)
+    record(first, "规格", first, field="CPU", value="ARM")
+    record(second, "兼容设备", card, level="厂商验证")
+    record(second, "应用于", atlas.Node(kind="行业领域", name="智慧零售"))
+    data = client.get("/api/industry/atlas").json()
+    device, = data["devices"]
+    module, = data["modules"]
+    assert device["name"] == first.name
+    assert module["device_count"] == 1
+    path, = module["paths"]
+    assert path["device_variant_count"] == 2 and "device_count" not in path
+    for group, key in (("devices", "compat"), ("industries", "retail")):
+        bucket = next(b for b in data["buckets"][group] if b["id"] == key)
+        assert bucket["representatives"] == [second.name]
+
+
+@pytest.mark.parametrize("kind,group", [("整机", "devices"), ("加速卡", "modules")])
+def test_representative_does_not_borrow_a_variant_spec(client, record, kind, group):
+    base = atlas.Node(kind=kind, name="Base")
+    variant = atlas.Node(kind=kind, name="Config", variant="A")
+    chip = atlas.Node(kind="芯片", name="Unit", category="独立 AI 加速器")
+    record(base, "具有变体", variant)
+    for product in (base, variant):
+        record(product, "搭载芯片", chip)
+    record(variant, "规格", variant, field="算力", value="7 TOPS")
+    row, = client.get("/api/industry/atlas").json()[group]
+    assert row["name"] == base.name and not row["badges"]
+    assert [v["badges"] for v in row["variants"]] == [[], ["7 TOPS"]]
+
+
 def test_shared_chip_does_not_collapse_individual_card_specs_and_cases(client, record):
     chip = atlas.Node(kind="芯片", name="Processor", category="独立 AI 加速器")
     cards = [atlas.Node(kind="加速卡", name=f"Card {i}") for i in range(2)]
@@ -1148,7 +1184,7 @@ def test_shared_chip_does_not_collapse_individual_card_specs_and_cases(client, r
         device_id, evidence, _ = expected[p["module_id"]]
         assert p["device_id"] == device_id and set(p["facts"]) == evidence
         path, = [m for m in module["paths"] if m["module_id"] == p["module_id"]]
-        assert path["device_count"] == 1
+        assert path["device_variant_count"] == 1
         expected_cases = [cases["Installed"]] if device_id == installed_device else []
         assert p["case_ids"] == path["case_ids"] == expected_cases
 

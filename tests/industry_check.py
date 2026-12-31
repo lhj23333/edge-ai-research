@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter, defaultdict
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -127,10 +128,15 @@ def verify_drilldown_paths(page, ready):
         card.click()
         module = modules[int(detail.get_attribute("href").rsplit("/", 1)[-1])]
         expect(cases).to_have_count(len(module["case_ids"]))
-        if not module["device_count"]:
-            continue
+        count = module["device_variant_count"]
+        expect(card.locator(".m-rollup")).to_have_text(f"→ 关联 {count} 个下游型号")
+        summary = page.locator("#m-col-4-summary .kbox").filter(has_text="下游设备与方案")
+        expect(summary.locator(".kbox-val")).to_have_text(f"{count} 个型号")
+        expect(summary.locator(".kbox-sub")).to_have_text(f'{len(module["case_ids"])} 项案例')
         devices = page.locator("#m-col-3 .m-card")
-        expect(devices).to_have_count(module["device_count"])
+        expect(devices).to_have_count(count)
+        if not count:
+            continue
         devices.first.click()
         device_id = int(detail.get_attribute("href").rsplit("/", 1)[-1])
         paths = [p for p in records if p["device_id"] == device_id and p["module_id"] == module["module_id"]]
@@ -138,7 +144,6 @@ def verify_drilldown_paths(page, ready):
         expect(cases).to_have_count(len({cid for p in paths for cid in p["case_ids"]}))
         cards.first.click()
         expect(cases).to_have_count(chip["case_count"])
-        break
 
     options = [i for group in data["filter_options"]["software_groups"] for i in group["items"]]
     if options:
@@ -224,7 +229,7 @@ def verify_chip_search(page, ready):
     expect(ready).to_be_visible()
     modules = [m for m in data["modules"] if first["key"] in m["chip_keys"]]
     bucket = next((m["bucket_id"] for m in modules
-                   if not any(p["device_count"] for p in m["paths"] if p["chip_key"] == first["key"])),
+                   if not any(p["device_variant_count"] for p in m["paths"] if p["chip_key"] == first["key"])),
                   modules[-1]["bucket_id"])
     name = next(b["name"] for b in data["buckets"]["modules"] if b["id"] == bucket)
     page.locator("#sankey-svg .sk-node[role=button]").filter(has=page.get_by_text(name, exact=True)).click()
@@ -246,6 +251,74 @@ def verify_chip_search(page, ready):
     assert parse_qs(urlsplit(page.url).query)["chip"] == [other["key"]]
     expect(active_filter).to_be_hidden()
     expect(page.locator("#sankey-svg [data-device-id]").first).to_be_visible()
+
+
+def verify_sankey_paths(page, ready):
+    data = page.request.get(URL + "/api/industry/atlas").json()
+    industries = {b["id"]: b["name"] for b in data["buckets"]["industries"]}
+    devices = {v["id"]: v for d in data["devices"] for v in d["variants"]}
+    for chip in data["chips"]:
+        page.goto(URL + "/map?" + urlencode({"view": "sankey", "chip": chip["key"], "stage_view": "macro"}))
+        expect(ready).to_be_visible()
+        svg = page.locator("#sankey-svg")
+        records = defaultdict(list)
+        for device in data["devices"]:
+            for path in device["paths"]:
+                if path["chip_key"] == chip["key"]:
+                    records[path["device_id"]].append(path)
+        active = svg.locator("[data-dev-bucket]:not(.is-dim)").all()
+        assert {n.get_attribute("data-dev-bucket") for n in active} == {
+            p["bucket_id"] for paths in records.values() for p in paths
+        }
+        page.get_by_role("button", name="局部展开下游设备 ▾").click()
+        modules = {}
+        by_bucket = defaultdict(list)
+        for m in data["modules"]:
+            names = {v["id"]: v["name"] for v in m["variants"]}
+            for path in m["paths"]:
+                if path["chip_key"] == chip["key"]:
+                    mid = path["module_id"]
+                    modules[mid] = names[mid] if mid else m["name"]
+                    by_bucket[m["bucket_name"]].append(path)
+
+        for name, paths in by_bucket.items():
+            node = svg.locator(".sk-node[role=button]").filter(has=page.get_by_text(name, exact=True))
+            expect(node).to_have_count(1)
+            labels = node.locator("text").all_text_contents()
+            if len(labels) > 2:
+                examples = " · ".join(modules[p["module_id"]] for p in paths[:2])
+                assert examples.startswith(labels[2].removesuffix("…")), (examples, labels)
+            case_ids = {i for p in paths for i in p["case_ids"]}
+            if case_ids:
+                node.click()
+                counts = Counter(i for c in data["cases"] if c["id"] in case_ids for i in c["industry_ids"])
+                for industry, count in counts.items():
+                    expect(svg.get_by_role("button", name=industries[industry])).to_contain_text(f"{count} 案例")
+                node.click()
+
+        if not records:
+            continue
+        page.locator("#sankey-focus-bar .solid").click()
+        cards = page.locator("#sankey-drawer .dr-card")
+        expect(cards).to_have_count(len(records))
+        installed = {i for i, paths in records.items()
+                     if devices[i]["kind"] == "整机" and any(not p["compatible"] for p in paths)}
+        assert {int(c.get_attribute("data-device-id")) for c in cards.all()[:len(installed)]} == installed
+        for entity, paths in records.items():
+            card = page.locator(f'#sankey-drawer [data-device-id="{entity}"]')
+            expect(card.locator(".dr-name")).to_have_text(devices[entity]["name"])
+            for path in paths:
+                tag = card.locator(".a-badge").filter(has_text=path["integration_type"] + " · ")
+                expect(tag).to_contain_text(modules[path["module_id"]])
+                if path["stage"]:
+                    expect(card.locator(".dr-tags")).to_contain_text(path["stage"])
+        for row in page.locator("#sankey-drawer .dist-row").all():
+            label = row.locator(".dist-lbl").text_content()
+            members = {entity for entity, paths in records.items() if any(p["bucket_name"] == label for p in paths)}
+            expect(row.locator("strong")).to_have_text(f"{len(members)} 项")
+            row.click()
+            assert {int(card.get_attribute("data-device-id")) for card in cards.all()} == members
+            row.click()
 
 
 def verify_ecosystem_search(page, ready):
@@ -403,6 +476,7 @@ def verify(page):
     verify_filter_requests(page, ready)
     verify_drilldown_paths(page, ready)
     verify_chip_search(page, ready)
+    verify_sankey_paths(page, ready)
     verify_ecosystem_search(page, ready)
     for width, height in ((1440, 900), (1024, 720), (390, 844)):
         page.set_viewport_size({"width": width, "height": height})
@@ -437,6 +511,7 @@ def verify(page):
         assert page.locator("#view-sankey").get_attribute("data-sankey-mode") == "drawer"
         assert page.locator("#sankey-drawer .dist-row").count() >= 1
         assert page.locator("#sankey-drawer .dr-list").evaluate("e => e.clientHeight >= 100")
+        assert page.locator("#sankey-drawer .dr-list").evaluate("e => e.scrollWidth <= e.clientWidth")
         assert page.locator("#sankey-svg").evaluate("e => e.clientHeight <= innerHeight")
 
         page.locator('#mode-tabs [data-mode="drilldown"]').click()
