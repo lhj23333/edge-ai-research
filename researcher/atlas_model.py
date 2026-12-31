@@ -351,6 +351,7 @@ def _host_arch_from_specs(host_chip_ids: list[int], specs_by_ent: dict[int, list
 
 
 def _load_graph_snapshot(evidence: str = "published"):
+    grades = VERIFIED_GRADES if evidence == "verified" else None
     with db.open_database() as c:
         vendor_alias_map = atlas.vendor_names(c)
         entities = {
@@ -364,9 +365,11 @@ def _load_graph_snapshot(evidence: str = "published"):
             dict(r)
             for r in c.execute("""
                 SELECT f.id, f.subject, f.predicate, f.object, f.details, f.source, f.source_kind,
-                       f.target, f.target_kind, f.manual, f.updated_at,
+                       f.target, f.target_kind, f.updated_at,
                        json_group_array(DISTINCT ev.grade) grades,
-                       json_group_array(DISTINCT ev.document_id) documents,
+                       json_group_array(DISTINCT ev.document_id) FILTER (
+                           WHERE :grades IS NULL OR ev.grade IN (SELECT value FROM json_each(:grades))
+                       ) documents,
                        (EXISTS(SELECT 1 FROM active_conflicts ac WHERE ac.fact=f.id)
                         OR EXISTS(SELECT 1 FROM spec_group_members gm JOIN spec_groups g ON g.key=gm.group_key
                                   WHERE gm.fact_id=f.id AND g.conflict)) conflict
@@ -374,7 +377,7 @@ def _load_graph_snapshot(evidence: str = "published"):
                 LEFT JOIN live_evidence ev ON ev.fact_id=f.id
                 GROUP BY f.id
                 ORDER BY f.id
-            """).fetchall()
+            """, {"grades": station.encode(sorted(grades)) if grades is not None else None}).fetchall()
         ]
         # Recover original-cased brand display names directly from DB (厂商名 + 别名 + entity_mentions 众数)
         mention_brand_counts = defaultdict(Counter)
@@ -401,7 +404,7 @@ def _load_graph_snapshot(evidence: str = "published"):
         f["details"] = station.decode(f["details"])
         f["grades"] = [g for g in station.decode(f["grades"]) if g]
         f["documents"] = [d for d in station.decode(f["documents"]) if d]
-        f["is_verified"] = bool(f["manual"]) or bool(set(f["grades"]) & VERIFIED_GRADES)
+        f["is_verified"] = bool(set(f["grades"]) & VERIFIED_GRADES)
         stats["published"] += 1
         if f["is_verified"]:
             stats["verified"] += 1
@@ -434,11 +437,9 @@ def _load_graph_snapshot(evidence: str = "published"):
         allowed = {f["id"] for f in facts}
         linked = {f[side] for f in facts for side in ("subject", "object")}
         entities = {key: value for key, value in entities.items() if key in linked}
-    classifications = atlas_catalog.classifications(allowed)
+    classifications = atlas_catalog.classifications(allowed, grades=grades)
     prod_nodes = {i: row for i, row in entities.items() if row["kind"] in TOPOLOGY_KINDS}
-    v_links = atlas_catalog.variant_links(prod_nodes, vendor_alias_map)
-    if allowed is not None:
-        v_links = {pair: link for pair, link in v_links.items() if allowed.issuperset(link[1])}
+    v_links = atlas_catalog.variant_links(prod_nodes, vendor_alias_map, fact_ids=allowed, grades=grades)
     return entities, facts, vendor_alias_map, vendor_titles, classifications, v_links, latest_updated, stats
 
 

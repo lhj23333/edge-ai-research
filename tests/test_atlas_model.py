@@ -595,6 +595,32 @@ def test_topology_separates_host_from_module_accelerator_and_ignores_unrelated_s
     assert [c["name"] for c in integrated["chips"]] == [accel.name]
 
 
+def test_verified_variant_link_survives_a_second_unverified_record(client, record):
+    first = atlas.Node(kind="整机", name="Box")
+    second = atlas.Node(kind="整机", name="Other")
+    chip = atlas.Node(kind="芯片", name="C100", category="独立 AI 加速器")
+    for device in (first, second):
+        record(device, "搭载芯片", chip)
+    record(first, "具有变体", second, grade="客户确认", role="配备加速器")
+    record(first, "具有变体", second, grade="厂商宣称", role="设备变体")
+    for evidence in ("published", "verified"):
+        device, = client.get("/api/industry/atlas", params={"evidence": evidence}).json()["devices"]
+        assert device["folded_count"] == 1
+
+
+def test_verified_classification_uses_only_matching_sources_on_a_shared_fact(client, record):
+    board = atlas.Node(kind="单板计算机", name="Board")
+    chip = atlas.Node(kind="芯片", name="C100")
+    first = record(board, "搭载芯片", chip, grade="客户确认")
+    chip.category = "独立 AI 加速器"
+    assert record(board, "搭载芯片", chip, grade="厂商宣称") == first
+    url = "/api/industry/atlas"
+    published, = client.get(url, params={"chip_role": "all"}).json()["chips"]
+    verified, = client.get(url, params={"chip_role": "all", "evidence": "verified"}).json()["chips"]
+    assert (published["role_cls"], published["source_count"]) == ("discrete", 2)
+    assert (verified["role_cls"], verified["source_count"]) == ("host", 1)
+
+
 def test_evidence_filter_excludes_unverified_categories_and_empty_matrix_rows(client, record):
     chip = atlas.Node(kind="芯片", name="C100")
     board = atlas.Node(kind="单板计算机", name="Board Z")

@@ -119,14 +119,22 @@ def label_versions(rows):
         versions[row["version_id"]]["software_name"] = row["name"]
 
 
-def classifications(fact_ids=None):
+def _evidence_params(fact_ids, grades):
+    return {
+        "ids": station.encode(sorted(fact_ids)) if fact_ids is not None else None,
+        "grades": station.encode(sorted(grades)) if grades is not None else None,
+    }
+
+
+def classifications(fact_ids=None, *, grades=None):
     """人工分类优先，其余结果随有效证据变化，不作为新事实发布。"""
-    params = {"ids": station.encode(sorted(fact_ids)) if fact_ids is not None else None}
+    params = _evidence_params(fact_ids, grades)
     result = {r["entity_id"]: (r["category"], "人工分类") for r in db.query("SELECT * FROM entity_classifications")}
     for row in db.query("""SELECT CASE m.side WHEN 'subject' THEN f.subject ELSE f.object END node,
         min(category) category FROM entity_mentions m JOIN current_facts f ON f.id=m.fact_id
         JOIN live_evidence v USING(fact_id,claim_id,chunk_id) WHERE category!=''
         AND (:ids IS NULL OR f.id IN (SELECT value FROM json_each(:ids)))
+        AND (:grades IS NULL OR v.grade IN (SELECT value FROM json_each(:grades)))
         GROUP BY node HAVING count(DISTINCT category)=1""", params):
         result.setdefault(row["node"], (row["category"], "原文提取"))
     stages = defaultdict(set)
@@ -146,6 +154,7 @@ def classifications(fact_ids=None):
     for row in db.query("""SELECT f.subject FROM current_facts f JOIN live_evidence v ON f.id=v.fact_id
             JOIN documents d ON d.id=v.document_id WHERE f.source_kind='采用案例'
             AND (:ids IS NULL OR f.id IN (SELECT value FROM json_each(:ids)))
+            AND (:grades IS NULL OR v.grade IN (SELECT value FROM json_each(:grades)))
             GROUP BY f.subject HAVING min(lower(d.title) LIKE '%manual%' OR d.title LIKE '%教程%')""", params):
         result.setdefault(row["subject"], ("开发示例", "手册来源推断"))
     for row in db.query("""SELECT id,kind,name FROM entities WHERE state='active' AND kind IN ('软件','模型','采用案例','芯片','产品系列')"""):
@@ -170,10 +179,12 @@ def model_key(node, vendor_map):
     return vendor_map.get(brand, brand), node["kind"], node["normalized_name"]
 
 
-def variant_links(nodes, vendor_map):
+def variant_links(nodes, vendor_map, *, fact_ids=None, grades=None):
     """目录关联保留双方证据，与明确发布的关系分开。"""
     links = {}
-    for r in db.query("SELECT * FROM product_variants"):
+    params = _evidence_params(fact_ids, grades)
+    for r in db.query("""SELECT * FROM product_variants
+            WHERE :ids IS NULL OR fact_id IN (SELECT value FROM json_each(:ids))""", params):
         links[r["parent_id"], r["child_id"]] = (r["predicate"], [r["fact_id"]], "已发布")
     sizes = defaultdict(dict)
     parts = defaultdict(list)
@@ -181,7 +192,9 @@ def variant_links(nodes, vendor_map):
             json_extract(details,'$.value') value,v.chunk_id,v.excerpt,v.version_id
             FROM current_facts f JOIN live_evidence v ON f.id=v.fact_id
             WHERE f.predicate='规格' AND json_extract(details,'$.field') IN
-            ('模组规格','板长','外形规格','内存容量','内存','可订购料号')"""):
+            ('模组规格','板长','外形规格','内存容量','内存','可订购料号')
+            AND (:ids IS NULL OR f.id IN (SELECT value FROM json_each(:ids)))
+            AND (:grades IS NULL OR v.grade IN (SELECT value FROM json_each(:grades)))""", params):
         n = nodes.get(r["subject"])
         if not n or not n["brand"]:
             continue
