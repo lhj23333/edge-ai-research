@@ -712,3 +712,92 @@ def test_commercial_scope_requires_stage_and_unknown_module_keeps_generic_label(
     commercial = client.get("/api/industry/atlas", params={"scope": "commercial"}).json()
     assert [d["name"] for d in commercial["devices"]] == ["System Z"]
     assert commercial["modules"][0]["bucket_id"] == "other"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_product_brand_takes_priority_over_manufacturers(client, record, reverse):
+    chip = atlas.Node(kind="芯片", name="B-20", category="独立 AI 加速器")
+    owner = atlas.Node(kind="厂商", name="Primary")
+    maker = atlas.Node(kind="厂商", name="OEM")
+    linked = atlas.Node(kind="整机", name="A")
+    branded = atlas.Node(kind="整机", name="B", brand="Maker")
+    unclear = atlas.Node(kind="整机", name="C")
+    for product in (linked, branded, unclear):
+        record(product, "搭载芯片", chip)
+    relations = [
+        (linked, "品牌归属", owner), (maker, "设计制造", linked),
+        (maker, "设计制造", branded),
+        (owner, "设计制造", unclear), (maker, "设计制造", unclear),
+    ]
+    for relation in reversed(relations) if reverse else relations:
+        record(*relation)
+    devices = client.get("/api/industry/atlas").json()["devices"]
+    assert {d["name"]: d["vendor"] for d in devices} == {"A": owner.name, "B": branded.brand, "C": ""}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_terminal_and_usage_follow_their_published_industries_and_tasks(client, record, reverse):
+    chip = atlas.Node(kind="芯片", name="M-50", category="独立 AI 加速器")
+    box = atlas.Node(kind="整机", name="Unit")
+    other = atlas.Node(kind="整机", name="Other")
+    terminal = atlas.Node(kind="终端类型", name="机房控制器")
+    usage = atlas.Node(kind="业务场景", name="精密检测")
+    record(box, "搭载芯片", chip)
+    record(other, "搭载芯片", chip)
+    relations = [
+        (box, "设备类型", terminal),
+        (terminal, "所属行业", atlas.Node(kind="行业领域", name="能源与基础设施")),
+        (terminal, "应用于", usage),
+        (usage, "所属行业", atlas.Node(kind="行业领域", name="工业制造")),
+        (box, "应用于", atlas.Node(kind="行业领域", name="智慧零售")),
+    ]
+    for relation in reversed(relations) if reverse else relations:
+        record(*relation)
+    record(usage, "执行任务", atlas.Node(kind="AI任务", name="目标检测"), grade="厂商宣称")
+    url = "/api/industry/atlas"
+    device, = client.get(url, params={"task": "目标检测"}).json()["devices"]
+    assert device["name"] == box.name
+    assert set(device["industry_ids"]) == {"energy", "industrial", "retail"}
+    verified = client.get(url, params={"evidence": "verified"}).json()
+    assert "目标检测" not in verified["filter_options"]["tasks"]
+    assert next(d for d in verified["devices"] if d["name"] == other.name)["industry_ids"] == ["unclassified"]
+
+
+def test_stage_options_keep_unmapped_and_custom_stages(client, csrf, record):
+    form = dict(csrf=csrf, action="term", category="商业阶段", term="试制")
+    assert "术语已保存" in client.post("/api/industry/edits", data=form).text
+    chip = atlas.Node(kind="芯片", name="Accelerator", category="独立 AI 加速器")
+    for stage in ("停产", "试制", "技术验证"):
+        box = atlas.Node(kind="整机", name=f"Unit {stage}")
+        project = atlas.Node(kind="采用案例", name=f"Project {stage}")
+        record(box, "搭载芯片", chip)
+        record(project, "案例设备", box)
+        record(project, "商业进展", atlas.Node(kind="商业阶段", name=stage))
+    url = "/api/industry/atlas"
+    data = client.get(url).json()
+    assert data["filter_options"]["stages"] == ["技术验证", "停产", "试制"]
+    for stage in data["filter_options"]["stages"]:
+        assert f"{stage} 1" in data["kpis"]["cases_sub"]
+        device, = client.get(url, params={"stage": stage}).json()["devices"]
+        assert device["name"] == f"Unit {stage}"
+
+
+def test_hardware_labels_match_complete_terms(client, record):
+    chip = atlas.Node(kind="芯片", name="A-5", category="独立 AI 加速器")
+    for mod_name, device_name in (
+        ("ChatOrb", "Kitchen"), ("Awesome", "ReceipCore"), ("HAT-X", "Unit-IPC"),
+        ("SOM-X", "Starter Kit"), ("M.2 PCIe", "Robot Lab"), ("PCIe", "NVR8"),
+    ):
+        module = atlas.Node(kind="加速模组", name=mod_name)
+        record(module, "搭载芯片", chip)
+        record(atlas.Node(kind="整机", name=device_name), "包含组件", module)
+    record(atlas.Node(kind="整机", name="Robot Lab"), "设备类型", atlas.Node(kind="终端类型", name="工作站"))
+    data = client.get("/api/industry/atlas").json()
+    assert {m["name"]: m["bucket_id"] for m in data["modules"]} == {
+        "ChatOrb": "other", "Awesome": "other", "HAT-X": "hat", "SOM-X": "som",
+        "M.2 PCIe": "m2", "PCIe": "pcie",
+    }
+    assert {d["name"]: d["bucket_id"] for d in data["devices"]} == {
+        "Kitchen": "general", "ReceipCore": "general", "Unit-IPC": "ipc", "Starter Kit": "kit",
+        "Robot Lab": "server", "NVR8": "vision",
+    }

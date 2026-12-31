@@ -148,19 +148,30 @@ def _module_generic_stem(name: str) -> str:
     low = re.sub(r"\bkey\s*[abem+ ]{1,5}\b", "", low)
     low = re.sub(r"\b(?:lpddr\w+|ddr\w+|\d+\s*gb|\d+\s*tops|et|industrial|standard)\b", "", low)
     low = re.sub(r"\b(?:ai\s+acceleration|acceleration|accelerator|module|card|模组|加速模组|加速卡)\b", "", low)
-    low = re.sub(r"[^a-z0-9\u4e00-\u9fff+]+", " ", low).strip()
+    low = re.sub(r"[^\w+]+", " ", low).strip()
     return low
 
 
+def _hardware_term(name: str, pattern: str) -> bool:
+    # 英文缩写可紧邻型号数字或中文，但不能是另一个英文单词的一部分。
+    return re.search(rf"(?<![a-z])(?:{pattern})(?![a-z])", name, re.I) is not None
+
+
 def _module_bucket(kind: str, name: str) -> str:
-    low = name.lower()
-    if kind == "加速卡" or ("pcie" in low and kind == "加速模组" and "m.2" not in low):
+    if kind == "加速卡":
         return "pcie"
-    if kind == "扩展板" or "hat" in low:
+    if kind == "扩展板":
         return "hat"
-    if kind in {"核心板", "主板", "载板"} or "som" in low:
+    if kind in {"核心板", "主板", "载板"}:
         return "som"
-    return "m2" if re.search(r"\bm\.2\b", low) else "other"
+    is_m2 = _hardware_term(name, r"m\.2(?!\d)")
+    if kind == "加速模组" and not is_m2 and _hardware_term(name, "pcie"):
+        return "pcie"
+    if _hardware_term(name, "hat"):
+        return "hat"
+    if _hardware_term(name, "som"):
+        return "som"
+    return "m2" if is_m2 else "other"
 
 
 def _device_bucket(kind: str, name: str, terminal_types: set[str], industries: set[str], integration_type: str) -> str:
@@ -171,23 +182,23 @@ def _device_bucket(kind: str, name: str, terminal_types: set[str], industries: s
         return "scheme"
     if kind in {"开发套件", "单板计算机", "主板", "载板"}:
         return "kit"
-    low = name.lower()
-    if "机器人" in terminal_types or "机器人" in industries or any(w in low for w in ("robot", "机器人")):
+    if "机器人" in terminal_types:
         return "robot"
-    if (
-        terminal_types & {"边缘服务器", "工作站"}
-        or any(w in low for w in ("server", "workstation", "服务器", "工作站"))
-    ):
+    if terminal_types & {"边缘服务器", "工作站"}:
         return "server"
-    if (
-        terminal_types & {"NVR", "网络摄像机", "车载域控"}
-        or industries & {"视频安防", "汽车电子"}
-        or any(w in low for w in ("nvr", "camera", "摄像机"))
-    ):
+    if terminal_types & {"NVR", "网络摄像机", "车载域控"}:
         return "vision"
-    if terminal_types & {"工业计算机", "AI Box"} or any(w in low for w in ("industrial", "ai box", "ipc", "工控")):
+    if terminal_types & {"工业计算机", "AI Box"}:
         return "ipc"
-    if any(w in low for w in ("kit", "starter", "套件")):
+    if "机器人" in industries or "机器人" in name or _hardware_term(name, "robots?|robotics?"):
+        return "robot"
+    if "服务器" in name or "工作站" in name or _hardware_term(name, "server|workstation"):
+        return "server"
+    if industries & {"视频安防", "汽车电子"} or "摄像机" in name or _hardware_term(name, "nvr|camera"):
+        return "vision"
+    if "工控" in name or _hardware_term(name, "industrial|ai box|ipc"):
+        return "ipc"
+    if "套件" in name or _hardware_term(name, "kit|starter"):
         return "kit"
     return "general"
 
@@ -208,6 +219,11 @@ def _best_stage(stages: set[str]) -> str:
         if candidate in mapped:
             return candidate
     return min(mapped, default="")
+
+
+def _ordered_stages(values) -> list[str]:
+    other = set(values).difference(STAGE_PRIORITY, {"", "待归类"})
+    return [s for s in STAGE_PRIORITY if s in values] + sorted(other)
 
 
 def _classify_chip(
@@ -445,6 +461,7 @@ def _load_graph_snapshot(evidence: str = "published"):
 
 def _index_facts(entities, facts):
     version_owners = defaultdict(set)
+    usage_links, terminal_links = [], []
     idx = {
         "by_subj": defaultdict(list),
         "by_obj": defaultdict(list),
@@ -454,7 +471,7 @@ def _index_facts(entities, facts):
         "verified_facts": defaultdict(set),
         "conflicts": defaultdict(int),
         "vendor_roles": defaultdict(set),
-        "vendor_by_product": {},
+        "product_vendors": defaultdict(lambda: defaultdict(set)),
         "chip_archs": defaultdict(set),
         "chip_mounted_kinds": defaultdict(set),
         "chip_edge_roles": defaultdict(set),
@@ -491,12 +508,10 @@ def _index_facts(entities, facts):
         idx["by_obj"][o].append(f)
         if p == "承担角色":
             idx["vendor_roles"][s].add(f["target"])
-        elif p == "提供产品":
-            idx["vendor_by_product"].setdefault(o, s)
-        elif p == "设计制造":
-            idx["vendor_by_product"][o] = s
+        elif p in {"提供产品", "设计制造"}:
+            idx["product_vendors"][o][p].add(s)
         elif p == "品牌归属":
-            idx["vendor_by_product"][s] = o
+            idx["product_vendors"][s][p].add(o)
         elif p == "采用架构":
             idx["chip_archs"][s].add(f["target"])
         elif p in atlas_details.COMPONENTS and f["target_kind"] == "芯片":
@@ -509,14 +524,22 @@ def _index_facts(entities, facts):
             idx["stages"][s].add(f["target"])
         elif p == "设备类型":
             idx["terminals"][s].add(f["target"])
+            terminal_links.append((s, o))
         elif p in {"所属行业", "应用于"}:
             idx["industries"][s].add(f["target"])
+            if p == "应用于" and f["target_kind"] == "业务场景":
+                usage_links.append((s, o))
         elif p == "属于型号":
             idx["model_parent"][s] = o
         elif p == "属于系列":
             idx["series_parent"][s].add(o)
         elif p in station.VERSION_RELATIONS:
             version_owners[o].add(s)
+    # 终端类型也能指向业务场景，先汇集场景信息再传给引用该终端的设备与案例。
+    for links in (usage_links, terminal_links):
+        for source, target in links:
+            idx["industries"][source].update(idx["industries"][target])
+            idx["tasks"][source].update(idx["tasks"][target])
     idx["sw_owner_of_version"] = {vid: next(iter(owners)) for vid, owners in version_owners.items() if len(owners) == 1}
     return idx
 
@@ -668,16 +691,19 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
                 vendor_id_by_key[vk] = eid
 
     def _entity_vendor(eid: int) -> tuple[int | None, str, str]:
-        """Resolve vendor purely from DB relations & entity.brand (zero prefix guessing)."""
         e = entities[eid]
-        vid = idx["vendor_by_product"].get(eid)
-        if vid and vid in entities:
-            vk = _canon_vendor_key(entities[vid]["normalized_name"], vendor_alias_map)
-            return vendor_id_by_key.get(vk, vid), _vendor_display(entities[vid]["name"], vendor_alias_map, vendor_titles), vk
-        if e["brand"]:
-            vk = _canon_vendor_key(e["brand"], vendor_alias_map)
-            return vendor_id_by_key.get(vk), _vendor_display(e["brand"], vendor_alias_map, vendor_titles), vk
-        return None, "", ""
+        vendors = idx["product_vendors"].get(eid, {})
+        owners = vendors.get("品牌归属")
+        if not owners and e["brand"]:
+            name = e["brand"]
+        else:
+            # 代工与供货只在缺少品牌依据时参考，同一来源类型有多家厂商则保留未知。
+            owners = owners or vendors.get("设计制造") or vendors.get("提供产品")
+            if not owners or len(owners) != 1:
+                return None, "", ""
+            name = entities[next(iter(owners))]["name"]
+        vk = _canon_vendor_key(name, vendor_alias_map)
+        return vendor_id_by_key.get(vk), _vendor_display(name, vendor_alias_map, vendor_titles), vk
 
     # ── 1. Ontology & Topology Chip Family Normalization ─────────────────────
     chip_meta = {}
@@ -1744,12 +1770,10 @@ def build_atlas(
         f"兼容 {n_compat}" if n_compat else "",
     ) if p]
     unclassified_dev_count = sum(1 for d in devices_list if not d["has_explicit_industry"])
-    stage_counts = defaultdict(int)
-    for cs in cases_list:
-        stage_counts[cs["stage"]] += 1
-    case_sub_parts = [f"{s} {stage_counts[s]}" for s in STAGE_PRIORITY if stage_counts[s]][:3]
+    stage_counts = Counter(cs["stage"] for cs in cases_list)
+    case_sub_parts = [f"{s} {stage_counts[s]}" for s in _ordered_stages(stage_counts)[:3]]
     if core["unlinked_cases"]:
-        case_sub_parts.append(f"另 {len(core['unlinked_cases'])} 项仅连厂商")
+        case_sub_parts.append(f"另 {len(core['unlinked_cases'])} 项缺少上游关联")
 
     return {
         "kpis": {
@@ -1768,7 +1792,7 @@ def build_atlas(
         "filter_options": {
             "tasks": sorted(tasks),
             "software_groups": software_groups,
-            "stages": [s for s in STAGE_PRIORITY if s in stages],
+            "stages": _ordered_stages(stages),
             "hosts": all_hosts,
         },
         "chips": filtered_chips,
