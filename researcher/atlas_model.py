@@ -458,9 +458,7 @@ def _index_facts(entities, facts):
         "chip_mounted_kinds": defaultdict(set),
         "chip_edge_roles": defaultdict(set),
         "tasks": defaultdict(set),
-        "direct_software": defaultdict(set),
         "software": defaultdict(set),
-        "models": defaultdict(set),
         "stages": defaultdict(set),
         "terminals": defaultdict(set),
         "industries": defaultdict(set),
@@ -522,36 +520,27 @@ def _index_facts(entities, facts):
     return idx
 
 
-def _attach_software_and_models(entities, facts, idx, classifications):
+def _attach_software_and_tasks(entities, facts, idx, classifications):
     for f in facts:
         s, o, p = f["subject"], f["object"], f["predicate"]
         if s not in entities or o not in entities:
             continue
-        if p == "支持设备":
-            sw_id = idx["sw_owner_of_version"].get(s, s) if entities[s]["kind"] == "软件版本" else s
-            if sw_id in entities and entities[sw_id]["kind"] == "软件":
-                sw_name = entities[sw_id]["name"]
-                idx["direct_software"][o].add(sw_name)
-                idx["software"][o].add(sw_name)
-                idx["tasks"][o].update(idx["tasks"][sw_id])
-        elif p == "依赖软件":
-            sw_id = idx["sw_owner_of_version"].get(o, o) if entities[o]["kind"] == "软件版本" else o
-            if sw_id in entities and entities[sw_id]["kind"] == "软件":
-                sw_name = entities[sw_id]["name"]
-                idx["direct_software"][s].add(sw_name)
-                idx["software"][s].add(sw_name)
+        if p in {"支持设备", "依赖软件"}:
+            software, hardware = (s, o) if p == "支持设备" else (o, s)
+            owner = idx["sw_owner_of_version"].get(software, software)
+            if owner in entities and entities[owner]["kind"] == "软件":
+                idx["software"][hardware].add(entities[owner]["name"])
+                if p == "支持设备":
+                    idx["tasks"][hardware].update(idx["tasks"][owner])
         elif p == "支持模型":
-            m_name = entities[o]["name"]
-            m_task = classifications.get(o, ("", ""))[0]
-            idx["models"][s].add(m_name)
-            if m_task and m_task != "待分类":
-                idx["tasks"][s].add(m_task)
+            task = classifications.get(o, ("", ""))[0]
+            if not task or task == "待分类":
+                continue
+            idx["tasks"][s].add(task)
             if entities[s]["kind"] in {"软件", "软件版本"}:
-                for sf in idx["by_subj"][s]:
-                    if sf["predicate"] == "支持设备":
-                        idx["models"][sf["object"]].add(m_name)
-                        if m_task and m_task != "待分类":
-                            idx["tasks"][sf["object"]].add(m_task)
+                for link in idx["by_subj"][s]:
+                    if link["predicate"] == "支持设备":
+                        idx["tasks"][link["object"]].add(task)
 
 
 def _propagate_software_ecosystems(entities, idx, vendor_alias_map, vendor_titles, classifications, entity_to_chip_fam, chip_families, entity_to_mod_key, modules_by_key) -> dict[int, str]:
@@ -643,7 +632,7 @@ def _propagate_software_ecosystems(entities, idx, vendor_alias_map, vendor_title
 
 def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, classifications, v_links):
     idx = _index_facts(entities, facts)
-    _attach_software_and_models(entities, facts, idx, classifications)
+    _attach_software_and_tasks(entities, facts, idx, classifications)
 
     vendor_roles_by_key = defaultdict(set)
     vendor_id_by_key = {}
@@ -783,10 +772,8 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
             "fact_ids": set().union(*(idx["facts"][i] for i in member_ids)),
             "verified_fact_ids": set().union(*(idx["verified_facts"][i] for i in member_ids)),
             "doc_ids": set().union(*(idx["docs"][i] for i in member_ids)),
-            "direct_software": set().union(*(idx["direct_software"][i] for i in member_ids)),
             "software": set().union(*(idx["software"][i] for i in member_ids)),
             "tasks": set().union(*(idx["tasks"][i] for i in member_ids)),
-            "models": set().union(*(idx["models"][i] for i in member_ids)),
             "industries": set().union(*(idx["industries"][i] for i in member_ids)),
             "followed": any(bool(entities[i]["followed"]) for i in member_ids),
             "is_series_platform": False,
@@ -803,10 +790,8 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
             entity_to_chip_fam[mp] = fk
             fam = chip_families[fk]
             fam["variants"].append({"id": mp, "name": entities[mp]["name"], "kind": entities[mp]["kind"], "variant": entities[mp]["variant"]})
-            fam["direct_software"].update(idx["direct_software"][mp])
             fam["software"].update(idx["software"][mp])
             fam["tasks"].update(idx["tasks"][mp])
-            fam["models"].update(idx["models"][mp])
             fam["fact_ids"].update(idx["facts"][mp])
             fam["verified_fact_ids"].update(idx["verified_facts"][mp])
             fam["doc_ids"].update(idx["docs"][mp])
@@ -825,10 +810,8 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
             entity_to_chip_fam[eid] = fk
             fam = chip_families[fk]
             fam["variants"].append({"id": eid, "name": e["name"], "kind": e["kind"], "variant": e["variant"]})
-            fam["direct_software"].update(idx["direct_software"][eid])
             fam["software"].update(idx["software"][eid])
             fam["tasks"].update(idx["tasks"][eid])
-            fam["models"].update(idx["models"][eid])
             fam["fact_ids"].update(idx["facts"][eid])
             fam["verified_fact_ids"].update(idx["verified_facts"][eid])
             fam["doc_ids"].update(idx["docs"][eid])
@@ -884,10 +867,8 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
             "fact_ids": set(idx["facts"][eid]),
             "verified_fact_ids": set(idx["verified_facts"][eid]),
             "doc_ids": set(idx["docs"][eid]),
-            "direct_software": set(idx["direct_software"][eid]),
             "software": set(idx["software"][eid]),
             "tasks": set(idx["tasks"][eid]),
-            "models": set(idx["models"][eid]),
             "industries": set(idx["industries"][eid]),
             "followed": bool(e["followed"]),
             "is_series_platform": True,
@@ -1023,22 +1004,13 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
             "fact_ids": set().union(*(idx["facts"][i] for i in members)),
             "verified_fact_ids": set().union(*(idx["verified_facts"][i] for i in members)),
             "doc_ids": set().union(*(idx["docs"][i] for i in members)),
-            "direct_software": set().union(*(idx["direct_software"][i] for i in members)),
             "software": set().union(*(idx["software"][i] for i in members)),
             "tasks": set().union(*(idx["tasks"][i] for i in members)),
-            "models": set().union(*(idx["models"][i] for i in members)),
-            "industries": set().union(*(idx["industries"][i] for i in members)),
-            "stages": set().union(*(idx["stages"][i] for i in members)),
             "is_virtual_direct": False,
         }
         modules_by_key[m_key] = mod
         for m in members:
             entity_to_mod_key[m] = m_key
-        for ck in acc_chips | hst_chips:
-            if ck in chip_families:
-                mod["software"].update(chip_families[ck]["software"])
-                mod["tasks"].update(chip_families[ck]["tasks"])
-                mod["models"].update(chip_families[ck]["models"])
 
     # ── 3. Ontology-Driven Device Normalization ──────────────────────────────
     device_kinds = {"整机", "开发套件", "部署方案", "单板计算机", "主板", "载板"}
@@ -1104,23 +1076,19 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
             if f["predicate"] in atlas_details.COMPONENTS and f["object"] in entity_to_chip_fam
         }
         compat_mods -= mounted_mods
-        accel_mods = {mk for mk in mounted_mods if modules_by_key[mk]["accel_chip_keys"]}
-        host_mods = {mk for mk in mounted_mods if modules_by_key[mk]["host_chip_keys"]}
-        module_accel = {ck for mk in accel_mods for ck in modules_by_key[mk]["accel_chip_keys"]}
-        module_hosts = {ck for mk in host_mods for ck in modules_by_key[mk]["host_chip_keys"]}
-        direct_chips -= module_accel | module_hosts
-        direct_host_chips = {ck for ck in direct_chips if chip_families[ck]["role_cls"] == "host"}
-        direct_accel_chips = direct_chips - direct_host_chips
-        host_chips = direct_host_chips | module_hosts
-        integrated_chips = direct_accel_chips | module_accel
-        accel_chips = integrated_chips | {ck for mk in compat_mods for ck in modules_by_key[mk]["accel_chip_keys"]}
+        integrated_chips = {ck for mk in mounted_mods for ck in modules_by_key[mk]["accel_chip_keys"]}
+        host_chips = {ck for mk in mounted_mods for ck in modules_by_key[mk]["host_chip_keys"]}
+        direct_chips -= integrated_chips | host_chips
+        for ck in direct_chips:
+            chips = host_chips if chip_families[ck]["role_cls"] == "host" else integrated_chips
+            chips.add(ck)
 
         members.sort(key=lambda i: (entities[i]["kind"] != "整机", bool(entities[i]["variant"]), -len(idx["facts"][i]), i))
         primary_id = members[0]
         pe = entities[primary_id]
         vid, v_name, vk = next((_entity_vendor(i) for i in members if _entity_vendor(i)[1]), (None, "", ""))
 
-        if not accel_chips and not host_chips:
+        if not (integrated_chips or host_chips or compat_mods):
             if pe["kind"] in {"整机", "开发套件", "部署方案"} and any(idx["facts"][i] for i in members):
                 unlinked_devices.append({
                     "id": primary_id, "name": pe["name"], "kind": pe["kind"], "vendor": v_name,
@@ -1144,14 +1112,11 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
             "vk": vk,
             "member_ids": list(members),
             "variants": [{"id": i, "name": entities[i]["name"], "kind": entities[i]["kind"], "variant": entities[i]["variant"]} for i in members],
-            "accel_chip_keys": accel_chips,
             "integrated_chip_keys": integrated_chips,
             "host_chip_keys": host_chips,
-            "accel_mod_keys": accel_mods,
-            "host_mod_keys": host_mods,
+            "mounted_mod_keys": mounted_mods,
             "compat_mod_keys": compat_mods,
-            "direct_accel_chips": direct_accel_chips,
-            "direct_host_chips": direct_host_chips,
+            "direct_chip_keys": direct_chips,
             "host_chips": sorted({chip_families[ck]["name"] for ck in host_chips}),
             "host_chip_ids": [*host_chip_ids, *board_ids, *members],
             "host_boards": sorted({entities[i]["name"] for i in board_ids}),
@@ -1161,14 +1126,11 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
             "verified_fact_ids": set().union(*(idx["verified_facts"][i] for i in members)),
             "doc_ids": set().union(*(idx["docs"][i] for i in members)),
             "conflicts": sum(idx["conflicts"][i] for i in members),
-            "direct_software": set().union(*(idx["direct_software"][i] for i in members)),
             "software": set().union(*(idx["software"][i] for i in members)),
             "tasks": set().union(*(idx["tasks"][i] for i in members)),
-            "models": set().union(*(idx["models"][i] for i in members)),
             "stages": set().union(*(idx["stages"][i] for i in members)),
             "terminals": set().union(*(idx["terminals"][i] for i in members)),
             "industries": set().union(*(idx["industries"][i] for i in members)),
-            "case_ids": set(),
         }
         devices_by_key[d_key] = dev
         for m in members:
@@ -1180,7 +1142,8 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
     for eid, e in entities.items():
         if e["kind"] != "采用案例" or not idx["facts"][eid]:
             continue
-        case_devs, case_mods, case_accel_chips, case_host_chips = set(), set(), set(), set()
+        # 这里只记录案例明确采用的产品，设备安装了哪些组件要在筛选后再确定。
+        case_devs, case_mods, case_chips = set(), set(), set()
         case_vendors, case_vendor_ids, unlinked_dev_refs = [], [], []
         case_industries = set(idx["industries"][eid])
         case_terminals = set(idx["terminals"][eid])
@@ -1198,11 +1161,7 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
                 elif o in entity_to_mod_key:
                     case_mods.add(entity_to_mod_key[o])
                 elif o in entity_to_chip_fam:
-                    fk = entity_to_chip_fam[o]
-                    if chip_families[fk]["role_cls"] == "host":
-                        case_host_chips.add(fk)
-                    else:
-                        case_accel_chips.add(fk)
+                    case_chips.add(entity_to_chip_fam[o])
                 elif entities[o]["kind"] in {"整机", "开发套件", "部署方案"}:
                     unlinked_dev_refs.append(entities[o]["name"])
             elif p == "参与方" and o in entities:
@@ -1211,25 +1170,16 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
                     case_vendors.append(v_disp)
                     case_vendor_ids.append(o)
 
-        for dk in case_devs:
+        installed_devs = {
+            dk for dk in case_devs
+            if devices_by_key[dk]["mounted_mod_keys"] or devices_by_key[dk]["direct_chip_keys"]
+        }
+        for dk in installed_devs:
             dev = devices_by_key[dk]
-            if not dev["integrated_chip_keys"] and not dev["host_chip_keys"]:
-                continue
-            dev["case_ids"].add(eid)
             dev["industries"].update(case_industries)
             dev["terminals"].update(case_terminals)
             dev["stages"].update(case_stages)
-            dev["tasks"].update(case_tasks)
             dev["doc_ids"].update(idx["docs"][eid])
-            case_mods.update(dev["accel_mod_keys"])
-            case_accel_chips.update(dev["integrated_chip_keys"])
-            case_host_chips.update(dev["host_chip_keys"])
-
-        for mk in case_mods:
-            case_accel_chips.update(modules_by_key[mk]["accel_chip_keys"])
-            case_host_chips.update(modules_by_key[mk]["host_chip_keys"])
-            modules_by_key[mk]["industries"].update(case_industries)
-            modules_by_key[mk]["stages"].update(case_stages)
 
         explicit_inds = _explicit_industries(case_industries | case_terminals)
         ind_id = explicit_inds[0] if explicit_inds else "unclassified"
@@ -1242,10 +1192,9 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
             "industry_name": INDUSTRY_LABEL[ind_id],
             "has_explicit_industry": bool(explicit_inds),
             "stage": stage_val,
-            "device_keys": sorted(case_devs),
+            "device_keys": sorted(installed_devs),
             "module_keys": sorted(case_mods),
-            "accel_chip_keys": sorted(case_accel_chips),
-            "host_chip_keys": sorted(case_host_chips),
+            "chip_keys": sorted(case_chips),
             "vendors": case_vendors,
             "vendor_ids": case_vendor_ids,
             "tasks": sorted(case_tasks),
@@ -1255,7 +1204,7 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
         }
         cases_out[eid] = case_record
 
-        if not case_accel_chips and not case_host_chips:
+        if not (installed_devs or case_mods or case_chips):
             if unlinked_dev_refs:
                 reason = f"关联设备 {', '.join(unlinked_dev_refs)} 暂缺上游芯片边"
             elif case_devs:
@@ -1322,38 +1271,21 @@ def build_atlas(
 
     selected_chip_keys = {k for k, fam in chip_families.items() if _chip_role_match(fam)}
 
-    def _mod_active_chips(mod: dict) -> set[str]:
-        if chip_role == "host":
-            return mod["host_chip_keys"] & selected_chip_keys
-        if chip_role == "all":
-            return (mod["accel_chip_keys"] | mod["host_chip_keys"]) & selected_chip_keys
-        return mod["accel_chip_keys"] & selected_chip_keys
+    module_chips = {
+        mk: (m["accel_chip_keys"] | m["host_chip_keys"]) & selected_chip_keys
+        for mk, m in modules_by_key.items()
+    }
 
     prepared_devices = {}
     for dk, dev in devices_by_key.items():
-        if chip_role == "host":
-            c_keys = dev["host_chip_keys"] & selected_chip_keys
-            m_keys = {mk for mk in dev["host_mod_keys"] if _mod_active_chips(modules_by_key[mk])}
-            compat_m = set()
-            direct_c = dev["direct_host_chips"] & selected_chip_keys
-        elif chip_role == "all":
-            c_keys = (dev["accel_chip_keys"] | dev["host_chip_keys"]) & selected_chip_keys
-            m_keys = {mk for mk in (dev["accel_mod_keys"] | dev["host_mod_keys"]) if _mod_active_chips(modules_by_key[mk])}
-            compat_m = {mk for mk in dev["compat_mod_keys"] if _mod_active_chips(modules_by_key[mk])}
-            direct_c = (dev["direct_accel_chips"] | dev["direct_host_chips"]) & selected_chip_keys
-        else:
-            c_keys = dev["accel_chip_keys"] & selected_chip_keys
-            m_keys = {mk for mk in dev["accel_mod_keys"] if _mod_active_chips(modules_by_key[mk])}
-            compat_m = {mk for mk in dev["compat_mod_keys"] if _mod_active_chips(modules_by_key[mk])}
-            direct_c = dev["direct_accel_chips"] & selected_chip_keys
-
-        if scope in {"integrated", "commercial", "hardware_and_scheme"}:
-            compat_m.clear()
-            c_keys &= dev["integrated_chip_keys"] | dev["host_chip_keys"]
-        elif scope == "compat":
-            c_keys = {ck for mk in compat_m for ck in _mod_active_chips(modules_by_key[mk])}
-            m_keys.clear()
-            direct_c.clear()
+        m_keys, direct_c, compat_m, c_keys = set(), set(), set(), set()
+        if scope != "compat":
+            c_keys = (dev["integrated_chip_keys"] | dev["host_chip_keys"]) & selected_chip_keys
+            m_keys = {mk for mk in dev["mounted_mod_keys"] if module_chips[mk]}
+            direct_c = dev["direct_chip_keys"] & selected_chip_keys
+        if scope in {"all", "compat"}:
+            compat_m = {mk for mk in dev["compat_mod_keys"] if modules_by_key[mk]["accel_chip_keys"] & selected_chip_keys}
+            c_keys.update(ck for mk in compat_m for ck in modules_by_key[mk]["accel_chip_keys"] & selected_chip_keys)
         if not c_keys:
             continue
 
@@ -1367,25 +1299,23 @@ def build_atlas(
         if scope == "commercial" and (dev["kind"] != "整机" or integration_type != "已集成"
                                       or _best_stage(dev["stages"]) != "商业采用"):
             continue
-        if scope == "compat" and integration_type != "兼容验证":
-            continue
+
+        # 直载芯片在图中经过一个展示节点，案例仍直接关联芯片。
+        for ck in direct_c:
+            mk = f"mod:direct:{ck}"
+            m_keys.add(mk)
+            if mk not in modules_by_key:
+                fam = chip_families[ck]
+                module_chips[mk] = {ck}
+                modules_by_key[mk] = {
+                    **fam, "key": mk, "name": f"{fam['name']} 芯片直载", "kind": "芯片直载",
+                    "bucket_id": "direct", "bucket_name": MODULE_BUCKET_MAP["direct"][0],
+                    "variants": [], "specs": [], "is_virtual_direct": True,
+                }
 
         explicit_inds = _explicit_industries(dev["industries"] | dev["terminals"])
-        for cid in dev["case_ids"]:
-            cs_ind = cases_out[cid]["industry_id"]
-            if cs_ind != "unclassified" and cs_ind not in explicit_inds:
-                explicit_inds.append(cs_ind)
         has_explicit_ind = bool(explicit_inds)
         ind_ids = explicit_inds if explicit_inds else ["unclassified"]
-
-        sw_set = set(dev["direct_software"])
-        task_set = set(dev["tasks"])
-        for mk in m_keys | compat_m:
-            sw_set.update(modules_by_key[mk]["software"])
-            task_set.update(modules_by_key[mk]["tasks"])
-        for ck in c_keys:
-            sw_set.update(chip_families[ck]["software"])
-            task_set.update(chip_families[ck]["tasks"])
 
         host_chip_label = " / ".join(dev["host_chips"][:2]) if dev["host_chips"] else (dev["host_boards"][0] if dev["host_boards"] else "")
         host_arch = _host_arch_from_specs(dev["host_chip_ids"], idx["specs"], entities)
@@ -1395,71 +1325,49 @@ def build_atlas(
             "active_chip_keys": c_keys,
             "active_mod_keys": m_keys,
             "active_compat_mods": compat_m,
-            "active_direct_chips": direct_c,
             "integration_type": integration_type,
             "bucket_id": bucket_id,
             "bucket_name": DEVICE_BUCKET_MAP[bucket_id][0],
             "industry_ids": ind_ids,
             "has_explicit_industry": has_explicit_ind,
             "stage": _best_stage(dev["stages"]),
-            "all_software": sw_set,
-            "all_tasks": task_set,
             "host_chip": host_chip_label,
             "host_arch": host_arch,
         }
 
-    for ck in sorted(selected_chip_keys):
-        fam = chip_families[ck]
-        direct_devs = [d for d in prepared_devices.values() if ck in d["active_direct_chips"]]
-        if direct_devs:
-            m_key = f"mod:direct:{ck}"
-            modules_by_key[m_key] = {
-                "key": m_key,
-                "id": fam["id"],
-                "name": f"{fam['name']} 芯片直载",
-                "kind": "芯片直载",
-                "bucket_id": "direct",
-                "bucket_name": MODULE_BUCKET_MAP["direct"][0],
-                "vendor": fam["vendor"],
-                "vendor_id": fam["vendor_id"],
-                "vk": fam["vk"],
-                "accel_chip_keys": {ck} if fam["role_cls"] != "host" else set(),
-                "host_chip_keys": {ck} if fam["role_cls"] == "host" else set(),
-                "member_ids": [fam["id"]],
-                "variants": [],
-                "specs": [],
-                "fact_ids": set(fam["fact_ids"]),
-                "verified_fact_ids": set(fam["verified_fact_ids"]),
-                "doc_ids": set(fam["doc_ids"]),
-                "direct_software": set(fam["direct_software"]),
-                "software": set(fam["software"]),
-                "tasks": set(fam["tasks"]),
-                "models": set(fam["models"]),
-                "industries": set(),
-                "stages": set(),
-                "is_virtual_direct": True,
-            }
-            for d in direct_devs:
-                d["active_mod_keys"].add(m_key)
+    # 选项基于当前芯片与设备范围，独立列出的模组也可以提供适配软件。
+    standalone_modules = scope in {"all", "hardware_and_scheme"}
+    if standalone_modules:
+        active_modules = {mk for mk, chips in module_chips.items() if chips}
+    else:
+        active_modules = {mk for d in prepared_devices.values() for mk in d["active_mod_keys"] | d["active_compat_mods"]}
 
-    # ── Balanced Cross-Cutting Filter Options (Graph-Derived Software Groups) ─
-    all_tasks = sorted(
-        {t for ck in selected_chip_keys for t in chip_families[ck]["tasks"]}
-        | {t for d in prepared_devices.values() for t in d["all_tasks"]}
-    )
-
+    tasks = {t for ck in selected_chip_keys for t in chip_families[ck]["tasks"]}
     sw_chip_map = defaultdict(set)
     sw_dev_map = defaultdict(set)
     for ck in selected_chip_keys:
         for sw in chip_families[ck]["software"]:
             sw_chip_map[sw].add(ck)
+    for mk in active_modules:
+        mod = modules_by_key[mk]
+        tasks.update(mod["tasks"])
+        for sw in mod["software"]:
+            sw_chip_map[sw].update(module_chips[mk])
     for dk, d in prepared_devices.items():
-        for sw in d["all_software"]:
-            sw_dev_map[sw].add(dk)
+        tasks.update(d["tasks"])
+        software_names = set(d["software"])
         for mk in d["active_mod_keys"] | d["active_compat_mods"]:
-            mod = modules_by_key[mk]
-            for sw in mod["direct_software"]:
-                sw_chip_map[sw].update(_mod_active_chips(mod))
+            software_names.update(modules_by_key[mk]["software"])
+        for ck in d["active_chip_keys"]:
+            software_names.update(chip_families[ck]["software"])
+        for sw in software_names:
+            sw_dev_map[sw].add(dk)
+    for cs in cases_out.values():
+        linked = any(dk in prepared_devices and prepared_devices[dk]["active_mod_keys"] for dk in cs["device_keys"])
+        direct = scope == "all" and (active_modules.intersection(cs["module_keys"])
+                                     or selected_chip_keys.intersection(cs["chip_keys"]))
+        if linked or direct:
+            tasks.update(cs["tasks"])
 
     sw_fact_vol = {}
     sw_eco_by_name = {}
@@ -1496,112 +1404,103 @@ def build_atlas(
     # ── Apply Active Cross-Cutting Filters Strictly ──────────────────────────
     q_norm = q.strip().lower()
 
+    def _matches_path(*products: dict, case: dict | None = None) -> bool:
+        if software and not any(software in p["software"] for p in products):
+            return False
+        if task and not (case and task in case["tasks"]) and not any(task in p["tasks"] for p in products):
+            return False
+        return (
+            not q_norm or (case is not None and q_norm in case["name"].lower())
+            or any(q_norm in p["name"].lower() or q_norm in p["vendor"].lower() for p in products)
+        )
+
+    cases_by_device = defaultdict(list)
+    case_links = defaultdict(lambda: {"device_keys": set(), "module_keys": set(), "chip_keys": set()})
+    matched_modules = defaultdict(set)
+
+    def _link_case(cid: int, ck: str, mk: str | None = None, dk: str | None = None):
+        links = case_links[cid]
+        links["chip_keys"].add(ck)
+        if mk and not modules_by_key[mk]["is_virtual_direct"]:
+            links["module_keys"].add(mk)
+        if dk:
+            links["device_keys"].add(dk)
+
+    for cid, cs in cases_out.items():
+        if stage and cs["stage"] != stage:
+            continue
+        for dk in cs["device_keys"]:
+            cases_by_device[dk].append(cs)
+        # 案例直接采用的产品没有对应整机，不能借用其他设备的主控或商业状态。
+        if scope != "all" or host:
+            continue
+        for ck in cs["chip_keys"]:
+            if ck in selected_chip_keys and _matches_path(chip_families[ck], case=cs):
+                _link_case(cid, ck)
+        for mk in cs["module_keys"]:
+            for ck in module_chips[mk]:
+                if _matches_path(modules_by_key[mk], chip_families[ck], case=cs):
+                    matched_modules[mk].add(ck)
+                    _link_case(cid, ck, mk)
+
     filtered_devices = {}
     for dk, d in prepared_devices.items():
-        if task and task not in d["all_tasks"]:
+        if (stage and d["stage"] != stage) or (host and d["host_arch"] != host):
             continue
-        if software and software not in d["all_software"]:
+        mounted, compatible = set(), set()
+        installed, chip_keys, case_ids = set(), set(), set()
+        for mk in d["active_mod_keys"] | d["active_compat_mods"]:
+            compat = mk in d["active_compat_mods"]
+            # 每条路径独立匹配全部条件。兼容关系不构成采用证据。
+            for ck in module_chips[mk] & d["active_chip_keys"]:
+                path = (d, modules_by_key[mk], chip_families[ck])
+                cases = [] if compat else [cs for cs in cases_by_device[dk] if _matches_path(*path, case=cs)]
+                if not cases and not _matches_path(*path):
+                    continue
+                chip_keys.add(ck)
+                matched_modules[mk].add(ck)
+                if compat:
+                    compatible.add(mk)
+                    continue
+                mounted.add(mk)
+                installed.add(ck)
+                for cs in cases:
+                    case_ids.add(cs["id"])
+                    _link_case(cs["id"], ck, mk, dk)
+        if not chip_keys:
             continue
-        if stage and d["stage"] != stage:
-            continue
-        if host and d["host_arch"] != host:
-            continue
-        if q_norm and not (
-            q_norm in d["name"].lower()
-            or q_norm in d["vendor"].lower()
-            or any(q_norm in chip_families[ck]["name"].lower() for ck in d["active_chip_keys"])
-            or any(q_norm in modules_by_key[mk]["name"].lower() for mk in (d["active_mod_keys"] | d["active_compat_mods"]) if mk in modules_by_key)
-        ):
-            continue
-        # 软件或任务可能只属于一个模组，不能沿共享的芯片传到另一款模组。
-        active_modules = d["active_mod_keys"] | d["active_compat_mods"]
-        for criterion, field, direct in ((software, "software", "direct_software"), (task, "tasks", "tasks")):
-            if criterion and criterion not in d[direct]:
-                active_modules = {mk for mk in active_modules if criterion in modules_by_key[mk][field]}
-        eff_chips = {ck for mk in active_modules for ck in _mod_active_chips(modules_by_key[mk])} & d["active_chip_keys"]
-        if not eff_chips:
-            continue
-        mounted = d["active_mod_keys"] & active_modules
-        compatible = d["active_compat_mods"] & active_modules
         filtered_devices[dk] = {
-            **d, "active_chip_keys": eff_chips, "active_mod_keys": mounted, "active_compat_mods": compatible,
-            "installed": {ck for mk in mounted for ck in _mod_active_chips(modules_by_key[mk])} & eff_chips,
+            **d, "active_chip_keys": chip_keys, "active_mod_keys": mounted, "active_compat_mods": compatible,
+            "installed": installed, "case_ids": case_ids,
         }
         if not mounted:
             filtered_devices[dk].update(bucket_id="compat", bucket_name=DEVICE_BUCKET_MAP["compat"][0],
                                         integration_type="兼容验证")
 
-    filtered_modules = {}
-    for mk, m in modules_by_key.items():
-        c_keys = _mod_active_chips(m)
-        if not c_keys:
-            continue
-        mod_devs = [
-            d for d in filtered_devices.values()
-            if mk in (d["active_mod_keys"] | d["active_compat_mods"]) and (c_keys & d["active_chip_keys"])
-        ]
-        if (stage or host or scope in {"integrated", "commercial", "compat"}) and not mod_devs:
-            continue
-        if task and task not in m["tasks"] and not mod_devs:
-            continue
-        if software and software not in m["software"] and not mod_devs:
-            continue
-        if q_norm and not mod_devs and not (
-            q_norm in m["name"].lower()
-            or q_norm in m["vendor"].lower()
-            or any(q_norm in chip_families[ck]["name"].lower() for ck in c_keys)
-        ):
-            continue
-        if m.get("is_virtual_direct") and not mod_devs:
-            continue
-        filtered_modules[mk] = m
-
-    filtered_cases = {}
-    for cid, cs in cases_out.items():
-        cs_chips = (
-            set(cs["host_chip_keys"]) if chip_role == "host"
-            else (set(cs["accel_chip_keys"]) | set(cs["host_chip_keys"])) if chip_role == "all"
-            else set(cs["accel_chip_keys"])
-        ) & selected_chip_keys
-        if not cs_chips:
-            continue
-        if scope == "compat":
-            continue
-        if scope in {"integrated", "commercial", "hardware_and_scheme"} and cs["device_keys"] and not any(dk in filtered_devices for dk in cs["device_keys"]):
-            continue
-        if stage and cs["stage"] != stage:
-            continue
-        if task and task not in cs["tasks"] and not any(dk in filtered_devices for dk in cs["device_keys"]):
-            continue
-        if (software or host) and not any(dk in filtered_devices for dk in cs["device_keys"]):
-            if host or not any(software in chip_families[ck]["software"] for ck in cs_chips):
-                continue
-        if q_norm and not (
-            q_norm in cs["name"].lower()
-            or any(dk in filtered_devices for dk in cs["device_keys"])
-            or any(q_norm in chip_families[ck]["name"].lower() for ck in cs_chips)
-        ):
-            continue
-        filtered_cases[cid] = {**cs, "chip_keys": sorted(cs_chips)}
+    cases_list = [
+        {**cases_out[cid], **{key: sorted(values) for key, values in links.items()}}
+        for cid, links in case_links.items()
+    ]
+    if standalone_modules and not stage and not host:
+        for mk, m in modules_by_key.items():
+            if not m["is_virtual_direct"]:
+                for ck in module_chips[mk]:
+                    if _matches_path(m, chip_families[ck]):
+                        matched_modules[mk].add(ck)
+    filtered_modules = {mk: m for mk, m in modules_by_key.items() if mk in matched_modules}
 
     filtered_chips = []
     for ck in selected_chip_keys:
         fam = chip_families[ck]
-        c_mods = [m for m in filtered_modules.values() if ck in _mod_active_chips(m)]
+        c_mods = [m for mk, m in filtered_modules.items() if ck in matched_modules[mk]]
         c_devs = [d for d in filtered_devices.values() if ck in d["active_chip_keys"]]
-        c_cases = [cs for cs in filtered_cases.values() if ck in cs["chip_keys"]]
-        is_pending = (len(c_mods) == 0 and len(c_devs) == 0 and len(c_cases) == 0)
-        if is_pending and not include_pending:
+        c_cases = [cs for cs in cases_list if ck in cs["chip_keys"]]
+        is_pending = not (c_mods or c_devs or c_cases)
+        if is_pending and (not include_pending or not _matches_path(fam)):
             continue
         if (stage or host) and not c_devs and not c_cases:
             continue
-        if task and not c_devs and not c_mods and task not in fam["tasks"]:
-            continue
-        if software and not c_devs and not c_mods and software not in fam["software"]:
-            continue
         if scope in {"commercial", "compat"} and not c_devs:
-            continue
-        if q_norm and not c_devs and not c_mods and q_norm not in fam["name"].lower() and q_norm not in fam["vendor"].lower():
             continue
 
         role_label = (
@@ -1656,13 +1555,8 @@ def build_atlas(
     # ── Serialize Modules, Devices, Cases, Buckets & Sankey Flows ────────────
     modules_list = []
     for mk, m in filtered_modules.items():
-        c_keys = [ck for ck in sorted(_mod_active_chips(m)) if ck in chip_by_key]
-        if not c_keys:
-            continue
-        m_devs = [
-            d for d in filtered_devices.values()
-            if mk in (d["active_mod_keys"] | d["active_compat_mods"]) and (set(c_keys) & d["active_chip_keys"])
-        ]
+        c_keys = sorted(matched_modules[mk])
+        m_devs = [d for d in filtered_devices.values() if mk in d["active_mod_keys"] or mk in d["active_compat_mods"]]
         chip_vendor = chip_by_key[c_keys[0]]["vendor"]
         is_first_party = bool(m["vendor"] and chip_vendor and _canon_vendor_key(m["vendor"], vendor_alias_map) == _canon_vendor_key(chip_vendor, vendor_alias_map))
         pills = _spec_summary_pills(m["specs"], limit=3)
@@ -1692,14 +1586,9 @@ def build_atlas(
 
     devices_list = []
     for dk, d in filtered_devices.items():
-        c_keys = [ck for ck in sorted(d["active_chip_keys"]) if ck in chip_by_key]
-        if not c_keys:
-            continue
-        m_keys = [
-            mk for mk in sorted(d["active_mod_keys"] | d["active_compat_mods"])
-            if mk in mod_by_key and (set(mod_by_key[mk]["chip_keys"]) & set(c_keys))
-        ]
-        m_buckets = sorted({mod_by_key[mk]["bucket_id"] for mk in m_keys}) or ["direct"]
+        c_keys = sorted(d["active_chip_keys"])
+        m_keys = sorted(d["active_mod_keys"] | d["active_compat_mods"])
+        m_buckets = sorted({mod_by_key[mk]["bucket_id"] for mk in m_keys})
         pills = _spec_summary_pills(d["specs"], limit=3)
         ai_compute = next((p for p in pills if "tops" in p.lower()), "")
         tier_bonus = 240 if d["bucket_id"] in {"ipc", "vision", "server", "robot", "general"} else (140 if d["bucket_id"] == "kit" else (40 if d["bucket_id"] == "scheme" else 0))
@@ -1717,11 +1606,11 @@ def build_atlas(
             "chip_keys": c_keys,
             "module_keys": m_keys,
             "module_bucket_ids": m_buckets,
-            "integrated_chip_keys": sorted(d["installed"].intersection(c_keys)),
-            "compat_module_keys": sorted(d["active_compat_mods"].intersection(m_keys)),
+            "integrated_chip_keys": sorted(d["installed"]),
+            "compat_module_keys": sorted(d["active_compat_mods"]),
             "industry_ids": d["industry_ids"],
             "has_explicit_industry": d["has_explicit_industry"],
-            "case_ids": sorted(d["case_ids"] & filtered_cases.keys()),
+            "case_ids": sorted(d["case_ids"]),
             "host_chip": d["host_chip"],
             "host_arch": d["host_arch"],
             "ai_compute": ai_compute,
@@ -1739,7 +1628,7 @@ def build_atlas(
         })
     devices_list.sort(key=lambda d: (-d["score"], -d["fact_count"], d["name"]))
 
-    cases_list = sorted(filtered_cases.values(), key=lambda c: (-c["fact_count"], c["name"]))
+    cases_list.sort(key=lambda c: (-c["fact_count"], c["name"]))
 
     mod_bucket_cards = []
     for bk, bname, bdesc in MODULE_BUCKETS:
@@ -1803,13 +1692,10 @@ def build_atlas(
             d2i[(d["bucket_id"], ik)]["chips"].update(d["integrated_chip_keys"] or d["chip_keys"])
     for cs in cases_list:
         for dk in cs["device_keys"]:
-            if dk not in filtered_devices:
-                continue
             d = filtered_devices[dk]
-            linked_chips = d["installed"].intersection(cs["chip_keys"])
-            if linked_chips:
-                d2i[(d["bucket_id"], cs["industry_id"])]["cases"].add(cs["id"])
-                d2i[(d["bucket_id"], cs["industry_id"])]["chips"].update(linked_chips)
+            flow = d2i[(d["bucket_id"], cs["industry_id"])]
+            flow["cases"].add(cs["id"])
+            flow["chips"].update(d["installed"])
 
     flows = {
         "chip_to_module": [
@@ -1872,7 +1758,7 @@ def build_atlas(
             "updated_at": latest_updated,
         },
         "filter_options": {
-            "tasks": all_tasks,
+            "tasks": sorted(tasks),
             "software_groups": software_groups,
             "stages": all_stages,
             "hosts": all_hosts,

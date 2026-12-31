@@ -281,6 +281,123 @@ def test_nested_board_chips_reach_the_device_and_its_case(client, record, board_
     assert topology["track_b"]["chip"]["name"] == "NPU-X"
 
 
+@pytest.mark.parametrize("params", [{"software": "Test Runtime"}, {"host": "ARM"}, {"task": "目标检测"}])
+def test_case_keeps_only_the_selected_devices_and_their_installed_components(client, record, params):
+    project = atlas.Node(kind="采用案例", name="Shared project")
+    runtime = atlas.Node(kind="软件", name="Test Runtime")
+    for name, chip, arch in (("A", "X100", "ARM"), ("B", "Y200", "x86"), ("C", "Y200", "ARM")):
+        box = atlas.Node(kind="整机", name=f"Box {name}")
+        card = atlas.Node(kind="加速卡", name=f"Card {name}")
+        record(card, "搭载芯片", atlas.Node(kind="芯片", name=chip, category="独立 AI 加速器"))
+        record(box, "包含组件", card)
+        record(box, "规格", box, field="CPU", value=arch)
+        if name in {"A", "B"}:
+            record(project, "案例设备", box)
+        if name in {"A", "C"}:
+            record(runtime, "支持设备", card)
+            record(box, "执行任务", atlas.Node(kind="AI任务", name="目标检测"))
+    url = "/api/industry/atlas"
+    before = client.get(url).json()
+    assert {c["name"]: c["case_count"] for c in before["chips"]} == {"X100": 1, "Y200": 1}
+    data = client.get(url, params=params).json()
+    devices = {d["name"]: d for d in data["devices"]}
+    assert set(devices) == {"Box A", "Box C"}
+    assert {c["name"]: c["case_count"] for c in data["chips"]} == {"X100": 1, "Y200": 0}
+    case, = data["cases"]
+    assert case["device_keys"] == [devices["Box A"]["key"]]
+    assert case["module_keys"] == devices["Box A"]["module_keys"]
+    assert case["chip_keys"] == devices["Box A"]["integrated_chip_keys"]
+    assert devices["Box A"]["case_ids"] == [case["id"]]
+    assert not devices["Box C"]["case_ids"]
+
+
+def test_case_excludes_unmatched_cards_and_compatible_only_paths(client, record):
+    project = atlas.Node(kind="采用案例", name="Dual card project")
+    first = atlas.Node(kind="整机", name="Installed")
+    second = atlas.Node(kind="整机", name="Optional")
+    card = atlas.Node(kind="加速卡", name="Card X")
+    other = atlas.Node(kind="加速卡", name="Card Y")
+    record(card, "搭载芯片", atlas.Node(kind="芯片", name="X100", category="独立 AI 加速器"))
+    record(other, "搭载芯片", atlas.Node(kind="芯片", name="Y200", category="独立 AI 加速器"))
+    record(first, "包含组件", card)
+    record(second, "兼容设备", card, level="厂商验证")
+    for box in (first, second):
+        record(box, "包含组件", other)
+        record(project, "案例设备", box)
+    record(atlas.Node(kind="软件", name="Driver"), "支持设备", card)
+    data = client.get("/api/industry/atlas", params={"software": "Driver"}).json()
+    devices = {d["name"]: d for d in data["devices"]}
+    case, = data["cases"]
+    assert case["chip_keys"] == ["x100"]
+    assert case["module_keys"] == devices[first.name]["module_keys"]
+    assert case["device_keys"] == [devices[first.name]["key"]]
+    assert not devices[second.name]["case_ids"]
+    assert not devices[second.name]["integrated_chip_keys"]
+    assert [f["source"] for f in data["flows"]["device_to_industry"] if f["case_count"]] == ["general"]
+
+
+def test_direct_adoptions_match_their_own_chip_or_module(client, record):
+    project = atlas.Node(kind="采用案例", name="Direct project", category="技术验证")
+    chip = atlas.Node(kind="芯片", name="X100", category="独立 AI 加速器")
+    card = atlas.Node(kind="加速卡", name="Card Y")
+    record(card, "搭载芯片", atlas.Node(kind="芯片", name="Y200", category="独立 AI 加速器"))
+    record(project, "采用产品", card)
+    record(project, "采用产品", chip)
+    record(atlas.Node(kind="软件", name="Chip SDK"), "支持设备", chip)
+    record(atlas.Node(kind="软件", name="Card SDK"), "支持设备", card)
+    url = "/api/industry/atlas"
+    for params in ({"stage": "技术验证"}, {"q": "Direct project"}):
+        data = client.get(url, params=params).json()
+        case, = data["cases"]
+        assert not case["device_keys"]
+        assert case["chip_keys"] == sorted(c["key"] for c in data["chips"]) == ["x100", "y200"]
+        assert case["module_keys"] == [data["modules"][0]["key"]]
+    case, = client.get(url, params={"software": "Chip SDK"}).json()["cases"]
+    assert case["chip_keys"] == ["x100"] and not case["module_keys"]
+    data = client.get(url, params={"software": "Card SDK"}).json()
+    case, = data["cases"]
+    assert case["chip_keys"] == ["y200"]
+    assert case["module_keys"] == [data["modules"][0]["key"]]
+    assert not client.get(url, params={"host": "ARM"}).json()["cases"]
+    groups = client.get(url).json()["filter_options"]["software_groups"]
+    assert {item["value"] for group in groups for item in group["items"]} == {"Chip SDK", "Card SDK"}
+
+
+def test_case_filters_must_match_the_same_chip_on_a_shared_board(client, record):
+    chip = atlas.Node(kind="芯片", name="X100", category="独立 AI 加速器")
+    other = atlas.Node(kind="芯片", name="Y200", category="独立 AI 加速器")
+    board = atlas.Node(kind="核心板", name="Dual board")
+    box = atlas.Node(kind="整机", name="Box")
+    record(board, "包含组件", chip)
+    record(board, "包含组件", other)
+    record(box, "包含组件", board)
+    record(atlas.Node(kind="采用案例", name="Box project"), "案例设备", box)
+    record(atlas.Node(kind="采用案例", name="Board project"), "采用产品", board)
+    record(atlas.Node(kind="软件", name="Chip SDK"), "支持设备", chip)
+    record(other, "执行任务", atlas.Node(kind="AI任务", name="目标检测"))
+    url = "/api/industry/atlas"
+    data = client.get(url, params={"software": "Chip SDK"}).json()
+    assert data["modules"][0]["chip_keys"] == data["devices"][0]["chip_keys"] == ["x100"]
+    assert [cs["chip_keys"] for cs in data["cases"]] == [["x100"], ["x100"]]
+    data = client.get(url, params={"software": "Chip SDK", "task": "目标检测"}).json()
+    assert not data["cases"] and not data["chips"] and not data["devices"] and not data["modules"]
+
+
+def test_case_specific_filters_do_not_transfer_between_projects_on_one_device(client, record):
+    box = atlas.Node(kind="整机", name="Box")
+    record(box, "搭载芯片", atlas.Node(kind="芯片", name="X100", category="独立 AI 加速器"))
+    for name, task in (("First project", "目标检测"), ("Second project", "语音处理")):
+        case = atlas.Node(kind="采用案例", name=name)
+        record(case, "案例设备", box)
+        record(case, "执行任务", atlas.Node(kind="AI任务", name=task))
+    for params in ({"q": "First project"}, {"task": "目标检测"}):
+        data = client.get("/api/industry/atlas", params=params).json()
+        project, = data["cases"]
+        assert project["name"] == "First project"
+        assert data["devices"][0]["case_ids"] == [project["id"]]
+        assert data["chips"][0]["case_count"] == 1
+
+
 def test_compatibility_does_not_prove_adoption_or_chip_support(client, record):
     chip = atlas.Node(kind="芯片", name="X100", category="独立 AI 加速器")
     mod = atlas.Node(kind="加速模组", name="X-M")
