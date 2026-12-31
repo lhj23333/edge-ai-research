@@ -1281,6 +1281,60 @@ def test_display_grouping_preserves_distinct_names_and_models(client, record, ki
     assert all(not item["folded_count"] for item in items)
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_unbranded_variant_cannot_bridge_suppliers(client, record, reverse):
+    for kind in ("整机", "加速卡"):
+        left = atlas.Node(kind=kind, name="Left", brand="First")
+        right = atlas.Node(kind=kind, name="Right", brand="Second")
+        middle = atlas.Node(kind=kind, name="Middle")
+        relations = [(left, "具有变体", middle), (middle, "具有变体", right)]
+        for relation in reversed(relations) if reverse else relations:
+            record(*relation)
+        for product in (left, right):
+            record(product, "搭载芯片", atlas.Node(kind="芯片", name=product.name, category="独立 AI 加速器"))
+    data = client.get("/api/industry/atlas").json()
+    for items in (data["devices"], [m for m in data["modules"] if not m["is_virtual_direct"]]):
+        assert {item["vendor"]: item["chip_keys"] for item in items} == {"First": ["left"], "Second": ["right"]}
+
+
+def test_brand_assignments_override_earlier_variant_grouping(client, record):
+    products = [atlas.Node(kind="整机", name=name) for name in ("Left", "Right")]
+    record(products[0], "具有变体", products[1])
+    for product in products:
+        record(product, "品牌归属", atlas.Node(kind="厂商", name=f"Brand {product.name}"))
+        record(product, "搭载芯片", atlas.Node(kind="芯片", name=product.name, category="独立 AI 加速器"))
+    data = client.get("/api/industry/atlas").json()
+    assert {d["vendor"] for d in data["devices"]} == {"Brand Left", "Brand Right"}
+
+
+@pytest.mark.parametrize("kind,group", [("整机", "devices"), ("加速卡", "modules")])
+def test_vendor_inventory_uses_a_member_with_its_own_brand_evidence(client, record, kind, group):
+    vendor = atlas.Node(kind="厂商", name="Maker")
+    known = atlas.Node(kind=kind, name="Registered")
+    other = atlas.Node(kind=kind, name="Generic")
+    record(known, "具有变体", other)
+    record(vendor, "提供产品", known)
+    record(other, "搭载芯片", atlas.Node(kind="芯片", name="Processor", category="独立 AI 加速器"))
+    record(other, "规格", other, field="功耗", value="5 W")
+    maker, = client.get("/api/industry/ecosystem").json()["vendors"]["items"]
+    assert [item["name"] for item in maker[group]] == [known.name]
+    product, = client.get("/api/industry/atlas").json()[group]
+    assert product["name"] == other.name and not product["vendor"]
+
+
+def test_vendor_inventory_keeps_products_without_a_chip_path(client, record):
+    vendor = atlas.Node(kind="厂商", name="Maker")
+    for kind in ("加速卡", "主板", "整机"):
+        record(vendor, "提供产品", atlas.Node(kind=kind, name=kind))
+    data = client.get("/api/industry/atlas").json()
+    assert not data["modules"] and not data["devices"]
+    maker, = client.get("/api/industry/ecosystem").json()["vendors"]["items"]
+    assert [m["kind"] for m in maker["modules"]] == ["加速卡"]
+    assert {d["kind"] for d in maker["devices"]} == {"主板", "整机"}
+    assert all(d["unlinked"] for d in maker["devices"])
+    assert maker["tier"] == "模组与板卡厂商"
+
+
 def test_shared_series_is_not_a_chip_installation(client, record):
     chip = atlas.Node(kind="芯片", name="Processor", category="独立 AI 加速器")
     series = atlas.Node(kind="产品系列", name="Series 2027")

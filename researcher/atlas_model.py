@@ -788,20 +788,39 @@ def _path_hosts(paths, idx, entities, core):
 def _display_groups(products, idx, links, vendor_of, paths_by_product):
     """明确的变体关系优先。名称归组受品牌、形态、型号、系列和安装依据限制。"""
     groups = _UnionFind()
+    vendors = {eid: vendor_of(eid)[2] for eid in products}
+    unbranded_links = []
     for (parent, child), (predicate, _, _) in links.items():
-        if parent in products and child in products and predicate in {"具有变体", "对应料号"}:
-            kind = products[parent]["kind"]
-            if kind != products[child]["kind"]:
-                continue
-            # 变体仍可相互跳转，但不同物理形态必须分别统计流向。
-            if kind in MODULE_KINDS and _module_bucket(kind, products[parent]["name"]) != _module_bucket(kind, products[child]["name"]):
-                continue
+        if parent not in products or child not in products or predicate not in {"具有变体", "对应料号"}:
+            continue
+        kind = products[parent]["kind"]
+        if kind != products[child]["kind"]:
+            continue
+        # 变体仍可相互跳转，但不同物理形态必须分别统计流向。
+        if kind in MODULE_KINDS and (
+            _module_bucket(kind, products[parent]["name"]) != _module_bucket(kind, products[child]["name"])
+        ):
+            continue
+        if vendors[parent] == vendors[child]:
             groups.union(parent, child)
+        elif not vendors[parent]:
+            unbranded_links.append((parent, child))
+        elif not vendors[child]:
+            unbranded_links.append((child, parent))
+
+    # 先收齐整组无品牌变体相邻的厂商，再决定是否归组，避免录入顺序决定品牌。
+    neighbors = defaultdict(list)
+    for unknown, known in unbranded_links:
+        neighbors[groups.find(unknown)].append(known)
+    for unknown, known_items in neighbors.items():
+        if len({vendors[i] for i in known_items}) == 1:
+            for known in known_items:
+                groups.union(unknown, known)
 
     representatives = {}
     systems = {}
     for eid, entity in products.items():
-        vendor = vendor_of(eid)[2]
+        vendor = vendors[eid]
         if not vendor:
             continue
         kind, name = entity["kind"], entity["normalized_name"]
@@ -1039,7 +1058,7 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
     modules_by_key = {}
     entity_to_mod_key = {}
     for members in _display_groups(mod_entities, idx, v_links, _entity_vendor, paths_by_product):
-        if not any(mid in module_chips for mid in members):
+        if not any(idx["facts"][i] for i in members):
             continue
         members.sort(key=lambda i: (
             i not in module_chips,
@@ -1051,7 +1070,6 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
         ))
         primary_id = members[0]
         pe = entities[primary_id]
-        vid, v_name, vk = _entity_vendor(primary_id)
         m_name = pe["name"].strip()
         bucket_id = _module_bucket(pe["kind"], m_name)
         m_key = f"mod:{primary_id}"
@@ -1062,9 +1080,6 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
             "kind": pe["kind"],
             "bucket_id": bucket_id,
             "bucket_name": MODULE_BUCKET_MAP[bucket_id][0],
-            "vendor": v_name,
-            "vendor_id": vid,
-            "vk": vk,
             "member_ids": list(members),
             "variants": [{"id": i, "name": entities[i]["name"], "kind": entities[i]["kind"], "variant": entities[i]["variant"]} for i in members],
             "is_virtual_direct": False,
@@ -1081,10 +1096,9 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
             -len(idx["facts"][i]), i,
         ))
         primary_id = members[0]
-        if not paths_by_product[primary_id]:
+        if not any(idx["facts"][i] for i in members):
             continue
         pe = entities[primary_id]
-        vid, v_name, vk = _entity_vendor(primary_id)
 
         d_key = f"dev:{primary_id}"
         dev = {
@@ -1092,9 +1106,6 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
             "id": primary_id,
             "name": pe["name"].strip(),
             "kind": pe["kind"],
-            "vendor": v_name,
-            "vendor_id": vid,
-            "vk": vk,
             "member_ids": list(members),
             "variants": [{"id": i, "name": entities[i]["name"], "kind": entities[i]["kind"], "variant": entities[i]["variant"]} for i in members],
         }
@@ -2490,15 +2501,19 @@ def build_ecosystem(*, evidence: str = "published", q: str = "") -> dict:
         if cf["vk"]:
             fact_ids = set().union(*(idx["facts"][v["id"]] for v in cf["variants"]))
             v_chips[cf["vk"]].append({"id": cf["id"], "name": cf["name"], "role_cls": cf["role_cls"], "fact_count": len(fact_ids)})
-    for m in core["modules_by_key"].values():
-        if m["vk"]:
-            v_mods[m["vk"]].append({"id": m["id"], "name": m["name"], "kind": m["kind"]})
-    for d in core["devices_by_key"].values():
-        if d["vk"]:
-            v_devs[d["vk"]].append({"id": d["id"], "name": d["name"], "kind": d["kind"]})
-    for ud in core["unlinked_devices"]:
-        if ud["vendor"]:
-            v_devs[_canon_vendor_key(ud["vendor"], vendor_alias_map)].append({"id": ud["id"], "name": ud["name"], "kind": ud["kind"], "unlinked": True})
+    # 厂商清单只能使用有厂商依据的成员，即使地图上的代表型号另有选择。
+    for groups, inventory in ((core["modules_by_key"], v_mods), (core["devices_by_key"], v_devs)):
+        for group in groups.values():
+            for eid in group["member_ids"]:
+                vk = core["entity_vendor"](eid)[2]
+                if not vk:
+                    continue
+                entity = entities[eid]
+                item = {"id": eid, "name": entity["name"], "kind": entity["kind"]}
+                if entity["kind"] in DEVICE_KINDS:
+                    item["unlinked"] = not core["paths_by_product"][eid]
+                inventory[vk].append(item)
+                break
     for cs in core["cases_out"].values():
         for vid in cs["vendor_ids"]:
             if vid in entities:
