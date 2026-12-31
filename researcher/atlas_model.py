@@ -2549,23 +2549,31 @@ def build_ecosystem(*, evidence: str = "published", q: str = "") -> dict:
         })
     vendor_cards.sort(key=lambda x: (-x["footprint"], -x["fact_count"], x["name"]))
 
-    # 同名线索只用于提示，不能把待复核的两家厂商合并统计。
+    # 证据口径决定哪些档案可见。搜索命中其中一家时，保留整组待复核关系。
     visible = {i: card for card in vendor_cards for i in card["ids"]}
     pending = defaultdict(list)
     for case in atlas_catalog.cases():
         if case["issue"] != atlas_catalog.VENDOR_REVIEW or case["decision"] != "open":
             continue
         owner, other = case["node"]["entity_id"], case["other"]["entity_id"]
-        if owner in visible and other in visible:
+        if owner in entities and other in entities:
             pending[owner].append(other)
     unmerged_vendor_dups = []
     for owner, others in pending.items():
         ids = [owner, *others]
+        if not any(i in visible for i in ids):
+            continue
         rows = [{"id": i, "name": entities[i]["name"], "facts": len(idx["facts"][i])} for i in ids]
         unmerged_vendor_dups.append({"entities": rows})
         for i in ids:
-            visible[i]["review_candidates"] = [r for r in rows if r["id"] != i]
+            if i in visible:
+                visible[i]["review_candidates"] = [r for r in rows if r["id"] != i]
 
+    def matching_gaps(records, fields):
+        return [row for row in records if not q_norm or any(q_norm in row[key].lower() for key in fields)]
+
+    cases = matching_gaps(core["unlinked_cases"], ("name", "stage", "industry_name", "reason"))
+    devices = matching_gaps(core["unlinked_devices"], ("name", "kind", "vendor", "reason"))
     active_version_count = sum(item["version_count"] for item in software_items)
     eco_counts, cat_counts = defaultdict(int), defaultdict(int)
     for sw in software_items:
@@ -2577,8 +2585,8 @@ def build_ecosystem(*, evidence: str = "published", q: str = "") -> dict:
             "software_count": len(software_items), "version_count": active_version_count,
             "model_count": len(model_rows), "vendor_count": len(vendor_cards),
             "raw_vendor_records": sum(len(v["ids"]) for v in vendor_cards),
-            "unlinked_case_count": len(core["unlinked_cases"]),
-            "unlinked_device_count": len(core["unlinked_devices"]),
+            "unlinked_case_count": len(cases),
+            "unlinked_device_count": len(devices),
             "duplicate_vendor_groups": len(unmerged_vendor_dups), "updated_at": latest_updated,
         },
         "software": {
@@ -2589,8 +2597,8 @@ def build_ecosystem(*, evidence: str = "published", q: str = "") -> dict:
         "models": {"chip_columns": chip_columns, "rows": model_rows},
         "vendors": {"items": vendor_cards},
         "gaps": {
-            "unlinked_cases": core["unlinked_cases"],
-            "unlinked_devices": core["unlinked_devices"],
+            "unlinked_cases": cases,
+            "unlinked_devices": devices,
             "unmerged_vendors": unmerged_vendor_dups,
             "evidence_stats": ev_stats,
         },

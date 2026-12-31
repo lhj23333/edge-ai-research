@@ -417,7 +417,14 @@
   border-bottom: 1px solid rgb(243 169 95 / 35%);
   color: #f7c28d;
   font-size: 12px;
-  cursor: pointer;
+}
+#atlas-notice { cursor: pointer; }
+
+/* 请求完成前或失败后保留筛选入口，避免把旧结果当作新条件下的依据。 */
+#atlas-app:is([aria-busy="true"], :has(#atlas-load-error:not([hidden])))
+  :is(.atlas-view:not(#view-ecosystem), .eco-workspace, .eco-kpis, .eco-subtabs .col-badge,
+      .atlas-context-pill, .filter-updated) {
+  visibility: hidden;
 }
 
 /* ── Shared View Container ───────────────────────────────────────────────── */

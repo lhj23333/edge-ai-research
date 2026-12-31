@@ -59,7 +59,7 @@
 | 路径 | 用途和参数 |
 | --- | --- |
 | `/atlas` | 产业格局与生态下钻共用的芯片、模组、设备、案例和流向。可按 `chip_role`、`scope`、`evidence`、`task`、`software_id`、`stage`、`host` 和 `q` 筛选。设置 `include_pending=true` 可显示尚无下游关系的芯片。 |
-| `/ecosystem` | 查询软件、模型和厂商，支持 `evidence` 和 `q`。软件版本的每项发布或使用依据见 `versions[].relations[]`。 |
+| `/ecosystem` | 查询软件、模型、厂商和资料缺口，支持 `evidence` 和 `q`。软件版本的每项发布或使用依据见 `versions[].relations[]`。 |
 | `/topology/{id}` | 读取产品、型号、系列或部署方案的主控、加速组件、上下游关系和指标依据，使用当前已发布事实。下游列表返回完整结果，图中只展示其中一部分。 |
 | `/overview` | 统计档案、关系、事实、待复核和待补充数量。 |
 | `/search` | 按 `q`、`kind`、`predicate`、`related_id`、`classification`、`grade`、`since` 和 `date_kind` 查找档案。用 `related_id` 指定关系的目标档案编号。用 `offset` 和 `limit` 分页。省略 `view` 搜索全部档案，`view=missing` 查找待补充档案，`view=compare` 查找可对比档案，可用 `prefer_kind` 优先列出同类对象。 |

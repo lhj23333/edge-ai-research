@@ -121,12 +121,31 @@ def test_ecosystem_and_review_share_open_vendor_candidates(client, csrf):
     assert eco["kpis"]["duplicate_vendor_groups"] == 1
     assert {v["id"] for v in eco["vendors"]["items"]} == {a, b}
     assert {v["id"] for v in eco["gaps"]["unmerged_vendors"][0]["entities"]} == {a, b}
+    match = client.get(path, params={"q": "Inc."}).json()
+    card, = match["vendors"]["items"]
+    assert card["id"] == b and [v["id"] for v in card["review_candidates"]] == [a]
+    assert match["gaps"]["unmerged_vendors"] == eco["gaps"]["unmerged_vendors"]
+    assert not client.get(path, params={"q": "Inc.", "evidence": "verified"}).json()["gaps"]["unmerged_vendors"]
     client.post("/api/industry/edits", data=dict(
         csrf=csrf, id=a, case_key=record["key"], action="review_case",
         previous="open", decision="dismissed", reason="同名但不同主体",
     ))
     assert not client.get(path).json()["gaps"]["unmerged_vendors"]
     assert client.get(path).json()["kpis"]["vendor_count"] == 2
+
+
+def test_ecosystem_gap_search_filters_records_and_counts_by_evidence(client, record):
+    for project, device, grade in (("North", "Beacon", "厂商宣称"), ("South", "Compass", "人工核对")):
+        record(atlas.Node(kind="采用案例", name=project), "案例设备",
+               atlas.Node(kind="整机", name=device), grade=grade)
+    url = "/api/industry/ecosystem"
+    data = client.get(url, params={"q": " BEACON "}).json()
+    assert [d["name"] for d in data["gaps"]["unlinked_devices"]] == ["Beacon"]
+    assert [c["name"] for c in data["gaps"]["unlinked_cases"]] == ["North"]
+    assert data["kpis"]["unlinked_device_count"] == data["kpis"]["unlinked_case_count"] == 1
+    verified = client.get(url, params={"q": "Beacon", "evidence": "verified"}).json()
+    assert not verified["gaps"]["unlinked_devices"] and not verified["gaps"]["unlinked_cases"]
+    assert verified["kpis"]["unlinked_device_count"] == verified["kpis"]["unlinked_case_count"] == 0
 
 
 def test_topology_uses_one_evidence_list_for_all_specifications(client, record):

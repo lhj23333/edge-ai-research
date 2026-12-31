@@ -78,11 +78,29 @@ def verify_navigation(page, ready):
     page.locator(".search-hit").filter(has_text=f"#{version} ·").click()
     expect(page.locator("#eco-inspector .ins-tag")).to_contain_text(f"#{software['id']}")
 
+    verified = page.request.get(URL + "/api/industry/ecosystem?evidence=verified").json()
+    categories = {c["name"] for c in verified["software"]["categories"]}
+    removed = next((c["name"] for c in data["software"]["categories"] if c["name"] not in categories), None)
+    category = page.get_by_label("软件类别", exact=True)
+    if removed:
+        category.select_option(removed)
     page.locator("#eco-evidence").select_option("verified")
     expect(ready).to_be_visible()
+    if removed:
+        expect(category).to_have_value(removed)
+        expect(category.locator("option:checked")).to_have_text(f"{removed} (0)")
     page.locator('[data-mode="sankey"]').click()
     expect(ready).to_be_visible()
     expect(page.locator("#f-evidence")).to_have_value("verified")
+
+    page.goto(URL + "/map?view=drilldown&include_pending=1")
+    expect(ready).to_be_visible()
+    page.locator("#m-col-1 .m-card").last.click()
+    href = page.locator('#m-col-4-summary a[href^="/map/entity/"]').get_attribute("href")
+    page.locator('[data-mode="topology"]').click()
+    expect(ready).to_be_visible()
+    assert parse_qs(urlsplit(page.url).query)["entity"] == [href.rsplit("/", 1)[-1]]
+    expect(page.locator('#topo-inspector a.ins-btn[href^="/map/entity/"]')).to_have_attribute("href", href)
 
     page.goto(URL + "/map?view=drilldown&task=__missing_task__")
     expect(ready).to_be_visible()
@@ -133,14 +151,168 @@ def verify_drilldown_paths(page, ready):
         expect(page.locator("#f-software")).to_have_value(sid)
 
 
+def verify_filter_requests(page, ready):
+    error = page.locator("#atlas-load-error")
+    page.route("**/api/industry/atlas?*", lambda route: route.abort(), times=1)
+    page.goto(URL + "/map?view=drilldown&task=__missing_task__")
+    expect(error).to_be_visible()
+    expect(page.locator("#f-task")).to_have_value("__missing_task__")
+    page.locator("#f-clear").click()
+    expect(ready).to_be_visible()
+    expect(error).to_be_hidden()
+    expect(page.locator("#f-task")).to_have_value("")
+
+    for mode, control, choice, results in (
+        ("ecosystem", "#eco-evidence", "verified", "#eco-workspace"),
+        ("drilldown", "#f-chip-role", "host", "#view-drilldown"),
+    ):
+        page.goto(f"{URL}/map?view={mode}")
+        expect(ready).to_be_visible()
+        expect(page.locator(results)).to_be_visible()
+        page.context.set_offline(True)
+        try:
+            page.locator(control).select_option(choice)
+            expect(error).to_be_visible()
+            expect(page.locator(results)).to_be_hidden()
+            expect(page.locator(control)).to_be_visible()
+        finally:
+            page.context.set_offline(False)
+        error.locator("button").click()
+        expect(ready).to_be_visible()
+        expect(error).to_be_hidden()
+        expect(page.locator(results)).to_be_visible()
+        expect(page.locator(control)).to_have_value(choice)
+
+    chips = page.request.get(URL + "/api/industry/atlas?chip_role=host").json()["chips"]
+    assert parse_qs(urlsplit(page.url).query).get("chip", []) == [c["key"] for c in chips[:1]]
+
+    # 暂缓前一个请求，让两个真实响应按相反顺序返回。
+    delayed = []
+    page.route("**/api/industry/atlas?*", lambda route: delayed.append(route), times=1)
+    role = page.locator("#f-chip-role")
+    role.select_option("all")
+    expect(page.locator("#atlas-app")).to_have_attribute("aria-busy", "true")
+    with page.expect_response("**/api/industry/atlas?*") as current:
+        role.select_option("discrete")
+    expect(ready).to_be_visible()
+    with page.expect_response(delayed[0].request.url):
+        delayed[0].continue_()
+    page.wait_for_load_state("networkidle")
+    expect(role).to_have_value("discrete")
+    selected = current.value.json()["chips"]
+    expect(page.locator("#m-col-1 .m-card-name")).to_have_text([c["name"] for c in selected])
+    expect(error).to_be_hidden()
+
+    # 新筛选请求失败后，搜索仍应打开指定档案，不能沿用之前的地图索引。
+    target = selected[0]["id"]
+    page.route("**/api/industry/atlas?*", lambda route: route.abort(), times=1)
+    role.select_option("host")
+    expect(error).to_be_visible()
+    page.locator("#atlas-search").fill(f"#{target}")
+    page.locator(".search-hit").filter(has_text=f"#{target} ·").click()
+    expect(ready).to_be_visible()
+    assert parse_qs(urlsplit(page.url).query)["entity"] == [str(target)]
+
+
+def verify_chip_search(page, ready):
+    data = page.request.get(URL + "/api/industry/atlas").json()
+    chips = [c for c in data["chips"] if c["device_count"]]
+    if len(chips) < 2:
+        return
+    first, other = chips[:2]
+    page.goto(URL + "/map?" + urlencode({"view": "sankey", "chip": first["key"]}))
+    expect(ready).to_be_visible()
+    modules = [m for m in data["modules"] if first["key"] in m["chip_keys"]]
+    bucket = next((m["bucket_id"] for m in modules
+                   if not any(p["device_count"] for p in m["paths"] if p["chip_key"] == first["key"])),
+                  modules[-1]["bucket_id"])
+    name = next(b["name"] for b in data["buckets"]["modules"] if b["id"] == bucket)
+    page.locator("#sankey-svg .sk-node[role=button]").filter(has=page.get_by_text(name, exact=True)).click()
+    active_filter = page.locator("#sankey-focus-bar .fs-left button")
+    expect(active_filter).to_be_visible()
+    targets = {p["module_id"] or m["id"] for m in modules if m["bucket_id"] == bucket
+               for p in m["paths"] if p["chip_key"] == first["key"]}
+    devices = {p["device_id"] for d in data["devices"] for p in d["paths"]
+               if p["chip_key"] == first["key"] and (p["module_id"] or first["id"]) in targets}
+    targets = devices or targets
+    page.locator('[data-mode="topology"]').click()
+    expect(ready).to_be_visible()
+    assert int(parse_qs(urlsplit(page.url).query)["entity"][0]) in targets
+    page.locator('[data-mode="sankey"]').click()
+    expect(active_filter).to_be_visible()
+    page.locator("#atlas-search").fill(f"#{other['id']}")
+    page.locator(".search-hit").filter(has_text=f"#{other['id']} ·").click()
+    expect(ready).to_be_visible()
+    assert parse_qs(urlsplit(page.url).query)["chip"] == [other["key"]]
+    expect(active_filter).to_be_hidden()
+    expect(page.locator("#sankey-svg [data-device-id]").first).to_be_visible()
+
+
+def verify_ecosystem_search(page, ready):
+    endpoint = URL + "/api/industry/ecosystem"
+    data = page.request.get(endpoint).json()
+    software, version = max(
+        ((s, v) for s in data["software"]["items"] for v in s["versions"]),
+        key=lambda pair: len(pair[1]["relations"]),
+    )
+    page.goto(URL + "/map?view=ecosystem")
+    expect(ready).to_be_visible()
+    search = page.locator("#eco-filter-q")
+
+    def query(value):
+        with page.expect_response(endpoint + "?*") as response:
+            search.fill(value)
+        expect(ready).to_be_visible()
+        assert parse_qs(urlsplit(response.value.url).query)["q"] == [value.strip()]
+        return response.value.json()
+
+    items = query(version["name"])["software"]["items"]
+    expect(page.locator("#eco-main .eco-card-title")).to_have_text([s["name"] for s in items])
+    page.locator("#eco-main .eco-card").filter(has=page.get_by_text(f"#{software['id']}", exact=True)).click()
+    link = page.locator(f'a.ver-chip[href="/map/entity/{version["id"]}"]')
+    buttons = page.locator("#eco-inspector .ver-chip-list").filter(has=link).locator("button")
+    expect(buttons).to_have_count(len(version["relations"]))
+    for button, relation in zip(buttons.all(), version["relations"]):
+        expect(button).to_contain_text(relation["predicate"])
+        if relation["role"]:
+            expect(button).to_contain_text(relation["role"])
+        button.click()
+        expect(page.locator("#ev-body .ev-fact-head a")).to_have_attribute("href", f"/map/fact/{relation['fact_id']}")
+        page.locator("#ev-close").click()
+
+    page.locator('[data-eco-tab="models"]').click()
+    expect(ready).to_be_visible()
+    expect(search).to_have_value("")
+    rows = data["models"]["rows"]
+    expect(page.locator("#eco-cnt-md")).to_have_text(str(len(rows)))
+    via = next((name for r in rows for c in r["support"].values() for name in c["via"]), None)
+    if via:
+        models = query(via)["models"]
+        assert models["rows"]
+        expect(page.locator("#eco-main .matrix-model-name")).to_have_text([r["name"] for r in models["rows"]])
+        expect(page.locator("#eco-main thead .num-col small")).to_have_text(
+            [f"{column['model_count']} 模型" for column in models["chip_columns"]])
+
+
 def verify_evidence_and_compare(page, ready):
-    page.locator("#topo-inspector .kbox").last.click()
-    expect(page.locator("#ev-body .ev-fact-card").first).to_be_visible()
-    more = page.locator("#ev-body > button")
-    if more.is_visible():
-        expect(page.locator("#ev-body .ev-fact-card")).to_have_count(10)
-        more.click()
-        expect(page.locator("#ev-body .ev-fact-card").nth(10)).to_be_visible()
+    entity = parse_qs(urlsplit(page.url).query)["entity"][0]
+    data = page.request.get(f"{URL}/api/industry/topology/{entity}").json()
+    facts = list(dict.fromkeys(data["inspector"]["kpi_cards"][-1]["facts"]))
+    box = page.locator("#topo-inspector .kbox").last
+    if len(facts) > 1:
+        delayed = []
+        page.route(f"**/api/industry/facts/{facts[0]}", lambda route: delayed.append(route), times=1)
+        with page.expect_response(f"**/api/industry/facts/{facts[1]}"):
+            box.click()
+        delayed[0].continue_()
+    else:
+        box.click()
+    links = page.locator("#ev-body .ev-fact-head a")
+    expect(links).to_have_count(min(len(facts), 10))
+    if len(facts) > 10:
+        page.locator("#ev-body > button").click()
+        expect(links).to_have_count(min(len(facts), 20))
+    assert [a.get_attribute("href") for a in links.all()] == [f"/map/fact/{i}" for i in facts[:20]]
     page.locator("#ev-close").click()
     page.locator("#topo-inspector .ins-tab").nth(2).click()
     expect(page.locator("#topo-inspector .spec-table").first).to_be_visible()
@@ -228,7 +400,10 @@ def verify(page):
     page.set_default_timeout(10000)
 
     ready = page.locator("#atlas-app[aria-busy=false]")
+    verify_filter_requests(page, ready)
     verify_drilldown_paths(page, ready)
+    verify_chip_search(page, ready)
+    verify_ecosystem_search(page, ready)
     for width, height in ((1440, 900), (1024, 720), (390, 844)):
         page.set_viewport_size({"width": width, "height": height})
         for path in ("/map", "/map?view=sankey", "/map?view=drilldown", "/map?view=topology", "/map?view=ecosystem",
@@ -236,6 +411,7 @@ def verify(page):
             assert page.goto(URL + path).status == 200, (width, path)
             if page.locator("#atlas-app").count():
                 expect(ready).to_be_visible()
+                expect(page.locator("#atlas-load-error")).to_be_hidden()
                 assert ready.evaluate("e => e.scrollWidth <= e.clientWidth"), (width, path)
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), (width, path)
 
@@ -287,6 +463,15 @@ def verify(page):
         assert page.locator("#eco-main .matrix-wrap").evaluate("e => e.clientHeight >= 180")
         page.locator('#eco-subtabs [data-eco-tab="vendors"]').click()
         expect(page.locator("#eco-main .eco-card").first).to_be_visible()
+        page.get_by_role("button", name="数据缺口与待合并").click()
+        gaps = page.locator("#eco-main .gap-row")
+        count = gaps.count()
+        page.locator("#eco-filter-q").fill("__missing_gap__")
+        expect(ready).to_be_visible()
+        expect(gaps).to_have_count(0)
+        page.locator("#eco-filter-q").fill("")
+        expect(ready).to_be_visible()
+        expect(gaps).to_have_count(count)
 
     assert not errors, errors
     print("已验证三种页面宽度下的四个地图视图、档案跳转、证据筛选、原文定位和方案对比")

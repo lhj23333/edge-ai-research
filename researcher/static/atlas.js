@@ -52,7 +52,6 @@
     filters: JSON.parse(app.dataset.filters),
     basket: new Map(JSON.parse(app.dataset.basket).map(item => [item.id, item])),
     atlas: null,
-    atlasQuery: "",
   };
 
   state.filters.software_id = String(state.filters.software_id ?? "");
@@ -295,16 +294,31 @@
     syncFilterControls();
   }
 
-  async function loadAtlas() {
+  async function requestView(request, render, delay = 0) {
     const ticket = ++viewReqId;
+    const error = $("#atlas-load-error");
+    error.hidden = true;
     app.setAttribute("aria-busy", "true");
     clearNotice();
     try {
-      const query = new URLSearchParams(state.filters).toString();
-      const data = state.atlasQuery === query ? state.atlas : await api("atlas?" + query);
+      if (delay) {
+        await new Promise(resolve => setTimeout(resolve, delay));
+        if (ticket !== viewReqId) return;
+      }
+      const data = await request();
+      if (ticket === viewReqId) await render(data);
+    } catch (err) {
       if (ticket !== viewReqId) return;
+      error.querySelector("span").textContent = `加载失败，${err.message}`;
+      error.hidden = false;
+    } finally {
+      if (ticket === viewReqId) app.setAttribute("aria-busy", "false");
+    }
+  }
+
+  function loadAtlas() {
+    return requestView(() => state.atlas || api("atlas?" + new URLSearchParams(state.filters)), data => {
       state.atlas = data;
-      state.atlasQuery = query;
       populateFilterOptions(data.filter_options);
       $("#f-updated").textContent = data.kpis.updated_at ? "更新于 " + data.kpis.updated_at : "已同步本地库";
 
@@ -326,13 +340,9 @@
       if (state.mode === "sankey") renderSankey();
       else if (state.mode === "drilldown") renderDrilldown();
       else if (state.mode === "topology") {
-        await loadTopology(state.topoEntityId || pickDefaultTopologyEntity());
+        return loadTopology(state.topoEntityId || pickDefaultTopologyEntity());
       }
-    } catch (err) {
-      if (ticket === viewReqId) showNotice(err);
-    } finally {
-      if (ticket === viewReqId) app.setAttribute("aria-busy", "false");
-    }
+    });
   }
 
   // ═════════════════════════════════════════════════════════════════════════
@@ -1875,10 +1885,14 @@
   // ═════════════════════════════════════════════════════════════════════════
   // MODE 3: ADAPTIVE CONVERGENT BOM TOPOLOGY + RECONSTRUCTED INSPECTOR
   // ═════════════════════════════════════════════════════════════════════════
-  async function loadTopology(entityId) {
+  function loadTopology(entityId) {
     if (!entityId) {
       $("#topo-empty").hidden = false;
       state.topoData = null;
+      syncModeChrome();
+      $("#topo-mode-badge").textContent = "设备组件";
+      $("#topo-mode-desc").textContent = "";
+      $("#topo-node-count").textContent = "0 个图形节点";
       $("#topo-svg").replaceChildren();
       $("#topo-svg").setAttribute("hidden", "");
       $("#topo-empty").replaceChildren(el("strong", "", "暂无可拆解的硬件设备"), el("span", "", "请先在产业格局或生态下钻中选择一台设备、模组或芯片。"));
@@ -1886,23 +1900,15 @@
       $("#topo-inspector").replaceChildren();
       return;
     }
-    const ticket = ++viewReqId;
-    app.setAttribute("aria-busy", "true");
-    clearNotice();
-    try {
-      const data = await api("topology/" + entityId);
-      if (ticket !== viewReqId) return;
+    state.topoEntityId = entityId;
+    return requestView(() => api("topology/" + entityId), data => {
       state.topoEntityId = data.entity.id;
       state.topoData = data;
       state.topoAllModels = false;
       syncModeChrome();
       syncUrl();
       renderTopology(data);
-    } catch (err) {
-      if (ticket === viewReqId) showNotice(err);
-    } finally {
-      if (ticket === viewReqId) app.setAttribute("aria-busy", "false");
-    }
+    });
   }
 
   function renderTopology(data) {
@@ -2681,16 +2687,25 @@
     $("#eco-filter-q").value = "";
   }
 
-  async function loadEcosystem() {
-    const ticket = ++viewReqId;
-    app.setAttribute("aria-busy", "true");
-    clearNotice();
-    try {
-      const p = new URLSearchParams({ evidence: state.filters.evidence });
-      const data = await api("ecosystem?" + p);
-      if (ticket !== viewReqId) return;
+  function navigateEco(tab, selectedId = null) {
+    // 从搜索结果打开关联档案或切换列表时，需要重新取得未按关键词筛选的记录。
+    const reload = !state.eco.data || Boolean(state.eco.q);
+    selectEco(tab, selectedId);
+    if (reload) {
+      syncUrl();
+      loadEcosystem();
+    } else {
+      renderEcosystem();
+    }
+  }
+
+  function loadEcosystem(delay = 0) {
+    const p = new URLSearchParams({ evidence: state.filters.evidence });
+    if (state.eco.q) p.set("q", state.eco.q);
+    state.eco.data = null;
+    renderEcosystem();
+    return requestView(() => api("ecosystem?" + p), data => {
       state.eco.data = data;
-      $("#eco-evidence").value = state.filters.evidence;
       const id = state.eco.selectedId;
       if (id) {
         const software = data.software.items.find(s => s.id === id || s.versions.some(v => v.id === id));
@@ -2706,11 +2721,7 @@
         }
       }
       renderEcosystem();
-    } catch (err) {
-      if (ticket === viewReqId) showNotice(err);
-    } finally {
-      if (ticket === viewReqId) app.setAttribute("aria-busy", "false");
-    }
+    }, delay);
   }
 
   function ecoSelection(items) {
@@ -2722,12 +2733,11 @@
   }
 
   function renderEcosystem() {
-    const data = state.eco.data;
-    if (!data) return;
-
     for (const b of $$("#eco-subtabs .eco-subtab")) {
       b.setAttribute("aria-pressed", String(b.dataset.ecoTab === state.eco.tab));
     }
+    const data = state.eco.data;
+    if (!data) return;
     const k = data.kpis;
     $("#eco-cnt-sw").textContent = String(k.software_count);
     $("#eco-cnt-md").textContent = String(k.model_count);
@@ -2747,37 +2757,48 @@
     else renderEcoVendors(data);
   }
 
+  function ecoFilterStrip(key, options) {
+    const active = state.eco[key];
+    // 切换证据口径后仍要显示生效的筛选条件，即使该分类没有记录。
+    if (active && !options.some(([value]) => value === active)) options.push([active, `${active} (0)`]);
+    const strip = el("div", "eco-pill-strip");
+    for (const [value, label] of options) {
+      const pill = btn(label, () => {
+        state.eco[key] = value;
+        state.eco.selectedId = null;
+        renderEcosystem();
+      }, "eco-pill");
+      pill.setAttribute("aria-pressed", String(active === value));
+      strip.append(pill);
+    }
+    return strip;
+  }
+
   function renderEcoSoftware(data) {
     const main = $("#eco-main");
     const ins = $("#eco-inspector");
     main.replaceChildren();
 
-    const strip = el("div", "eco-pill-strip");
-    const mkEcoPill = (label, val) => {
-      const p = btn(label, () => { state.eco.ecosystemFilter = val; state.eco.selectedId = null; renderEcoSoftware(data); }, "eco-pill");
-      p.setAttribute("aria-pressed", String(state.eco.ecosystemFilter === val));
-      return p;
-    };
-    strip.append(mkEcoPill(`全部生态 (${data.software.items.length})`, ""));
-    for (const ec of data.software.ecosystems.slice(0, 6)) {
-      strip.append(mkEcoPill(`${ec.name} (${ec.count})`, ec.name));
+    const options = [["", `全部生态 (${data.software.items.length})`]];
+    for (const [index, ec] of data.software.ecosystems.entries()) {
+      if (index < 6 || ec.name === state.eco.ecosystemFilter) options.push([ec.name, `${ec.name} (${ec.count})`]);
     }
+    const strip = ecoFilterStrip("ecosystemFilter", options);
     const catSel = el("select", "dr-sort");
     catSel.setAttribute("aria-label", "软件类别");
     catSel.add(new Option("全部软件类别", ""));
     for (const c of data.software.categories) catSel.add(new Option(`${c.name} (${c.count})`, c.name));
     catSel.value = state.eco.categoryFilter;
+    if (state.eco.categoryFilter && !catSel.value) {
+      catSel.add(new Option(`${state.eco.categoryFilter} (0)`, state.eco.categoryFilter, false, true));
+    }
     catSel.addEventListener("change", () => { state.eco.categoryFilter = catSel.value; state.eco.selectedId = null; renderEcoSoftware(data); });
     strip.append(catSel);
     main.append(strip);
 
-    const q = state.eco.q.trim().toLowerCase();
-    const list = data.software.items.filter(s => {
-      if (state.eco.ecosystemFilter && s.ecosystem !== state.eco.ecosystemFilter) return false;
-      if (state.eco.categoryFilter && s.category !== state.eco.categoryFilter) return false;
-      if (q && !(s.name.toLowerCase().includes(q) || s.ecosystem.toLowerCase().includes(q) || s.category.toLowerCase().includes(q))) return false;
-      return true;
-    });
+    const list = data.software.items.filter(s =>
+      (!state.eco.ecosystemFilter || s.ecosystem === state.eco.ecosystemFilter) &&
+      (!state.eco.categoryFilter || s.category === state.eco.categoryFilter));
 
     const selected = ecoSelection(list);
 
@@ -2883,13 +2904,13 @@
       const dlist = el("div", "struct-list");
       for (const dep of selected.depends_on) {
         const row = el("div", "struct-item");
-        row.append(btn(`依赖 → ${dep.name}`, () => { selectEco("software", dep.id); renderEcoSoftware(data); }, "struct-name"),
+        row.append(btn(`依赖 → ${dep.name}`, () => navigateEco("software", dep.id), "struct-name"),
           btn("依据", () => openEvidence(dep.facts, `${selected.name} 依赖 ${dep.name}`), "struct-ev"));
         dlist.append(row);
       }
       for (const dep of selected.depended_by) {
         const row = el("div", "struct-item");
-        row.append(btn(`被依赖 ← ${dep.name}`, () => { selectEco("software", dep.id); renderEcoSoftware(data); }, "struct-name"),
+        row.append(btn(`被依赖 ← ${dep.name}`, () => navigateEco("software", dep.id), "struct-name"),
           btn("依据", () => openEvidence(dep.facts, `${dep.name} 依赖 ${selected.name}`), "struct-ev"));
         dlist.append(row);
       }
@@ -2904,25 +2925,14 @@
     main.replaceChildren();
 
     const tasks = [...new Set(data.models.rows.map(r => r.task))];
-    const strip = el("div", "eco-pill-strip");
-    const mkTaskPill = (label, val) => {
-      const p = btn(label, () => { state.eco.taskFilter = val; state.eco.selectedId = null; renderEcoModels(data); }, "eco-pill");
-      p.setAttribute("aria-pressed", String(state.eco.taskFilter === val));
-      return p;
-    };
-    strip.append(mkTaskPill(`全部模型 (${data.models.rows.length})`, ""));
+    const options = [["", `全部模型 (${data.models.rows.length})`]];
     for (const t of tasks) {
       const cnt = data.models.rows.filter(r => r.task === t).length;
-      strip.append(mkTaskPill(`${t} (${cnt})`, t));
+      options.push([t, `${t} (${cnt})`]);
     }
-    main.append(strip);
+    main.append(ecoFilterStrip("taskFilter", options));
 
-    const q = state.eco.q.trim().toLowerCase();
-    const rows = data.models.rows.filter(r => {
-      if (state.eco.taskFilter && r.task !== state.eco.taskFilter) return false;
-      if (q && !(r.name.toLowerCase().includes(q) || r.task.toLowerCase().includes(q))) return false;
-      return true;
-    });
+    const rows = data.models.rows.filter(r => !state.eco.taskFilter || r.task === state.eco.taskFilter);
 
     const selected = ecoSelection(rows);
 
@@ -3019,30 +3029,23 @@
     main.replaceChildren();
 
     const tiers = ["芯片与加速器原厂", "模组与板卡厂商", "整机与系统厂商", "应用与生态合作方", "待补充追踪厂商"];
-    const strip = el("div", "eco-pill-strip");
-    const mkTierPill = (label, val) => {
-      const p = btn(label, () => { state.eco.vendorTierFilter = val; state.eco.selectedId = null; renderEcoVendors(data); }, "eco-pill");
-      p.setAttribute("aria-pressed", String(state.eco.vendorTierFilter === val));
-      return p;
-    };
-    strip.append(mkTierPill(`全部厂商 (${data.vendors.items.length})`, ""));
+    const options = [["", `全部厂商 (${data.vendors.items.length})`]];
     for (const t of tiers) {
       const cnt = data.vendors.items.filter(v => v.tier === t).length;
-      if (cnt) strip.append(mkTierPill(`${t} (${cnt})`, t));
+      if (cnt) options.push([t, `${t} (${cnt})`]);
     }
     const gapTotal = data.gaps.unlinked_cases.length + data.gaps.unlinked_devices.length + data.gaps.unmerged_vendors.length;
-    strip.append(mkTierPill(`数据缺口与待合并 (${gapTotal})`, "__gaps__"));
-    main.append(strip);
+    options.push(["__gaps__", `数据缺口与待合并 (${gapTotal})`]);
+    main.append(ecoFilterStrip("vendorTierFilter", options));
 
     const scroll = el("div", "eco-scroll");
-    const q = state.eco.q.trim().toLowerCase();
 
     if (state.eco.vendorTierFilter === "__gaps__") {
       syncUrl();
-      // Dedicated Transparent Data-Gap & Duplicate Audit View!
+      const { unlinked_cases: cases, unlinked_devices: devices, unmerged_vendors: vendors } = data.gaps;
       const cSec = el("section", "gap-section");
-      cSec.append(el("div", "gap-section-head", `1. 暂缺芯片/设备上游边的真实采用案例（${data.gaps.unlinked_cases.length} 项）`));
-      for (const cs of data.gaps.unlinked_cases) {
+      cSec.append(el("div", "gap-section-head", `1. 暂缺芯片/设备上游边的真实采用案例（${cases.length} 项）`));
+      for (const cs of cases) {
         const row = el("div", "gap-row");
         const info = el("div", "gap-row-info");
         info.append(el("strong", "", cs.name), el("small", "", `${cs.stage} · ${cs.industry_name} · ${cs.reason}`));
@@ -3058,8 +3061,8 @@
       scroll.append(cSec);
 
       const dSec = el("section", "gap-section");
-      dSec.append(el("div", "gap-section-head", `2. 暂缺上游芯片关联边的整机与套件（${data.gaps.unlinked_devices.length} 项）`));
-      for (const dv of data.gaps.unlinked_devices) {
+      dSec.append(el("div", "gap-section-head", `2. 暂缺上游芯片关联边的整机与套件（${devices.length} 项）`));
+      for (const dv of devices) {
         const row = el("div", "gap-row");
         const info = el("div", "gap-row-info");
         info.append(el("strong", "", `${dv.name} · ${dv.kind}`), el("small", "", `${dv.vendor || "厂商未注明"} · ${dv.fact_count} 条事实 · ${dv.reason}`));
@@ -3074,14 +3077,14 @@
       }
       scroll.append(dSec);
 
-      if (data.gaps.unmerged_vendors.length) {
+      if (vendors.length) {
         const uSec = el("section", "gap-section");
         const uHead = el("div", "gap-section-head");
         const revA = el("a", "link-btn", "前往待复核 →");
         revA.href = "/map?view=review";
-        uHead.append(el("span", "", `3. 名称相似的厂商（${data.gaps.unmerged_vendors.length} 组）`), revA);
+        uHead.append(el("span", "", `3. 名称相似的厂商（${vendors.length} 组）`), revA);
         uSec.append(uHead);
-        for (const dup of data.gaps.unmerged_vendors) {
+        for (const dup of vendors) {
           const row = el("div", "gap-row");
           const info = el("div", "gap-row-info");
           info.append(
@@ -3117,11 +3120,7 @@
       return;
     }
 
-    const list = data.vendors.items.filter(v => {
-      if (state.eco.vendorTierFilter && v.tier !== state.eco.vendorTierFilter) return false;
-      if (q && !(v.name.toLowerCase().includes(q) || v.tier.toLowerCase().includes(q) || v.cases.some(c => c.name.toLowerCase().includes(q)))) return false;
-      return true;
-    });
+    const list = data.vendors.items.filter(v => !state.eco.vendorTierFilter || v.tier === state.eco.vendorTierFilter);
 
     const selected = ecoSelection(list);
 
@@ -3151,7 +3150,6 @@
     }
     main.append(scroll);
 
-    // Vendor Right Inspector (including ALL vendor-linked cases like DAL-e Delivery & software!)
     ins.replaceChildren();
     if (!selected) {
       ins.append(el("div", "m-empty", "点击左侧任意厂商查看完整生态档案。"));
@@ -3199,7 +3197,7 @@
     addVList("整机与设备", selected.devices, it => setMode("topology", { entityId: it.id }), it => it.unlinked ? "待补芯片边" : it.kind);
     addVList("软件与工具链", selected.software, it => setMode("ecosystem", { ecoTab: "software", ecoSelectedId: it.id }), it => it.version_count ? `${it.version_count} 版本` : it.category);
     addVList("参与案例（含仅关联厂商的案例）", selected.cases, it => { window.location.href = "/map/entity/" + it.id; }, it => `${it.stage} · ${it.industry_name}`);
-    addVList("联合开发 / 合作伙伴", selected.partners, it => { selectEco("vendors", it.id); renderEcoVendors(data); }, it => it.predicate);
+    addVList("联合开发 / 合作伙伴", selected.partners, it => navigateEco("vendors", it.id), it => it.predicate);
 
     if (!ib.childNodes.length) {
       ib.append(el("div", "m-empty", "该厂商目前为待补充追踪档案，尚无关联产品或案例。"));
@@ -3450,11 +3448,7 @@
     tb.addEventListener("click", () => setMode(tb.dataset.mode));
   }
   for (const st of $$("#eco-subtabs .eco-subtab")) {
-    st.addEventListener("click", () => {
-      selectEco(st.dataset.ecoTab);
-      syncUrl();
-      renderEcosystem();
-    });
+    st.addEventListener("click", () => navigateEco(st.dataset.ecoTab));
   }
 
   for (const [id, key] of filterControls) {
@@ -3464,12 +3458,16 @@
     });
   }
   $("#eco-filter-q").addEventListener("input", ev => {
-    state.eco.q = ev.target.value;
+    const q = ev.target.value.trim();
+    if (q === state.eco.q) return;
+    state.eco.q = q;
     state.eco.selectedId = null;
-    if (state.eco.data) renderEcosystem();
+    syncUrl();
+    loadEcosystem(q ? 160 : 0);
   });
 
   $("#f-clear").addEventListener("click", resetFilters);
+  $("#atlas-load-error button").addEventListener("click", loadView);
   $("#atlas-notice").addEventListener("click", clearNotice);
 
   $("#atlas-search").addEventListener("input", () => {
