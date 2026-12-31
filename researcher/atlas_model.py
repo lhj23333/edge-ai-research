@@ -1128,7 +1128,7 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
             "conflicts": sum(idx["conflicts"][i] for i in members),
             "software": set().union(*(idx["software"][i] for i in members)),
             "tasks": set().union(*(idx["tasks"][i] for i in members)),
-            "stages": set().union(*(idx["stages"][i] for i in members)),
+            "stage": _best_stage(set().union(*(idx["stages"][i] for i in members))),
             "terminals": set().union(*(idx["terminals"][i] for i in members)),
             "industries": set().union(*(idx["industries"][i] for i in members)),
         }
@@ -1145,8 +1145,6 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
         # 这里只记录案例明确采用的产品，设备安装了哪些组件要在筛选后再确定。
         case_devs, case_mods, case_chips = set(), set(), set()
         case_vendors, case_vendor_ids, unlinked_dev_refs = [], [], []
-        case_industries = set(idx["industries"][eid])
-        case_terminals = set(idx["terminals"][eid])
         case_stages = set(idx["stages"][eid])
         case_tasks = set(idx["tasks"][eid])
         cat_label = classifications.get(eid, ("", ""))[0]
@@ -1174,14 +1172,7 @@ def _build_ontology_core(entities, facts, vendor_alias_map, vendor_titles, class
             dk for dk in case_devs
             if devices_by_key[dk]["mounted_mod_keys"] or devices_by_key[dk]["direct_chip_keys"]
         }
-        for dk in installed_devs:
-            dev = devices_by_key[dk]
-            dev["industries"].update(case_industries)
-            dev["terminals"].update(case_terminals)
-            dev["stages"].update(case_stages)
-            dev["doc_ids"].update(idx["docs"][eid])
-
-        explicit_inds = _explicit_industries(case_industries | case_terminals)
+        explicit_inds = _explicit_industries(idx["industries"][eid] | idx["terminals"][eid])
         ind_id = explicit_inds[0] if explicit_inds else "unclassified"
         stage_val = _best_stage(case_stages) or "待归类"
 
@@ -1275,6 +1266,10 @@ def build_atlas(
         mk: (m["accel_chip_keys"] | m["host_chip_keys"]) & selected_chip_keys
         for mk, m in modules_by_key.items()
     }
+    cases_by_device = defaultdict(list)
+    for cs in cases_out.values():
+        for dk in cs["device_keys"]:
+            cases_by_device[dk].append(cs)
 
     prepared_devices = {}
     for dk, dev in devices_by_key.items():
@@ -1289,16 +1284,13 @@ def build_atlas(
         if not c_keys:
             continue
 
-        integration_type = "已集成" if (m_keys or direct_c) else "兼容验证"
-        bucket_id = _device_bucket(dev["kind"], dev["name"], dev["terminals"], dev["industries"], integration_type)
-
-        if scope == "integrated" and bucket_id in {"scheme", "compat"}:
+        if scope == "integrated" and dev["kind"] == "部署方案":
             continue
-        if scope == "hardware_and_scheme" and bucket_id == "compat":
-            continue
-        if scope == "commercial" and (dev["kind"] != "整机" or integration_type != "已集成"
-                                      or _best_stage(dev["stages"]) != "商业采用"):
-            continue
+        if scope == "commercial":
+            if dev["kind"] != "整机":
+                continue
+            if dev["stage"] != "商业采用" and not any(cs["stage"] == "商业采用" for cs in cases_by_device[dk]):
+                continue
 
         # 直载芯片在图中经过一个展示节点，案例仍直接关联芯片。
         for ck in direct_c:
@@ -1313,10 +1305,6 @@ def build_atlas(
                     "variants": [], "specs": [], "is_virtual_direct": True,
                 }
 
-        explicit_inds = _explicit_industries(dev["industries"] | dev["terminals"])
-        has_explicit_ind = bool(explicit_inds)
-        ind_ids = explicit_inds if explicit_inds else ["unclassified"]
-
         host_chip_label = " / ".join(dev["host_chips"][:2]) if dev["host_chips"] else (dev["host_boards"][0] if dev["host_boards"] else "")
         host_arch = _host_arch_from_specs(dev["host_chip_ids"], idx["specs"], entities)
 
@@ -1325,12 +1313,6 @@ def build_atlas(
             "active_chip_keys": c_keys,
             "active_mod_keys": m_keys,
             "active_compat_mods": compat_m,
-            "integration_type": integration_type,
-            "bucket_id": bucket_id,
-            "bucket_name": DEVICE_BUCKET_MAP[bucket_id][0],
-            "industry_ids": ind_ids,
-            "has_explicit_industry": has_explicit_ind,
-            "stage": _best_stage(dev["stages"]),
             "host_chip": host_chip_label,
             "host_arch": host_arch,
         }
@@ -1362,12 +1344,14 @@ def build_atlas(
             software_names.update(chip_families[ck]["software"])
         for sw in software_names:
             sw_dev_map[sw].add(dk)
+    stages = {d["stage"] for d in prepared_devices.values()}
     for cs in cases_out.values():
         linked = any(dk in prepared_devices and prepared_devices[dk]["active_mod_keys"] for dk in cs["device_keys"])
         direct = scope == "all" and (active_modules.intersection(cs["module_keys"])
                                      or selected_chip_keys.intersection(cs["chip_keys"]))
         if linked or direct:
             tasks.update(cs["tasks"])
+            stages.add(cs["stage"])
 
     sw_fact_vol = {}
     sw_eco_by_name = {}
@@ -1395,16 +1379,14 @@ def build_atlas(
         items.sort(key=lambda i: (-i["chip_count"], -i["facts"], i["value"]))
         software_groups.append({"group": f"{grp_name} 生态", "items": items})
 
-    all_stages = [
-        s for s in STAGE_PRIORITY
-        if any(d["stage"] == s for d in prepared_devices.values()) or any(c["stage"] == s for c in cases_out.values())
-    ]
     all_hosts = sorted({d["host_arch"] for d in prepared_devices.values() if d["host_arch"]})
 
     # ── Apply Active Cross-Cutting Filters Strictly ──────────────────────────
     q_norm = q.strip().lower()
 
     def _matches_path(*products: dict, case: dict | None = None) -> bool:
+        if stage and case is not None and case["stage"] != stage:
+            return False
         if software and not any(software in p["software"] for p in products):
             return False
         if task and not (case and task in case["tasks"]) and not any(task in p["tasks"] for p in products):
@@ -1414,7 +1396,6 @@ def build_atlas(
             or any(q_norm in p["name"].lower() or q_norm in p["vendor"].lower() for p in products)
         )
 
-    cases_by_device = defaultdict(list)
     case_links = defaultdict(lambda: {"device_keys": set(), "module_keys": set(), "chip_keys": set()})
     matched_modules = defaultdict(set)
 
@@ -1427,10 +1408,6 @@ def build_atlas(
             links["device_keys"].add(dk)
 
     for cid, cs in cases_out.items():
-        if stage and cs["stage"] != stage:
-            continue
-        for dk in cs["device_keys"]:
-            cases_by_device[dk].append(cs)
         # 案例直接采用的产品没有对应整机，不能借用其他设备的主控或商业状态。
         if scope != "all" or host:
             continue
@@ -1445,8 +1422,9 @@ def build_atlas(
 
     filtered_devices = {}
     for dk, d in prepared_devices.items():
-        if (stage and d["stage"] != stage) or (host and d["host_arch"] != host):
+        if host and d["host_arch"] != host:
             continue
+        device_stage_matches = not stage or d["stage"] == stage
         mounted, compatible = set(), set()
         installed, chip_keys, case_ids = set(), set(), set()
         for mk in d["active_mod_keys"] | d["active_compat_mods"]:
@@ -1455,7 +1433,7 @@ def build_atlas(
             for ck in module_chips[mk] & d["active_chip_keys"]:
                 path = (d, modules_by_key[mk], chip_families[ck])
                 cases = [] if compat else [cs for cs in cases_by_device[dk] if _matches_path(*path, case=cs)]
-                if not cases and not _matches_path(*path):
+                if not cases and not (device_stage_matches and _matches_path(*path)):
                     continue
                 chip_keys.add(ck)
                 matched_modules[mk].add(ck)
@@ -1469,13 +1447,24 @@ def build_atlas(
                     _link_case(cs["id"], ck, mk, dk)
         if not chip_keys:
             continue
+        # 同一设备可参与不同阶段的项目。仅在路径匹配后汇总入选案例的阶段、行业与来源。
+        case_stages = {cases_out[cid]["stage"] for cid in case_ids} - {"待归类"}
+        industries = d["industries"].union(*(idx["industries"][cid] for cid in case_ids))
+        terminals = d["terminals"].union(*(idx["terminals"][cid] for cid in case_ids))
+        explicit_inds = _explicit_industries(industries | terminals)
+        integration_type = "已集成" if mounted else "兼容验证"
+        bucket_id = _device_bucket(d["kind"], d["name"], terminals, industries, integration_type)
         filtered_devices[dk] = {
             **d, "active_chip_keys": chip_keys, "active_mod_keys": mounted, "active_compat_mods": compatible,
             "installed": installed, "case_ids": case_ids,
+            "stage": stage or _best_stage(case_stages | {d["stage"]}),
+            "industry_ids": explicit_inds or ["unclassified"],
+            "has_explicit_industry": bool(explicit_inds),
+            "doc_ids": d["doc_ids"].union(*(idx["docs"][cid] for cid in case_ids)),
+            "integration_type": integration_type,
+            "bucket_id": bucket_id,
+            "bucket_name": DEVICE_BUCKET_MAP[bucket_id][0],
         }
-        if not mounted:
-            filtered_devices[dk].update(bucket_id="compat", bucket_name=DEVICE_BUCKET_MAP["compat"][0],
-                                        integration_type="兼容验证")
 
     cases_list = [
         {**cases_out[cid], **{key: sorted(values) for key, values in links.items()}}
@@ -1760,7 +1749,7 @@ def build_atlas(
         "filter_options": {
             "tasks": sorted(tasks),
             "software_groups": software_groups,
-            "stages": all_stages,
+            "stages": [s for s in STAGE_PRIORITY if s in stages],
             "hosts": all_hosts,
         },
         "chips": filtered_chips,

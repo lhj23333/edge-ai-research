@@ -398,6 +398,51 @@ def test_case_specific_filters_do_not_transfer_between_projects_on_one_device(cl
         assert data["chips"][0]["case_count"] == 1
 
 
+def test_shared_device_keeps_the_case_matching_the_selected_stage(client, record):
+    box = atlas.Node(kind="整机", name="Box")
+    record(box, "搭载芯片", atlas.Node(kind="芯片", name="X100", category="独立 AI 加速器"))
+    for name, progress, industry, task in (
+        ("Pilot", "技术验证", "工业制造", "目标检测"),
+        ("Production", "批量量产", "视频安防", "语音处理"),
+    ):
+        project = atlas.Node(kind="采用案例", name=name)
+        record(project, "案例设备", box)
+        record(project, "商业进展", atlas.Node(kind="商业阶段", name=progress), date="2026-02-01")
+        record(project, "所属行业", atlas.Node(kind="行业领域", name=industry))
+        record(project, "执行任务", atlas.Node(kind="AI任务", name=task))
+
+    url = "/api/industry/atlas"
+    all_data = client.get(url).json()
+    assert all_data["devices"][0]["stage"] == "商业采用"
+    assert all_data["chips"][0]["case_count"] == 2
+    assert set(all_data["filter_options"]["stages"]) == {"技术验证", "商业采用"}
+    for stage, name, industry in (("技术验证", "Pilot", "industrial"), ("商业采用", "Production", "security")):
+        data = client.get(url, params={"stage": stage}).json()
+        project, = data["cases"]
+        device, = data["devices"]
+        assert project["name"] == name and project["stage"] == device["stage"] == stage
+        assert project["device_keys"] == [device["key"]] and device["case_ids"] == [project["id"]]
+        assert device["industry_ids"] == [industry]
+        assert data["chips"][0]["case_count"] == 1
+        flow, = data["flows"]["device_to_industry"]
+        assert flow["target"] == industry and flow["case_count"] == 1
+    for params in ({"stage": "技术验证", "task": "语音处理"}, {"stage": "商业采用", "q": "Pilot"}):
+        data = client.get(url, params=params).json()
+        assert not data["cases"] and not data["devices"]
+
+
+def test_device_stage_and_case_stage_are_independent(client, record):
+    box = atlas.Node(kind="整机", name="Box")
+    record(box, "搭载芯片", atlas.Node(kind="芯片", name="X100", category="独立 AI 加速器"))
+    record(box, "商业进展", atlas.Node(kind="商业阶段", name="客户试点"))
+    record(atlas.Node(kind="采用案例", name="Project", category="商业采用"), "案例设备", box)
+    data = client.get("/api/industry/atlas", params={"stage": "技术验证"}).json()
+    device, = data["devices"]
+    assert device["stage"] == "技术验证"
+    assert not device["case_ids"] and not data["cases"]
+    assert set(data["filter_options"]["stages"]) == {"技术验证", "商业采用"}
+
+
 def test_compatibility_does_not_prove_adoption_or_chip_support(client, record):
     chip = atlas.Node(kind="芯片", name="X100", category="独立 AI 加速器")
     mod = atlas.Node(kind="加速模组", name="X-M")
